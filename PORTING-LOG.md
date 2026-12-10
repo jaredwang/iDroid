@@ -61,39 +61,40 @@
 - **修复**：在 **[tools/fwprep/registry.go](tools/fwprep/registry.go)** 裁剪 `aop-smart-cover`、`dispsec`、`display1` 并移除 `disp0`/`display0` 的 `surface-type`。
 - **验证**：滑屏可 0 丢帧流畅滑入 **App Library**，点击主屏图标精准命中。
 
+### 7. 2026-12-10：修复点击系统 App 弹出 `"<App>" Needs to Be Updated`
+- **根因**：弹窗是 SpringBoard 的「32 位 App」提示。`installd`（`MIExecutableBundle compatibilityState`）靠 libdyld 的 `macho_best_slice` 判断架构；libdyld 用 sysctl `kern.grade_cputype` 问内核能否运行 `arm64e.x1` 切片，ikernel 没有实现它，于是所有 x1 程序都被判为 `EBADARCH`，该结论又被写进 LaunchServices 数据库。（`Preferences` 本身就是 x1，先前「部分 App 仍是 subtype 2」的猜测不成立；`hw.cpusubtype` 也没有错。）
+- **修复**：**[kernel/bsd_sysctl.cpp](kernel/bsd_sysctl.cpp)** 实现 `kern.grade_cputype`。
+- **已有安装须重新登记 App**：停机后把 `/private/var/mobile/Containers/Data/InternalDaemon/*/Library/Caches/*com.apple.LaunchServices-*.csstore` 移走，`lsd` 会在下次启动重建（约 2.5 分钟，期间停在开机画面）。全新安装不需要。
+- **验证**：`tests/guest/bestslice.c`；设置、日历实测可打开。
+
+### 8. 2026-12-10：系统弹窗/菜单/Dock 毛玻璃缺失
+- **根因**：Mali 要求 Core Animation 模糊用的中间纹理使用独立显存（dedicated allocation），`metal2vulkan` 因此拒绝把它放进 `MTLHeap`（`Unsupported(HeapTexture)`），模糊所用的纹理就没有了。与 `CA_DISABLE_COMPUTE_BLUR=1` 无关（该项保留）。
+- **修复**：**[gpu/patches/metal2vulkan.patch](gpu/patches/metal2vulkan.patch)**：这类纹理改为在堆外自行分配（`Source::HeapOwn`）。
+- **验证**：长按菜单、确认弹窗、Dock 毛玻璃均正常，设置页卡片的黑角消失，`gpu-host.log` 无 `HeapTexture` 拒绝。
+
+### 9. 2026-12-10：图标渲染慢、`iconservicesagent` 高 CPU
+- **根因**：`FEAT_CSSC` 指令逐条 `SIGILL` 软模拟。
+- **修复**：**[kernel/isa_compat.cpp](kernel/isa_compat.cpp)** / **[kernel/loader.cpp](kernel/loader.cpp)**：共享缓存中同一处陷入 32 次后，改写成跳到等价代码的 `b`（保持标志位、寄存器与红区不变）；代码区后预留 slab，子进程经 fork/exec 继承。`libcorecrypto` 除外：开机 FIPS 自检会校验它的代码，改写会让 launchd panic。
+- **验证**：替换代码对拍 120 万次无差异；单次图标渲染 CPU 由 2 万余 tick 降到约 1200 tick。
+
+### 10. 2026-12-10：`heard` 刷日志、小组件空白
+- **[tools/fwprep/launchd.go](tools/fwprep/launchd.go)**：停用 `com.apple.accessibility.heard`（真实 label，不是 `com.apple.heard`）；恢复先前被停用的 WidgetKit 守护进程 `com.apple.chronod`。已有安装用 `IDROID_TARGET=app scripts/prepare-data.sh` 生效。
+- 小组件已能渲染；天气没有定位/网络数据时停在占位样式。启用后首次启动各小组件扩展会占几分钟 CPU，随后归零。
+
 ---
 
 ## 三、现存问题清单（Known / Open Issues）
 
-### 1. 点击系统 App 弹出 `"<App>" Needs to Be Updated` 无法打开（高优先级）
-- **现象**：点击桌面 **Settings（设置）** 等应用时，弹出系统提示：`"Settings" Needs to Be Updated — The developer of this app needs to update it to work with this version of iOS`。
-- **初步定位**：高度怀疑与 `hw.cpusubtype` / `OSKernelCPUSubtype`（当前上报 `12` = `CPU_SUBTYPE_ARM64E_X1`）、`LaunchServices`（`lsd`）或 `MobileInstallation` 对系统 App 切片架构兼容性判定不匹配有关（部分系统 App 二进制仍为 `arm64e` subtype 2 或 `LSApplicationRecord` 校验了某项 sysctl/DeviceTree 属性）。
-- **后续方向**：检查 `Preferences.app` 的 Mach-O `cpusubtype` 与 `lsd` / `SpringBoard` 触发 `Needs to Be Updated` 的具体条件并修复。
+### 1. 小米 18 Fold 展开态内屏（`1878×2670`）与动态折叠切换尚未适配（待开发）
+- **现状**：固定按 iPhone Duo 外屏 `1398×2034 @ 460 ppi` 启动，`registry.go` 裁剪了 `display1` / `dispsec` / `aop-smart-cover`。
+- **后续方向**：适配展开态内屏，并研究折叠/展开联动。
 
-### 2. 系统弹窗毛玻璃背景透明/缺失与部分 HeapTexture 拒绝（中优先级）
-- **现象**：`"Settings" Needs to Be Updated` 弹窗文字与按钮背后的半透明背景/模糊材质缺失，文字直接叠在桌面图标上；`gpu-host.log` 中出现：
-  - `Unsupported(HeapTexture { pixel_format: RGBA16Float })`
-  - `Unsupported(HeapTexture { pixel_format: BGRA8Unorm })`
-- **初步定位**：可能与 `reims-vgpu` / `metal2vulkan` 拒绝 Mali 上的部分 HeapTexture 分配，或启动参数里的 `CA_DISABLE_COMPUTE_BLUR=1` 有关。
-- **后续方向**：在 Mali 上排查 `metal2vulkan` 的 HeapTexture 限制与 `CA_DISABLE_COMPUTE_BLUR=1` 对 Liquid Glass / 系统弹窗背景材质的影响。
+### 2. 默认壁纸为空黑背景（已知权衡）
+- **现状**：`MercuryPosterExtension.appex` 因 `metal2vulkan` 未实现 `ProgramScopeResource` 而被移至 `.pruned/`。
+- **后续方向**：待 `metal2vulkan` 支持后恢复；设置现已可打开，可尝试在「墙纸」里自选（未验证）。
 
-### 3. 开机首次渲染图标期间 `iconservicesagent` 瞬时高 CPU（中优先级）
-- **现象**：开机后生成桌面 20 个图标缓存期间，`iconservicesagent` 会有 3-4 个线程满载约数十秒（且内核态 `stime` 约为用户态 `utime` 的 2 倍）；**图标缓存完成后空闲 CPU 归零（0%）**。
-- **根因**：由于启用了 `RB_DISABLE_GPU=1`，图标由 CPU 渲染；`arm64e_x1` 固件中的 `FEAT_CSSC` 指令（`smax`/`smin`/`umax`/`umin`/`abs`/`cnt`/`ctz`）在玄戒 O3 上未静态重写，像素热循环里高频触发 `SIGILL` 进出 `kernel/isa_compat.cpp` 软模拟。
-- **后续方向**：评估对高频 `FEAT_CSSC` 路径增加静态重写/跳板优化，或评估在 Mali 上安全恢复部分 GPU 图标渲染。
+### 3. `tests/guest/bootfixes` 在本机失败
+- 未改动的 `9d15185` 上同样失败，尚未排查。
 
-### 4. 后台进程 `heard` 持续高频刷日志（中优先级）
-- **现象**：`logdata.statistics.0.txt` 显示 `/System/Library/PrivateFrameworks/HearingCore.framework/heard` 占全系统 `logd` 日志量的 **88.8%**（约每 3 分钟写入 ~58 MB），同时是后台第二高 CPU 消耗进程。
-- **后续方向**：确认无依赖副作用后，将 `com.apple.heard` 加入 `tools/fwprep/data.go` 的 `launchdDisabledLabels`（并排查 `SpringBoard` 占 ~10% 日志的原因）。
-
-### 5. 桌面小组件（Weather / Calendar）显示空白（低优先级）
-- **现象**：主屏顶部的 Weather 和 Calendar 小组件显示为纯白圆角卡片。
-- **初步定位**：可能受无网络/定位服务、缺少相关后台 daemon 或 `WidgetRenderer_Default` 在 `RB_DISABLE_GPU=1` 下的渲染路径影响。
-
-### 6. 小米 18 Fold 展开态内屏（`1878×2670`）与动态折叠切换尚未适配（待开发）
-- **现状**：目前固定按 iPhone Duo 外屏 `1398×2034 @ 460 ppi` 启动，且为了保证单屏触控正常，已在 `registry.go` 临时裁剪 `display1` / `dispsec` / `aop-smart-cover`。
-- **后续方向**：适配展开态内屏 `1878×2670`（比例 `0.703` 与小米 18 Fold 内屏 `1672×2364` 比例 `0.707` 高度一致），并研究折叠/展开状态联动切换。
-
-### 7. 默认壁纸为空黑背景（已知权衡）
-- **现状**：为解决 `MercuryPosterExtension.appex` 在 `metal2vulkan` 下因 `ProgramScopeResource` 未实现导致的无限崩溃重启，已将其移至 `.pruned/`，因此桌面默认显示纯黑背景。
-- **后续方向**：待上游 `metal2vulkan` 支持 `ProgramScopeResource` 后可恢复动态壁纸，或预置静态壁纸。
+### 4. 启用小组件后的零星崩溃（低优先级）
+- 每次开机 `WorldClockWidget` 崩溃约 3 次后停止，`chronod` 崩溃 1 次后由 launchd 重启；未见持续重启，桌面小组件照常显示。`PassbookWidgetsExtension` / `ScreenTimeWidgetExtension` 会被系统以 signal 9 结束。
