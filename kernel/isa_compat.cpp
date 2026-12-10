@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -285,6 +286,114 @@ bool pauth_lr(mcontext_t& m, uint32_t insn) {
   return false;
 }
 
+// ---- FEAT_CSSC replaced in place -----------------------------------------------------------------
+//
+// A trap and its emulation take microseconds; code that draws in software meets these
+// instructions once a pixel. One of the shared cache's that has trapped kHot times in this
+// process becomes a branch to the same in other instructions (and no flag, register or word
+// of the stack above the red zone changed), in the slab of its mapping. Children inherit it
+// (fork) and their programs go on with it (exec keeps the cache's code: vm::reset_keeping).
+
+struct Slab { uint64_t code_lo, code_hi, at, end; };
+constexpr int kMaxSlabs = 64;
+Slab g_slabs[kMaxSlabs];
+int g_nslabs;
+Slab g_left_alone;  // code_lo, code_hi
+bool g_cssc;  // the processor has it
+std::atomic_flag g_slab_lock = ATOMIC_FLAG_INIT;
+
+constexpr uint32_t kHot = 32;
+struct Site { std::atomic<uint64_t> pc; std::atomic<uint32_t> hits; };
+Site g_sites[4096];  // by address, one to a place: a collision starts the count again
+
+// Whether what is at a place now is a replacement's branch: another thread's, made after
+// this one's trap.
+bool to_slab(uint64_t pc, uint32_t insn) {
+  if ((insn >> 26) != 5) return false;
+  const uint64_t to = pc + static_cast<int64_t>(static_cast<int32_t>(insn << 6) >> 4);
+  for (int i = 0; i < g_nslabs; ++i)
+    if (pc >= g_slabs[i].code_lo && pc < g_slabs[i].code_hi && to >= g_slabs[i].code_hi && to < g_slabs[i].end)
+      return true;
+  return false;
+}
+
+// The instructions that do what `insn` does, or 0 of them: one that is not handled.
+int replacement(uint32_t insn, uint32_t* w) {
+  const uint32_t sf = insn & 0x80000000u;
+  const unsigned rn = (insn >> 5) & 31u, rd = insn & 31u;
+  int n = 0;
+  if ((insn & 0x7ffffc00u) == 0x5ac01800u) {  // CTZ
+    w[n++] = sf | 0x5ac00000u | rn << 5 | rd;  // rbit rd, rn
+    w[n++] = sf | 0x5ac01000u | rd << 5 | rd;                  // clz rd, rd
+    return n;
+  }
+  const bool abs = (insn & 0x7ffffc00u) == 0x5ac02000u;
+  const bool reg = (insn & 0x7fe0f000u) == 0x1ac06000u;
+  const bool imm = (insn & 0x7ff00000u) == 0x11c00000u;
+  if (!abs && !reg && !imm) return 0;
+  const unsigned opc = reg ? (insn >> 10) & 3u : (insn >> 18) & 3u;
+  unsigned rm = abs ? 31u : (insn >> 16) & 31u;
+  // Two registers that the instruction has nothing to do with, put below the red zone.
+  unsigned t[2];
+  for (unsigned r = 9, k = 0; k < 2; ++r)
+    if (r != rd && r != rn && (imm || r != rm)) t[k++] = r;
+  w[n++] = 0xa9800000u | (static_cast<uint32_t>(-160 / 8) & 0x7f) << 15 | t[1] << 10 | 31u << 5 | t[0];  // stp, [sp, #-160]!
+  w[n++] = 0xd53b4200u | t[0];  // mrs t0, nzcv
+  if (imm) {
+    rm = t[1];
+    const uint32_t imm8 = (insn >> 10) & 0xffu;
+    if (!(opc & 1) && (imm8 & 0x80)) w[n++] = 0x92800000u | (~imm8 & 0xffu) << 5 | rm;  // movn
+    else w[n++] = 0xd2800000u | imm8 << 5 | rm;                                          // movz
+  }
+  w[n++] = sf | 0x6b00001fu | rm << 16 | rn << 5;  // cmp rn, rm
+  if (abs) {
+    w[n++] = sf | 0x5a800400u | rn << 16 | 5u << 12 | rn << 5 | rd;  // csneg rd, rn, rn, pl
+  } else {
+    static const uint32_t kCond[] = {10, 2, 13, 9};  // SMAX ge, UMAX hs, SMIN le, UMIN ls
+    w[n++] = sf | 0x1a800000u | rm << 16 | kCond[opc] << 12 | rn << 5 | rd;  // csel rd, rn, rm
+  }
+  w[n++] = 0xd51b4200u | t[0];  // msr nzcv, t0
+  w[n++] = 0xa8c00000u | (160 / 8) << 15 | t[1] << 10 | 31u << 5 | t[0];  // ldp, [sp], #160
+  return n;
+}
+
+void trapped(uint64_t pc, uint32_t insn) {
+  if (!g_nslabs || (pc >= g_left_alone.code_lo && pc < g_left_alone.code_hi)) return;
+  Site& site = g_sites[(pc >> 2) % std::size(g_sites)];
+  if (site.pc.load(std::memory_order_relaxed) != pc) {
+    site.pc.store(pc, std::memory_order_relaxed);
+    site.hits.store(1, std::memory_order_relaxed);
+    return;
+  }
+  if (site.hits.fetch_add(1, std::memory_order_relaxed) + 1 < kHot) return;
+  uint32_t w[12];
+  int n = replacement(insn, w);
+  if (!n || g_slab_lock.test_and_set(std::memory_order_acquire)) return;
+  site.hits.store(0, std::memory_order_relaxed);  // and where it cannot be, not soon again
+  for (int i = 0; i < g_nslabs; ++i) {
+    Slab& s = g_slabs[i];
+    if (pc < s.code_lo || pc >= s.code_hi) continue;
+    const uint64_t at = s.at;
+    const auto branch = [](uint64_t from, uint64_t to) {
+      return 0x14000000u | (static_cast<uint32_t>(static_cast<int64_t>(to - from) >> 2) & 0x3ffffffu);
+    };
+    w[n] = branch(at + n * 4, pc + 4);
+    const uint64_t len = (n + 1) * 4;
+    uint32_t now;
+    memcpy(&now, reinterpret_cast<void*>(pc), 4);
+    if (now != insn || at + len > s.end) break;
+    const int saved_errno = errno;
+    const uint32_t b = branch(pc, at);
+    if (vm::write_code(at, w, len, true)) {
+      s.at += len;
+      vm::write_code(pc, &b, 4, true);
+    }
+    errno = saved_errno;
+    break;
+  }
+  g_slab_lock.clear(std::memory_order_release);
+}
+
 // LDAPR{B,H}: a load-acquire, done as LDAR's stronger one. The shared cache's are LDAR
 // already where fwprep ran on a host without RCpc (tools/fwprep/cache.go); this is for the
 // rest (corecrypto, dyld, the programs).
@@ -323,6 +432,7 @@ void init() {
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
+  g_cssc = getauxval(AT_HWCAP2) & (1ull << 34);  // HWCAP2_CSSC
   if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
   if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc)
@@ -330,11 +440,30 @@ void init() {
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "", g_rcpc ? " RCpc" : "");
 }
 
+bool wants_slabs() { return !g_cssc; }
+
+void reset_slabs() {
+  g_nslabs = 0;
+  g_left_alone = {};
+  g_slab_lock.clear();
+}
+
+void add_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len) {
+  if (g_nslabs < kMaxSlabs) g_slabs[g_nslabs++] = {code_lo, code_hi, slab, slab + len};
+}
+
+void leave_alone(uint64_t lo, uint64_t hi) { g_left_alone = {lo, hi, 0, 0}; }
+
 bool emulate(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
+  const uint64_t pc = m.pc;
   uint32_t insn;
-  memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
-  if (pauth_lr(m, insn)) return true;
+  memcpy(&insn, reinterpret_cast<void*>(pc), sizeof insn);
+  if (to_slab(pc, insn)) return true;
+  if (pauth_lr(m, insn)) {
+    trapped(pc, insn);
+    return true;
+  }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);

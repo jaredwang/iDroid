@@ -18,6 +18,7 @@
 
 #include "darwin.h"
 #include "gpu.h"
+#include "isa_compat.h"
 #include "log.h"
 #include "path.h"
 #include "signals.h"
@@ -54,6 +55,8 @@ WrMap g_wr_maps[kMaxWrMaps];
 int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
+uint64_t g_code_maps[kMaxRoRanges];  // where the cache's executable mappings start
+int g_ncode_maps = 0;
 bool g_cache_ready = false;
 bool g_cache_overflow = false;
 
@@ -104,6 +107,7 @@ void map_cache_file(const char* host_path, bool first) {
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
+    if ((cm.init_prot & 4) && g_ncode_maps < kMaxRoRanges) g_code_maps[g_ncode_maps++] = cm.addr;
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
     if ((cm.addr & (vm::kPage - 1)) || (cm.size & (vm::kPage - 1))) {
       g_cache_overflow = true;
@@ -416,6 +420,58 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
+// The code of corecrypto, which checks it against a digest as iOS boots (FIPS_POST, whose
+// failure is launchd's panic).
+void leave_corecrypto_alone() {
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(g_cache.base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(g_cache.base + images[0] + i * sizeof info), sizeof info);
+    if (strcmp(reinterpret_cast<const char*>(g_cache.base + info.path_offset),
+               "/usr/lib/system/libcorecrypto.dylib") != 0)
+      continue;
+    const auto* mh = reinterpret_cast<const uint8_t*>(info.address);
+    const uint32_t ncmds = rd<uint32_t>(mh + 16), size = rd<uint32_t>(mh + 20);
+    for (uint32_t at = 0, k = 0; k < ncmds && at + 72 <= size; ++k) {
+      const uint8_t* c = mh + 32 + at;
+      if (rd<uint32_t>(c) == 0x19 && strncmp(reinterpret_cast<const char*>(c + 8), "__TEXT", 16) == 0) {
+        const uint64_t lo = rd<uint64_t>(c + 24);
+        isa_compat::leave_alone(lo, lo + rd<uint64_t>(c + 32));
+      }
+      at += rd<uint32_t>(c + 4);
+    }
+  }
+}
+
+bool is_code_mapping(uint64_t addr) {
+  return std::find(g_code_maps, g_code_maps + g_ncode_maps, addr) != g_code_maps + g_ncode_maps;
+}
+
+// Memory for isa_compat's replacements of instructions, one slab behind each of the cache's
+// large code mappings. They are some 125 MiB, every 132 MiB: what lies between a mapping's
+// end and 128 MiB from its start is within a branch's reach of all of it.
+void reserve_isa_slabs() {
+  constexpr uint64_t kSlab = 0x80000, kReach = 0x8000000, kLarge = 0x1000000;
+  const int n = g_nro_ranges;  // the slabs are added to them
+  for (int i = 0; i < n; ++i) {
+    const vm::Range code = g_ro_ranges[i];
+    if (code.hi - code.lo < kLarge || !is_code_mapping(code.lo)) continue;
+    for (uint64_t a = code.hi; a + kSlab <= code.lo + kReach; a += vm::kPage) {
+      if (!vm::is_free(a, kSlab)) continue;
+      if (g_nro_ranges >= kMaxRoRanges) return;
+      if (mmap(reinterpret_cast<void*>(a), kSlab, PROT_READ | PROT_EXEC,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+        return;
+      vm::mark(a, kSlab, true);
+      g_ro_ranges[g_nro_ranges++] = {a, a + kSlab};
+      isa_compat::add_slab(code.lo, code.hi, a, kSlab);
+      break;
+    }
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -445,8 +501,10 @@ void map_shared_cache(const char* guest_dir) {
   g_nwr_files = 0;
   g_nwr_maps = 0;
   g_nro_ranges = 0;
+  g_ncode_maps = 0;
   g_cache_ready = false;
   g_cache_overflow = false;
+  isa_compat::reset_slabs();
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
   char host[path::kMax];
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
@@ -470,6 +528,10 @@ void map_shared_cache(const char* guest_dir) {
   closedir(d);
   if (gpu::present()) restore_metal_compositor();
   patch_shared_cache_fast_svc();
+  if (isa_compat::wants_slabs()) {
+    reserve_isa_slabs();
+    leave_corecrypto_alone();
+  }
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
