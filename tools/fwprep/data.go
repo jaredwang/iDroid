@@ -25,7 +25,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
 		return err
 	}
-	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl")); err != nil {
+	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1968-4F2A-9C11-006800000001.gl")); err != nil {
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
@@ -123,6 +123,13 @@ var prunedPosterApps = map[string]bool{
 	"WeatherPosterApp.app":      true,
 }
 
+// System ExtensionKit poster extensions whose shaders rely on Metal features not yet
+// supported by metal2vulkan (e.g. V68's MercuryPosterExtension uses ProgramScopeResource)
+// and otherwise crash-loop in the background.
+var prunedPosterExtensions = map[string]bool{
+	"MercuryPosterExtension.appex": true,
+}
+
 func moveReplace(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
@@ -165,6 +172,15 @@ func stageSystemApps(root string) error {
 
 	for name := range prunedPosterApps {
 		src := filepath.Join(apps, name)
+		if _, err := os.Lstat(src); err == nil {
+			if err := moveReplace(src, filepath.Join(pruned, name)); err != nil {
+				return err
+			}
+		}
+	}
+	extDir := filepath.Join(root, "System/Library/ExtensionKit/Extensions")
+	for name := range prunedPosterExtensions {
+		src := filepath.Join(extDir, name)
 		if _, err := os.Lstat(src); err == nil {
 			if err := moveReplace(src, filepath.Join(pruned, name)); err != nil {
 				return err

@@ -63,3 +63,30 @@ Long-press iDroid's icon → **Settings** → **Share logs**, after the problem 
 app again (each boot overwrites the log), and attach the ZIP file to a
 [bug report](https://github.com/tiann/iDroid/issues/new/choose). A report without logs is closed
 after a week.
+
+## Xiaomi 18 Fold (XRing O3 / Mali-G2-Ultra-NX) & iPhone Duo (`iPhone19,4` / `24B91034`) port
+
+This fork adapts iDroid to Xiaomi 18 Fold (HyperOS, XRing O3, Mali-G2-Ultra-NX MC16) and switches
+the guest firmware to iPhone Duo (`iPhone19,4` / `V68AP` / iOS 27.2.1 `24B91034`, `arm64e_x1`).
+Full porting notes and verification results are recorded in [PORTING-LOG.md](PORTING-LOG.md).
+
+Current open issues on this branch:
+
+- **Launching system apps shows `"<App>" Needs to Be Updated`**: tapping Settings (and likely other
+  system apps) pops up `"Settings" Needs to Be Updated — The developer of this app needs to update
+  it to work with this version of iOS`. Suspected mismatch between `hw.cpusubtype` /
+  `OSKernelCPUSubtype` (`CPU_SUBTYPE_ARM64E_X1 = 12`) and `LaunchServices` architecture checks.
+- **Alert dialog backdrop / blur missing**: system alert sheets render transparent without frosted
+  glass blur behind the text; `gpu-host.log` also records Mali `Unsupported(HeapTexture)` refusals
+  for `RGBA16Float` and `BGRA8Unorm` (and `CA_DISABLE_COMPUTE_BLUR=1` is currently active).
+- **Boot-time CPU spike in `iconservicesagent`**: during initial Home Screen icon generation under
+  `RB_DISABLE_GPU=1`, unpatched `arm64e_x1` `FEAT_CSSC` instructions trap via `SIGILL` into
+  `kernel/isa_compat.cpp` (`stime ≈ 2× utime`). Idle CPU drops to 0% once icons finish caching.
+- **Background `heard` log spam**: `HearingCore.framework/heard` produces ~88.8% of `logd` volume
+  (~58 MB / 3 min) and is the #2 background CPU consumer.
+- **Weather / Calendar widgets render blank white** on the Home Screen.
+- **Unfolded inner screen (`1878×2670`) not yet wired**: currently fixed to the `1398×2034` outer
+  display, with `display1`, `dispsec`, and `aop-smart-cover` pruned in `tools/fwprep/registry.go`
+  so touch input works on the single emulated panel.
+- **No default wallpaper**: `MercuryPosterExtension.appex` is pruned because `V68::Sky::frag` uses
+  `ProgramScopeResource` (not yet implemented in `metal2vulkan`), leaving a solid black background.

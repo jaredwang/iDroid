@@ -54,14 +54,32 @@ func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&
 // what must be there otherwise). New ones go here; `fwprep cache -patch-only` adds them to
 // a prepared cache.
 var codePatches = []codePatch{
-	// QuartzCore: no Metal device exists, so the window server composites in software.
-	// CA::WindowServer::AccelServer::renderer() becomes a jump to Server::sw_renderer()
-	// (the CPU renderer every server carries); render_update/render_surface take whatever
-	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
-	// kernel/loader.cpp.)
+	// iPhone14,7 (24B156) QuartzCore:
+	// CA::WindowServer::AccelServer::renderer() -> Server::sw_renderer()
 	{0x184301BB4, []uint32{0xD503237F}, []uint32{branch(0x184301BB4, 0x1846713D8)}},
-	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
+	// CAMetalContextCreate() -> return NULL at once.
 	{0x1846BA540, nil, []uint32{0xD2800000, 0xD65F03C0}},
+}
+
+var codePatchesX1 = []codePatch{
+	// iPhone19,4 (24B91034, dyld_v1arm64ex1) QuartzCore:
+	// Note: rewriteCode already turns pacibsppc (0xDAC1A7FE) into nop (0xD503201F) before
+	// applyCodePatches runs.
+	// CA::WindowServer::AccelServer::renderer() -> Server::sw_renderer()
+	{0x18428D57C, []uint32{insnNop}, []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
+	// CAMetalContextCreate() -> return NULL at once.
+	{0x18463BC0C, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	// CASecureIndicatorLayer: no Exclaves SIL hardware is emulated; skip indicator name
+	// validation (b.ne -> b 0x1843E43FC) so SpringBoard does not raise CASecureIndicatorLayerInvalidName.
+	{0x1843E43B8, []uint32{0x54000221}, []uint32{branch(0x1843E43B8, 0x1843E43FC)}},
+	// Force 8-bit BGRA framebuffer on iPhone19,4 (V68AP) instead of 10-bit two-plane
+	// RGB10A8_2P_XR10 ('b3a8'):
+	// 1) CADeviceUseCIF10 dispatch_once (0x18439372c): replace bl MGGetBoolAnswer("HasExtendedColorDisplay")
+	//    with mov w0, #0 so QuartzCore surfaces default to 8-bit BGRA without racing cfprefsd.
+	{0x184393754, []uint32{0x94F70497}, []uint32{0x52800000}},
+	// 2) CA::WindowServer::IOMFBDisplay pixel format selector (0x1842d7f68): skip the 'b3a8'
+	//    branches at 0x1842d8058..0x1842d809c and branch straight to 'BGRA' at 0x1842d80a0.
+	{0x1842D8058, []uint32{0xF9400290}, []uint32{branch(0x1842D8058, 0x1842D80A0)}},
 }
 
 var le = binary.LittleEndian
@@ -197,15 +215,40 @@ func plainLdapr(w uint32) uint32 {
 // plainPauth is w's plain form, or 0 where w is none of the rewritten ones.
 func plainPauth(w uint32) uint32 {
 	switch {
-	case w == insnRetaa || w == insnRetab:
+	case w == insnRetaa || w == insnRetab ||
+		w&0xFFFFFBE0 == 0xD65F0BE0 || // RETAASPPCR/RETABSPPCR Xm (and RETAA/RETAB)
+		w&0xFFC0001F == 0x5500001F: // RETAASPPC/RETABSPPC #imm (FEAT_PAuth_LR)
 		return insnRet
 	case w&authBranchMask == authBranchReg,
 		w&authBranchMask == authBranchZero && w&0x1F == 0x1F:
 		return insnBr | w&(1<<21) | w&(0x1F<<5)
 	case w&pacAutMask == pacAut,
 		w&pacAutMask == pacAutZero && (w>>5)&0x1F == 0x1F,
-		w&xpacdMask == xpacd:
+		w&xpacdMask == xpacd,
+		w&0xFFFFDBFF == 0xDAC183FE, // PAC{I,NBI}{A,B}SPPC (FEAT_PAuth_LR)
+		w&0xFFFFCBFF == 0xDAC18BFE, // {PAC,AUT}I{A,B}171615 (FEAT_PAuth_LR)
+		w&0xFFFFF81F == 0xDAC1901E, // AUTI{A,B}SPPCR Xm (FEAT_PAuth_LR)
+		w&0xFFC0001F == 0xF380001F: // AUTI{A,B}SPPC #imm (FEAT_PAuth_LR)
 		return insnNop
+	case w&0xFFE0E000 == 0x9A002000 || w&0xFFE0E000 == 0xDA002000: // ADDPT/SUBPT (FEAT_CPA)
+		isSub := (w >> 30) & 1
+		rm, imm3, rn, rd := (w>>16)&0x1F, (w>>10)&7, (w>>5)&0x1F, w&0x1F
+		if rn != 31 && rd != 31 {
+			base := uint32(0x8B000000)
+			if isSub != 0 {
+				base = 0xCB000000
+			}
+			return base | rm<<16 | imm3<<10 | rn<<5 | rd
+		}
+		if imm3 <= 4 {
+			base := uint32(0x8B206000)
+			if isSub != 0 {
+				base = 0xCB206000
+			}
+			return base | rm<<16 | imm3<<10 | rn<<5 | rd
+		}
+	case w&0xFFE00000 == 0x9B600000: // MADDPT/MSUBPT (FEAT_CPA)
+		return w &^ 0x00600000
 	case w&ldraaMask == ldraa:
 		rn, rt := (w>>5)&0x1F, w&0x1F
 		off := (int32((w>>12)&0x1FF) - int32((w>>13)&0x200)) * 8 // S:imm9, signed, in bytes
@@ -304,8 +347,12 @@ func installName(b []byte, cmds [][3]uint64) string {
 }
 
 func applyCodePatches(b []byte) (int, error) {
+	patches := codePatches
+	if strings.HasPrefix(string(b[:15]), "dyld_v1arm64ex1") {
+		patches = codePatchesX1
+	}
 	done := 0
-	for _, p := range codePatches {
+	for _, p := range patches {
 		for _, m := range plainMappings(b) {
 			if p.addr < m.addr || p.addr >= m.addr+m.size {
 				continue
@@ -471,6 +518,11 @@ func patchCache(dir string) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
+			for _, m := range plainMappings(b) {
+				if m.initp&4 != 0 {
+					rewriteCode(b, m, Options{})
+				}
+			}
 			_, err := applyCodePatches(b)
 			return err
 		}); err != nil {
@@ -484,7 +536,7 @@ func patchCache(dir string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
 	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))

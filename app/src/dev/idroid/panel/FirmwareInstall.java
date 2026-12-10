@@ -168,7 +168,7 @@ final class FirmwareInstall {
             process = null;
             if (socketPath != null) socketPath.delete();
             if (local != null) {
-                new File(FirmwareDownload.dir(context), "DeviceTree.d27ap.im4p.local").delete();
+                new File(FirmwareDownload.dir(context), "DeviceTree.v68ap.im4p.local").delete();
                 if (status.phase != Phase.DONE) deleteTree(staging);
             }
         }

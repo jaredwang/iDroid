@@ -67,8 +67,17 @@ if command -v go >/dev/null; then
   MODS="$(go env GOMODCACHE)"
   mkdir -p "$O/assets"
   {
-    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo
+    echo "== Go $(go env GOVERSION)"
+    GOROOT_DIR="$(go env GOROOT)"
+    if [ -f "$GOROOT_DIR/LICENSE" ]; then cat "$GOROOT_DIR/LICENSE"
+    elif [ -f "$GOROOT_DIR/../LICENSE" ]; then cat "$GOROOT_DIR/../LICENSE"
+    else echo "(BSD-3-Clause: https://go.dev/LICENSE)"; fi
+    echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
+      if [ "$ver" = "(devel)" ] && [ -f "tools/fwprep/apfs_patch/LICENSE" ]; then
+        echo "== $mod (local patch)"; cat "tools/fwprep/apfs_patch/LICENSE"; echo
+        continue
+      fi
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
       echo "== $mod $ver"

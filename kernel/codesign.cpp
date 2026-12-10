@@ -63,7 +63,11 @@ bool load(const char* guest_path, Sig* s) {
     for (uint32_t i = 0; i < n && i < 8; ++i) {
       uint8_t a[20];
       if (pread(fd, a, 20, 8 + i * 20) != 20) break;
-      if (be32(a) == 0x0100000C) { base = be32(a + 8); if ((be32(a + 4) & 0xff) == 2) break; }
+      if (be32(a) == 0x0100000C) {
+        base = be32(a + 8);
+        uint32_t sub = be32(a + 4) & 0xff;
+        if (sub == 12 || sub == 2) break;
+      }
     }
     pread(fd, h, 32, static_cast<off_t>(base));
   }

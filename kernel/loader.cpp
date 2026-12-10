@@ -47,6 +47,7 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+char g_cache_main_name[64] = "dyld_shared_cache_arm64e";
 char g_wr_files[kMaxWrFiles][path::kMax];
 int g_nwr_files = 0;
 WrMap g_wr_maps[kMaxWrMaps];
@@ -170,10 +171,12 @@ void make_dynamic_region(const char* guest_dir) {
   strcpy(reinterpret_cast<char*>(p + cryptex_off), "/System/Cryptexes/OS");
   uint32_t cache_off = 256;
   memcpy(p + 36, &cache_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cache_off),
-         "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+  char cache_guest_path[256];
+  snprintf(cache_guest_path, sizeof cache_guest_path,
+           "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/%s", g_cache_main_name);
+  strcpy(reinterpret_cast<char*>(p + cache_off), cache_guest_path);
   mprotect(p, len, PROT_READ);
-  register_file(g_cache.dev, g_cache.ino, "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+  register_file(g_cache.dev, g_cache.ino, cache_guest_path);
   (void)guest_dir;
 }
 
@@ -184,21 +187,30 @@ void make_dynamic_region(const char* guest_dir) {
 // another cache: left alone.
 void restore_metal_compositor() {
   struct Word { uint64_t addr; uint32_t patched, original; };
-  static const Word kWords[] = {
+  static const Word kWords14[] = {
       {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
       {0x1846BA540, 0xD2800000, 0xD503237F},  // CAMetalContextCreate: mov x0, #0 / pacibsp
       {0x1846BA544, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
   };
-  for (const Word& w : kWords) {
+  static const Word kWords19[] = {
+      {0x18428D57C, 0x140D9994, 0xD503201F},  // AccelServer::renderer: b sw_renderer / nop (was pacibsppc)
+      {0x18463BC0C, 0xD2800000, 0xD503201F},  // CAMetalContextCreate: mov x0, #0 / nop (was pacibsppc)
+      {0x18463BC10, 0xD65F03C0, 0xA9BE4FF4},  //   ret / stp x20, x19, [sp, #-0x20]!
+  };
+  const Word* words = strstr(g_cache_main_name, "_x1") ? kWords19 : kWords14;
+  for (int i = 0; i < 3; ++i) {
+    const Word& w = words[i];
     auto* p = reinterpret_cast<uint32_t*>(w.addr);
     if (!vm::range_in_guest(w.addr, 4) || (*p != w.patched && *p != w.original)) {
       logf("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
       return;
     }
   }
-  for (const Word& w : kWords)
+  for (int i = 0; i < 3; ++i) {
+    const Word& w = words[i];
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+  }
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
@@ -441,11 +453,16 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-  snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  snprintf(g_cache_main_name, sizeof g_cache_main_name, "dyld_shared_cache_arm64e_x1");
+  snprintf(main_path, sizeof main_path, "%s/%s", host, g_cache_main_name);
+  if (access(main_path, R_OK) != 0) {
+    snprintf(g_cache_main_name, sizeof g_cache_main_name, "dyld_shared_cache_arm64e");
+    snprintf(main_path, sizeof main_path, "%s/%s", host, g_cache_main_name);
+  }
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
-    if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
+    if (!is_cache_file(e->d_name) || strcmp(e->d_name, g_cache_main_name) == 0) continue;
     char p[path::kMax];
     snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     map_cache_file(p, false);
@@ -498,8 +515,10 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
-    register_file(g_cache.dev, g_cache.ino,
-                  "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+    char cache_guest_path[256];
+    snprintf(cache_guest_path, sizeof cache_guest_path,
+             "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/%s", g_cache_main_name);
+    register_file(g_cache.dev, g_cache.ino, cache_guest_path);
     for (int f = 0; f < g_nwr_files; ++f) {
       int fd = open(g_wr_files[f], O_RDONLY | O_CLOEXEC);
       if (fd < 0) fatal("open %s: %s", g_wr_files[f], strerror(errno));
@@ -541,6 +560,56 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
     __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
     ILOG(kLoad, "rewrote %llu tpidr reads at %#llx", (unsigned long long)hits, (unsigned long long)addr);
   }
+}
+
+void rewrite_pauth_lr_sections(const uint8_t* seg_cmd, uint32_t seg_cmd_size, uint64_t slide,
+                               uint64_t seg_vmaddr, uint64_t seg_filesize) {
+  if (seg_cmd_size < 72) return;
+  uint32_t nsects = rd<uint32_t>(seg_cmd + 64);
+  uint64_t hits = 0;
+  for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80 <= seg_cmd_size; ++s) {
+    const uint8_t* sect = seg_cmd + 72 + s * 80;
+    uint64_t saddr = rd<uint64_t>(sect + 32) + slide;
+    uint64_t ssize = rd<uint64_t>(sect + 40);
+    uint32_t sflags = rd<uint32_t>(sect + 64);
+    if ((sflags & (0x80000000u | 0x00000400u)) == 0) continue;
+    if (saddr < seg_vmaddr || saddr + ssize > seg_vmaddr + seg_filesize) continue;
+    auto* w = reinterpret_cast<uint32_t*>(saddr);
+    uint64_t n = ssize / 4;
+    for (uint64_t i = 0; i < n; ++i) {
+      uint32_t insn = w[i];
+      if ((insn & 0xFFFFDBFFu) == 0xDAC183FEu ||  // PAC{I,NBI}{A,B}SPPC
+          (insn & 0xFFFFCBFFu) == 0xDAC18BFEu ||  // {PAC,AUT}I{A,B}171615
+          (insn & 0xFFFFF81Fu) == 0xDAC1901Eu ||  // AUTI{A,B}SPPCR Xm
+          (insn & 0xFFC0001Fu) == 0xF380001Fu) {  // AUTI{A,B}SPPC #imm
+        w[i] = 0xD503201Fu;  // nop
+        ++hits;
+      } else if ((insn & 0xFFC0001Fu) == 0x5500001Fu ||  // RET{AA,AB}SPPC #imm
+                 (insn & 0xFFFFFBE0u) == 0xD65F0BE0u) {  // RET{AA,AB}SPPCR Xm
+        w[i] = 0xD65F03C0u;  // ret
+        ++hits;
+      } else if ((insn & 0xFFE0E000u) == 0x9A002000u ||  // ADDPT (FEAT_CPA)
+                 (insn & 0xFFE0E000u) == 0xDA002000u) {  // SUBPT (FEAT_CPA)
+        bool is_sub = (insn >> 30) & 1u;
+        uint32_t rm = (insn >> 16) & 31u, imm3 = (insn >> 10) & 7u, rn = (insn >> 5) & 31u, rd = insn & 31u;
+        if (rn != 31u && rd != 31u) {
+          w[i] = (is_sub ? 0xCB000000u : 0x8B000000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+          ++hits;
+        } else if (imm3 <= 4u) {
+          w[i] = (is_sub ? 0xCB206000u : 0x8B206000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+          ++hits;
+        }
+      } else if ((insn & 0xFFE00000u) == 0x9B600000u) {  // MADDPT/MSUBPT (FEAT_CPA)
+        w[i] = insn & ~0x00600000u;
+        ++hits;
+      }
+    }
+    if (hits)
+      __builtin___clear_cache(reinterpret_cast<char*>(saddr), reinterpret_cast<char*>(saddr + ssize));
+  }
+  if (hits)
+    ILOG(kLoad, "rewrote %llu PAuth_LR insns at %#llx", (unsigned long long)hits,
+         (unsigned long long)seg_vmaddr);
 }
 
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
@@ -601,6 +670,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
+            rewrite_pauth_lr_sections(c, size, slide, vmaddr, filesize);
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);

@@ -166,6 +166,124 @@ bool address_pac(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// FEAT_PAuth_LR (ARMv9.5, arm64e_x1): pointers are unsigned with keys disabled, so PC-salted
+// PAC/AUT instructions are no-ops and RET{AA,AB}SPPC{,R} return via x30.
+bool pauth_lr(mcontext_t& m, uint32_t insn) {
+  if ((insn & 0xffffdbffu) == 0xdac183feu ||  // PAC{I,NBI}{A,B}SPPC
+      (insn & 0xffffcbffu) == 0xdac18bfeu ||  // {PAC,AUT}I{A,B}171615
+      (insn & 0xfffff81fu) == 0xdac1901eu ||  // AUTI{A,B}SPPCR Xm
+      (insn & 0xffc0001fu) == 0xf380001fu) {  // AUTI{A,B}SPPC #imm
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffc0001fu) == 0x5500001fu ||  // RET{AA,AB}SPPC #imm
+      (insn & 0xfffffbe0u) == 0xd65f0be0u) {  // RET{AA,AB}SPPCR Xm
+    const uint64_t target = m.regs[30];
+    if ((target & 3) || !vm::range_in_guest(target, 4)) return false;
+    m.pc = target;
+    return true;
+  }
+  if ((insn & 0xffe0e000u) == 0x9a002000u || (insn & 0xffe0e000u) == 0xda002000u) {  // ADDPT/SUBPT
+    const bool is_sub = (insn >> 30) & 1u;
+    const unsigned rm = (insn >> 16) & 31u, shift = (insn >> 10) & 7u;
+    const unsigned rn = (insn >> 5) & 31u, rd = insn & 31u;
+    const uint64_t lhs = rn == 31u ? m.sp : m.regs[rn];
+    const uint64_t rhs = (rm == 31u ? 0ull : m.regs[rm]) << shift;
+    const uint64_t res = is_sub ? (lhs - rhs) : (lhs + rhs);
+    if (rd == 31u) m.sp = res;
+    else m.regs[rd] = res;
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffe00000u) == 0x9b600000u) {  // MADDPT/MSUBPT
+    const bool is_sub = (insn >> 15) & 1u;
+    const unsigned rm = (insn >> 16) & 31u, ra = (insn >> 10) & 31u;
+    const unsigned rn = (insn >> 5) & 31u, rd = insn & 31u;
+    const uint64_t vn = rn == 31u ? 0ull : m.regs[rn];
+    const uint64_t vm = rm == 31u ? 0ull : m.regs[rm];
+    const uint64_t va = ra == 31u ? 0ull : m.regs[ra];
+    const uint64_t prod = vn * vm;
+    if (rd != 31u) m.regs[rd] = is_sub ? (va - prod) : (va + prod);
+    m.pc += 4;
+    return true;
+  }
+  // FEAT_CSSC (ARMv8.9): ABS, CNT, CTZ, SMAX/UMAX/SMIN/UMIN (reg and imm).
+  const uint32_t cssc1 = insn & 0x7ffffc00u;
+  if (cssc1 == 0x5ac01800u || cssc1 == 0x5ac01c00u || cssc1 == 0x5ac02000u) {
+    const bool is64 = (insn >> 31) != 0;
+    const unsigned rn = (insn >> 5) & 31u, rd = insn & 31u;
+    const uint64_t v = rn == 31u ? 0ull : (is64 ? m.regs[rn] : static_cast<uint32_t>(m.regs[rn]));
+    uint64_t res = 0;
+    if (cssc1 == 0x5ac01800u) {  // CTZ
+      res = is64 ? std::countr_zero(v) : std::countr_zero(static_cast<uint32_t>(v));
+    } else if (cssc1 == 0x5ac01c00u) {  // CNT
+      res = is64 ? std::popcount(v) : std::popcount(static_cast<uint32_t>(v));
+    } else {  // ABS
+      if (is64) {
+        int64_t sv = static_cast<int64_t>(v);
+        res = sv < 0 ? static_cast<uint64_t>(0ull - v) : v;
+      } else {
+        uint32_t v32 = static_cast<uint32_t>(v);
+        int32_t sv = static_cast<int32_t>(v32);
+        res = sv < 0 ? static_cast<uint32_t>(0u - v32) : v32;
+      }
+    }
+    if (rd != 31u) m.regs[rd] = is64 ? res : static_cast<uint32_t>(res);
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0x7fe0f000u) == 0x1ac06000u || (insn & 0x7ff00000u) == 0x11c00000u) {
+    const bool is_reg = (insn & 0x7fe0f000u) == 0x1ac06000u;
+    const bool is64 = (insn >> 31) != 0;
+    const unsigned opc = is_reg ? ((insn >> 10) & 3u) : ((insn >> 18) & 3u);
+    const unsigned rn = (insn >> 5) & 31u, rd = insn & 31u;
+    const uint64_t lhs = rn == 31u ? 0ull : (is64 ? m.regs[rn] : static_cast<uint32_t>(m.regs[rn]));
+    uint64_t rhs = 0;
+    if (is_reg) {
+      const unsigned rm = (insn >> 16) & 31u;
+      rhs = rm == 31u ? 0ull : (is64 ? m.regs[rm] : static_cast<uint32_t>(m.regs[rm]));
+    } else {
+      const uint8_t imm8 = static_cast<uint8_t>((insn >> 10) & 0xffu);
+      const bool is_signed = (opc == 0u || opc == 2u);
+      rhs = is_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(imm8))) : uint64_t{imm8};
+    }
+    uint64_t res = 0;
+    if (is64) {
+      switch (opc) {
+        case 0: res = static_cast<int64_t>(lhs) > static_cast<int64_t>(rhs) ? lhs : rhs; break;
+        case 1: res = lhs > rhs ? lhs : rhs; break;
+        case 2: res = static_cast<int64_t>(lhs) < static_cast<int64_t>(rhs) ? lhs : rhs; break;
+        default: res = lhs < rhs ? lhs : rhs; break;
+      }
+    } else {
+      uint32_t a = static_cast<uint32_t>(lhs), b = static_cast<uint32_t>(rhs);
+      switch (opc) {
+        case 0: res = static_cast<int32_t>(a) > static_cast<int32_t>(b) ? a : b; break;
+        case 1: res = a > b ? a : b; break;
+        case 2: res = static_cast<int32_t>(a) < static_cast<int32_t>(b) ? a : b; break;
+        default: res = a < b ? a : b; break;
+      }
+    }
+    if (rd != 31u) m.regs[rd] = is64 ? res : static_cast<uint32_t>(res);
+    m.pc += 4;
+    return true;
+  }
+  // Apple TPRO permission toggle (tchangeb/tchangef) and MTE irg/stg/ldg fallbacks.
+  if ((insn & 0xfff80000u) == 0xd5900000u) {
+    m.pc += 4;
+    return true;
+  }
+  if ((insn & 0xffe0fc00u) == 0x9ac01000u) {  // IRG Xd, Xn, Xm
+    const unsigned rn = (insn >> 5) & 31u, rd = insn & 31u;
+    const uint64_t v = rn == 31u ? m.sp : m.regs[rn];
+    if (rd == 31u) m.sp = v;
+    else m.regs[rd] = v;
+    m.pc += 4;
+    return true;
+  }
+  return false;
+}
+
 // LDAPR{B,H}: a load-acquire, done as LDAR's stronger one. The shared cache's are LDAR
 // already where fwprep ran on a host without RCpc (tools/fwprep/cache.go); this is for the
 // rest (corecrypto, dyld, the programs).
@@ -212,10 +330,11 @@ void init() {
 }
 
 bool emulate(ucontext_t* uc) {
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  if (pauth_lr(m, insn)) return true;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {

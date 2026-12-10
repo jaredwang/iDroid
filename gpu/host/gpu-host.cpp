@@ -2676,7 +2676,7 @@ class Host {
 int main(int argc, char** argv) {
   int arg = 1;
   const char* relay = nullptr;
-  uint32_t mode_width = 1170, mode_height = 2532;
+  uint32_t mode_width = 1398, mode_height = 2034;
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {

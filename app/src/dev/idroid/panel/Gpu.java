@@ -128,11 +128,13 @@ final class Gpu {
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1");
-        // iOS draws as often as this screen refreshes at its fastest.
+        // iOS draws as often as this screen refreshes at its fastest (capped at ProMotion 120 Hz;
+        // some LTPO/foldable panels report 240/360 Hz vsync modes).
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        int hz = Math.min(120, Math.round(fastest));
+        if (hz > 60) Collections.addAll(o, "--refresh", String.valueOf(hz));
         return o;
     }
 

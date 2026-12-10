@@ -901,6 +901,36 @@ index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a3
  libc.workspace = true
  
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
+diff --git a/crates/reims-vgpu-vulkan/build.rs b/crates/reims-vgpu-vulkan/build.rs
+index 9ea16b9d2fb80b856049b9919a3f3d7295e0eb3b..0a431bd7a81445ec9c6a2ec045ec1989d3e81965 100644
+--- a/crates/reims-vgpu-vulkan/build.rs
++++ b/crates/reims-vgpu-vulkan/build.rs
+@@ -239,16 +239,18 @@ fn main() -> Result<(), String> {
+     }
+     write_record(&steps, &out.join(RECORD))?;
+     let dir = std::env::var_os("RVG_METALLIB_DIR");
+-    if !cfg!(target_os = "macos") {
++    let has_metal = cfg!(target_os = "macos")
++        && dir.is_none()
++        && Command::new("xcrun")
++            .args(["-sdk", "macosx", "metal", "--version"])
++            .stdout(std::process::Stdio::null())
++            .stderr(std::process::Stdio::null())
++            .status()
++            .is_ok_and(|s| s.success());
++    if !has_metal {
+         let dir = dir.map_or_else(|| manifest.join(COMMITTED), PathBuf::from);
+         return copy_checked(&steps, &dir, &out);
+     }
+-    if dir.is_some() {
+-        println!(
+-            "cargo:warning=RVG_METALLIB_DIR is ignored on a Mac, which compiles its metallibs \
+-             with its own Xcode"
+-        );
+-    }
+     compile(&manifest, &out)?;
+     match std::env::var_os("RVG_METALLIB_EXPORT") {
+         Some(dir) => export(&steps, &out, Path::new(&dir)),
 diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
 index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c50318a35 100644
 --- a/crates/reims-vgpu-vulkan/src/answer.rs

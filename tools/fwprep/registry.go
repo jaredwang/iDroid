@@ -434,24 +434,39 @@ func buildRegistry(dt *dtNode) *regNode {
 	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
 	// for a baseband that never boots.
 	drop(tree, "baseband")
+	// No hardware Secure Indicator Light (Dynamic Island / Exclaves SIL) is emulated.
+	drop(tree, "eic")
+	if cb := find(tree, "core-brightness"); cb != nil {
+		cb.props.del("sil-enabled")
+	}
+	// No foldable smart-cover/hinge sensor or secondary display pipe is emulated yet; without
+	// dropping these, backboardd treats the cover state as closed/delegated to the foldable
+	// shell and suppresses all touch input on the single emulated panel.
+	drop(tree, "aop-smart-cover")
+	drop(tree, "dispsec")
+	drop(tree, "display1")
+	if d0 := find(tree, "display0"); d0 != nil {
+		d0.props.del("surface-type")
+	}
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
 	if disp0 := find(tree, "disp0"); disp0 != nil {
+		disp0.props.del("surface-type")
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
 	}
-	platform := &regNode{name: "D27AP", class: "AppleARMPE",
+	platform := &regNode{name: "V68AP", class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
-		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
-			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
-			{"model", vData("iPhone14,7\x00")}, {"compatible", vData("D27AP\x00iPhone14,7\x00AppleARM\x00")},
+		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0V68")},
+			{"IOPlatformUUID", vStr("6B0E3C9A-1968-4F2A-9C11-006800000001")},
+			{"model", vData("iPhone19,4\x00")}, {"compatible", vData("V68AP\x00iPhone19,4\x00AppleARM\x00")},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
 	return &regNode{name: "Root", class: "IORegistryEntry", chain: []string{"IORegistryEntry", "OSObject"}, planes: 3,
 		id: 0x100000100 - 1, props: vDict{{"IOKitBuildVersion", vStr("Darwin Kernel Version 27.2.0")},
-			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(2)},
+			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(12)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
 		children: []*regNode{platform, tree}}
 }
