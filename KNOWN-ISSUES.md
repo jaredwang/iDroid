@@ -75,5 +75,3 @@ Current open issues on this branch:
 - **Unfolded inner screen (`1878×2670`) not yet wired**: currently fixed to the `1398×2034` outer
   display, with `display1`, `dispsec`, and `aop-smart-cover` pruned in `tools/fwprep/registry.go`
   so touch input works on the single emulated panel.
-- **No default wallpaper**: `MercuryPosterExtension.appex` is pruned because `V68::Sky::frag` uses
-  `ProgramScopeResource` (not yet implemented in `metal2vulkan`), leaving a solid black background.

@@ -123,11 +123,10 @@ var prunedPosterApps = map[string]bool{
 	"WeatherPosterApp.app":      true,
 }
 
-// System ExtensionKit poster extensions whose shaders rely on Metal features not yet
-// supported by metal2vulkan (e.g. V68's MercuryPosterExtension uses ProgramScopeResource)
-// and otherwise crash-loop in the background.
-var prunedPosterExtensions = map[string]bool{
-	"MercuryPosterExtension.appex": true,
+// Poster extensions an earlier version moved aside (metal2vulkan did not take the shaders of
+// V68's default wallpaper, which then crashed again and again): put back where they were.
+var restoredPosterExtensions = []string{
+	"MercuryPosterExtension.appex",
 }
 
 func moveReplace(src, dst string) error {
@@ -179,12 +178,16 @@ func stageSystemApps(root string) error {
 		}
 	}
 	extDir := filepath.Join(root, "System/Library/ExtensionKit/Extensions")
-	for name := range prunedPosterExtensions {
-		src := filepath.Join(extDir, name)
-		if _, err := os.Lstat(src); err == nil {
-			if err := moveReplace(src, filepath.Join(pruned, name)); err != nil {
-				return err
-			}
+	for _, name := range restoredPosterExtensions {
+		src, dst := filepath.Join(pruned, name), filepath.Join(extDir, name)
+		if _, err := os.Lstat(src); err != nil {
+			continue
+		}
+		if _, err := os.Lstat(dst); err == nil {
+			continue
+		}
+		if err := moveReplace(src, dst); err != nil {
+			return err
 		}
 	}
 	return nil

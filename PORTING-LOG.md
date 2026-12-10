@@ -43,7 +43,7 @@
 
 ### 4. `MercuryPosterExtension` 后台崩溃重启修复
 - **根因**：`V68::Sky::frag` 着色器使用了上游 `metal2vulkan` 尚未实现的 `ProgramScopeResource`，导致 `MercuryPosterExtension.appex` 在后台持续崩溃重启。
-- **修复**：在 **[tools/fwprep/data.go](tools/fwprep/data.go)** 增加 `prunedPosterExtensions`，将 `MercuryPosterExtension.appex` 移出至 `/private/var/staged_system_apps/.pruned/`。
+- **修复**：在 **[tools/fwprep/data.go](tools/fwprep/data.go)** 增加 `prunedPosterExtensions`，将 `MercuryPosterExtension.appex` 移出至 `/private/var/staged_system_apps/.pruned/`。（第 11 条已恢复。）
 - **验证**：重启进桌面后 `ikernel.log` 崩溃数降至 **0**。
 
 ### 5. 主帧缓冲从 10-bit `RGB10A8_2P_XR10` 降为 8-bit `BGRA8`
@@ -81,6 +81,11 @@
 - **[tools/fwprep/launchd.go](tools/fwprep/launchd.go)**：停用 `com.apple.accessibility.heard`（真实 label，不是 `com.apple.heard`）；恢复先前被停用的 WidgetKit 守护进程 `com.apple.chronod`。已有安装用 `IDROID_TARGET=app scripts/prepare-data.sh` 生效。
 - 小组件已能渲染；天气没有定位/网络数据时停在占位样式。启用后首次启动各小组件扩展会占几分钟 CPU，随后归零。
 
+### 11. 2026-12-10：恢复默认壁纸（`MercuryPosterExtension`）
+- **着色器**：**[gpu/patches/metal2vulkan.patch](gpu/patches/metal2vulkan.patch)** 支持程序作用域的纹理与采样器绑定，`V68::Sky::frag` 得以编译；**[tools/fwprep/data.go](tools/fwprep/data.go)** 把第 4 条移走的扩展放回原处。
+- **天空一片纯白**：壁纸层会再叠画一次，alpha 只作前景（景深）蒙版，所以图层声明「alpha 未预乘」。Core Animation 用 IOSurface 的 bulk attachments 把这一声明传给 `backboardd`，ikernel 却丢弃了它，天空于是按预乘合成、亮度翻倍。**[kernel/iosurface.cpp](kernel/iosurface.cpp)** 现实现 selector 27 与 trap 9，存入客户端共享的状态页。
+- **验证**：`tests/guest/surfacebulk.c`；真机主屏天空渐变正常。
+
 ---
 
 ## 三、现存问题清单（Known / Open Issues）
@@ -89,12 +94,8 @@
 - **现状**：固定按 iPhone Duo 外屏 `1398×2034 @ 460 ppi` 启动，`registry.go` 裁剪了 `display1` / `dispsec` / `aop-smart-cover`。
 - **后续方向**：适配展开态内屏，并研究折叠/展开联动。
 
-### 2. 默认壁纸为空黑背景（已知权衡）
-- **现状**：`MercuryPosterExtension.appex` 因 `metal2vulkan` 未实现 `ProgramScopeResource` 而被移至 `.pruned/`。
-- **后续方向**：待 `metal2vulkan` 支持后恢复；设置现已可打开，可尝试在「墙纸」里自选（未验证）。
-
-### 3. `tests/guest/bootfixes` 在本机失败
+### 2. `tests/guest/bootfixes` 在本机失败
 - 未改动的 `9d15185` 上同样失败，尚未排查。
 
-### 4. 启用小组件后的零星崩溃（低优先级）
+### 3. 启用小组件后的零星崩溃（低优先级）
 - 每次开机 `WorldClockWidget` 崩溃约 3 次后停止，`chronod` 崩溃 1 次后由 launchd 重启；未见持续重启，桌面小组件照常显示。`PassbookWidgetsExtension` / `ScreenTimeWidgetExtension` 会被系统以 signal 9 结束。

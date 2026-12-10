@@ -1,3 +1,71 @@
+diff --git a/crates/metal2vulkan-air/src/canon/global_binding.rs b/crates/metal2vulkan-air/src/canon/global_binding.rs
+index 3ed40f7e55c31dea3eb2e99dcaa3708763c45103..c75f5ecf4e74db9bc66891239671f584c86648cb 100644
+--- a/crates/metal2vulkan-air/src/canon/global_binding.rs
++++ b/crates/metal2vulkan-air/src/canon/global_binding.rs
+@@ -1,4 +1,4 @@
+-//! Program-scope buffer bindings as buffer parameters.
++//! Program-scope buffer, texture and sampler bindings as parameters.
+ //!
+ //! MSL 3.2 lets a program bind a buffer at program scope (`constant T * constant p
+ //! [[buffer(n)]];`), which every function may read. `xcrun metal` 32023.922 makes it a
+@@ -15,8 +15,9 @@
+ //!
+ //! Three shapes stay refused, each where it is found: an added parameter whose slot another
+ //! parameter of the entry binds ([`shared_slot`]), and, through what pruning keeps, any read of a
+-//! binding that did not become a parameter ([`left`]): a texture's, a sampler's or threadgroup
+-//! memory's, or another read of a buffer's.
++//! binding that did not become a parameter ([`left`]): an array's or threadgroup memory's, or
++//! another read than a load of the pointer. A texture and a sampler bound so (`V68::Sky::frag` of
++//! iOS 27's wallpaper binds its ramps) become parameters as a buffer does.
+ 
+ use crate::abi::{AbiInt, EntryPoint, GlobalBinding, ParamBinding, ParamRole, Slot};
+ use crate::budget::Meter;
+@@ -27,9 +28,21 @@ use super::interface;
+ use super::rewrite::{append_params, apply, scoped, BodyEdit};
+ 
+ /// The space of the pointer a load of binding `b`'s global reads, where `expand` makes such a load
+-/// a parameter: `b` binds one buffer of the device or constant space at a stated slot.
+-fn buffer_space(b: &GlobalBinding) -> Option<AddrSpace> {
++/// a parameter: `b` binds one buffer of the device or constant space, one texture (a handle in the
++/// device space) or one sampler (in the constant space) at a stated slot.
++fn bound_space(b: &GlobalBinding) -> Option<AddrSpace> {
++    let one = |slot: &Slot| {
++        matches!(
++            slot,
++            Slot {
++                index: AbiInt::Const(_),
++                count: AbiInt::Const(1)
++            }
++        )
++    };
+     match &b.role {
++        ParamRole::Texture(arg) if one(&arg.location) => Some(AddrSpace::Device),
++        ParamRole::Sampler { location } if one(location) => Some(AddrSpace::Constant),
+         ParamRole::Buffer(arg)
+             if matches!(arg.space, AddrSpace::Device | AddrSpace::Constant)
+                 && matches!(
+@@ -67,7 +80,7 @@ fn bound<'b>(
+         return None;
+     };
+     let b = bindings.iter().find(|b| b.global == *g)?;
+-    (parts.types.ptr_space(ty) == Some(buffer_space(b)?)).then_some(b)
++    (parts.types.ptr_space(ty) == Some(bound_space(b)?)).then_some(b)
+ }
+ 
+ /// Make each load of a bound buffer's pointer in the entry `ep`'s `body` a read of a parameter
+@@ -180,9 +193,9 @@ pub(super) fn left(
+     let Some(b) = bindings.iter().find(|b| kept(b.global)) else {
+         return Ok(());
+     };
+-    let feature = match buffer_space(b) {
+-        Some(_) => Feature::ProgramScopeRead,
+-        None => Feature::ProgramScopeResource,
++    let feature = match &b.role {
++        ParamRole::Buffer(_) if bound_space(b).is_some() => Feature::ProgramScopeRead,
++        _ => Feature::ProgramScopeResource,
+     };
+     Err(refused(feature, name, b.name.clone()))
+ }
 diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
 index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313e0752cd8 100644
 --- a/crates/metal2vulkan-runtime/src/blit.rs
