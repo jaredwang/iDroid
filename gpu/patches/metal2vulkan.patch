@@ -374,6 +374,7 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..bf06619d8b98e91b0bcb789da71d255f275d4496 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -152,6 +152,15 @@ const _: () = {
@@ -1004,3 +1005,68 @@ index ac68cedef78b5f742e736ac7cd9c45f142593259..77c5bfa888998f0639e25aeb1d776356
  #[test]
  fn second_planes_are_colours_past_metal_s() {
      let ([colors, _, depth_stencil], _) =
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..0ad72568fd134fa2221e8c29e8ab7aa94c80825c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1604,8 +1604,8 @@ impl Device {
+     ///
+     /// Err: as [`Device::new_texture`], but for the index and allocation errors, and, for a
+     /// texture buffer, as [`Buffer::new_texture`], but for the index and the buffer's layout;
+-    /// [`Gap::HeapTexture`] for an image the device requires an allocation of its own for, or
+-    /// that does not take the Private memory type.
++    /// An image the device requires an allocation of its own for, or that does not take the
++    /// heap's memory type, is sized here as any other, and made an image of its own.
+     pub fn heap_texture_size_and_align(
+         &self,
+         descriptor: &TextureDescriptor,
+@@ -1613,9 +1613,8 @@ impl Device {
+         if descriptor.texture_type == TextureType::TextureBuffer {
+             return self.heap_texels_fit(descriptor);
+         }
+-        let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
+-        let private = MemoryClass::Private;
+-        heap_fit(self.core(), descriptor, private, &requirements, dedicated)
++        let (requirements, _) = self.heap_image_requirements(descriptor)?;
++        Ok(heap_bytes(self.core(), &requirements))
+     }
+ 
+     /// The memory requirements of the device's image of `descriptor`, and whether the device
+@@ -1865,6 +1864,17 @@ impl Device {
+             heap_place(heap, offset, fit, base, block_len)?;
+             return Ok(Source::HeapOwn(block, heap));
+         }
++        // An image the device requires an allocation of its own for (Mali's render targets), or
++        // that does not take the block's memory type, cannot lie in the heap: it is an image of
++        // its own there, its place in the heap checked.
++        let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++        let taken = 1 << self.core().memory_type(block.memory.class);
++        if dedicated || requirements.memory_type_bits & taken == 0 {
++            let fit = heap_bytes(self.core(), &requirements);
++            let (base, block_len) = (block.memory.base(), block.memory.len);
++            heap_place(heap, offset, fit, base, block_len)?;
++            return Ok(Source::HeapOwn(block, heap));
++        }
+         if block.memory.own.is_some() {
+             return Err(Error::Unsupported(Gap::HeapTexture {
+                 pixel_format: descriptor.pixel_format,
+@@ -4768,11 +4778,17 @@ fn heap_fit(
+             pixel_format: d.pixel_format,
+         }));
+     }
++    Ok(heap_bytes(core, requirements))
++}
++
++/// A heap texture's size and alignment from its image's `requirements`, rounded to the device's
++/// buffer-image granularity.
++fn heap_bytes(core: &Core, requirements: &vk::MemoryRequirements) -> SizeAndAlign {
+     let granularity = core.granularity.max(1);
+-    Ok(SizeAndAlign {
++    SizeAndAlign {
+         size: requirements.size.next_multiple_of(granularity),
+         align: requirements.alignment.max(granularity),
+-    })
++    }
+ }
+ 
+ /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
