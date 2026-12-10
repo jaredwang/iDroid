@@ -15,14 +15,14 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v5\n"
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
 // Apple Watch/Vision companion services, always-crashing daemons, background telemetry /
 // proactive / Duet schedulers, and non-essential system services (HomeKit, Siri/AI,
 // cellular/telephony, iCloud/Apple ID/Store/Wallet, Find My/Health, Screen Time/MDM,
-// Continuity/AirDrop, widgets/Spotlight) that no foreground iOS app depends on.
+// Continuity/AirDrop, Spotlight) that no foreground iOS app depends on.
 //
 // Daemons whose live clients retry-loop on bootstrap_look_up or break Home Screen boot
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
@@ -230,11 +230,13 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.chronod",
+	// Spotlight / Accessibility / Background indexers.
 	"com.apple.searchd",
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
+	// Hearing devices and sound recognition: without Bluetooth it logs in a loop (nine lines in
+	// ten of the system's log) and keeps a processor and launchd busy.
+	"com.apple.accessibility.heard",
 	"com.apple.corespotlightservice",
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
@@ -261,7 +263,10 @@ var launchdDisabledLabels = []string{
 //   com.apple.assistantd: Siri's daemon. Without it the Spotlight app is told again and again
 //   that dictation's availability changed, and asks again each time: a processor kept busy
 //   for as long as iOS runs.
+//   com.apple.chronod: WidgetKit's daemon, which renders the widgets. Without it those on the
+//   Home Screen stay white cards.
 var launchdReenabledLabels = []string{
+	"com.apple.chronod",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
