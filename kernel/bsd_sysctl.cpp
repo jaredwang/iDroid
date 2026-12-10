@@ -239,6 +239,36 @@ Sys dyn_read(const Dyn& dv, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+// kern.grade_cputype: newp is an int[2], a Mach-O slice's cputype and cpusubtype, and the
+// value read the kernel's preference for running it (0: cannot). libdyld asks about
+// arm64e.x1 before it takes a program of that slice for launchable (macho_best_slice),
+// which is how installd judges an app's architecture.
+constexpr int kGradeOid = 0x1ffe;
+constexpr char kGradeName[] = "kern.grade_cputype";
+Sys grade_cputype(const uint64_t* a) {
+  if (!a[4] || a[5] != 8) return Sys::fail(d::EINVAL_);
+  int32_t t[2];
+  memcpy(t, reinterpret_cast<void*>(a[4]), sizeof t);
+  int32_t grade = 0;
+  if (t[0] == 0x0100000C) {  // CPU_TYPE_ARM64
+    switch (t[1] & 0x00ffffff) {
+      case 12: grade = 12; break;  // arm64e.x1
+      case 2: grade = 10; break;   // arm64e
+      case 1: grade = 9; break;    // arm64v8
+      case 0: grade = 8; break;    // arm64
+    }
+  }
+  if (!a[3]) return Sys::ok();
+  uint64_t len = sizeof grade, cap;
+  memcpy(&cap, reinterpret_cast<void*>(a[3]), 8);
+  if (a[2]) {
+    if (cap < len) return Sys::fail(d::ENOMEM_);
+    memcpy(reinterpret_cast<void*>(a[2]), &grade, len);
+  }
+  memcpy(reinterpret_cast<void*>(a[3]), &len, 8);
+  return Sys::ok();
+}
+
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -251,8 +281,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
-    if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
-      int oid = kResolve4Oid;
+    int oid = 0;
+    if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) oid = kResolve4Oid;
+    if (nl == sizeof(kGradeName) - 1 && !memcmp(nm, kGradeName, nl)) oid = kGradeOid;
+    if (oid) {
       memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
       uint64_t l = 4;
       memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
@@ -281,16 +313,17 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       ILOG(kMissing, "sysctl name2oid %.*s", static_cast<int>(nl), nm);
       return Sys::fail(d::ENOENT_);
     }
-    int oid[2];
+    int ids[2];
     unsigned on = e->oid[0] ? 2 : 1;
-    if (e->oid[0]) { oid[0] = e->oid[0]; oid[1] = e->oid[1]; }
-    else oid[0] = kSyntheticBase + static_cast<int>(e - kEntries);
-    memcpy(reinterpret_cast<void*>(a[2]), oid, on * 4);
+    if (e->oid[0]) { ids[0] = e->oid[0]; ids[1] = e->oid[1]; }
+    else ids[0] = kSyntheticBase + static_cast<int>(e - kEntries);
+    memcpy(reinterpret_cast<void*>(a[2]), ids, on * 4);
     uint64_t l = on * 4;
     memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kGradeOid) return grade_cputype(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -321,6 +354,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kGradeName) - 1 && !memcmp(nm, kGradeName, a[1])) return grade_cputype(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
