@@ -40,6 +40,9 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 // State every client reads through the pointer at reply + 8 (offsets from
 // IOSurface.framework's accessors).
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDisplayable = 0x2d;
+// The bulk attachments (how the content is to be read: its colour space, whether its alpha is
+// premultiplied, ...), which clients read here and only the kernel writes.
+constexpr uint64_t kStBulk = 0x34, kBulkSize = 0x84;
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -314,6 +317,28 @@ std::atomic<uint32_t>* word(const Local& l, uint64_t off) {
   return reinterpret_cast<std::atomic<uint32_t>*>(l.addr + off);
 }
 
+// The bytes of the bulk attachments each bit of a set's or a removal's mask names (from the
+// field by field comparison IOSurface.framework makes before it asks for either).
+constexpr struct { uint8_t at, len; } kBulkFields[] = {
+    {0x00, 0x20}, {0x20, 0x10}, {0x30, 8}, {0x38, 1}, {0x39, 1}, {0x3a, 1}, {0x3b, 1}, {0x3c, 1},
+    {0x3d, 1},    {0x3e, 1},    {0x3f, 1}, {0x40, 0x18}, {0x58, 4}, {0x5c, 8}, {0x64, 1}, {0x68, 8},
+    {0x70, 4},    {0x65, 1},    {0x66, 1}, {0x74, 0xc}, {0x80, 2}, {0x82, 2},
+};
+
+// Writes the fields of `mask` from the `size` bytes at `from`; zeros (no attachment) where null.
+int32_t bulk_write(uint32_t id, uint64_t mask, const uint8_t* from, uint64_t size) {
+  Local l;
+  if (!local(id, &l)) return kIOReturnNotFound;
+  auto* to = reinterpret_cast<uint8_t*>(l.addr + kStBulk);
+  for (size_t i = 0; i < sizeof kBulkFields / sizeof kBulkFields[0]; ++i) {
+    const auto& f = kBulkFields[i];
+    if (!(mask >> i & 1)) continue;
+    if (!from) memset(to + f.at, 0, f.len);
+    else if (f.at + f.len <= size) memcpy(to + f.at, from + f.at, f.len);
+  }
+  return 0;
+}
+
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
   Props p;
   bool in_ram;
@@ -422,10 +447,20 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
       return 0;
     }
+    case 27: {  // set bulk attachments: the values, their size (0x88), mask (0x90) and the id (0x98)
+      if (struct_in.size() < 0xa0) return kIOReturnBadArgument;
+      uint64_t size, mask;
+      uint32_t id;
+      memcpy(&size, struct_in.data() + 0x88, 8);
+      memcpy(&mask, struct_in.data() + 0x90, 8);
+      memcpy(&id, struct_in.data() + 0x98, 4);
+      if (size > kBulkSize) return kIOReturnBadArgument;
+      return bulk_write(id, mask, reinterpret_cast<const uint8_t*>(struct_in.data()), size);
+    }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
     // state, ownership, timestamps, accelerator binding, notifications.
     case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
       return kIOReturnUnsupported;
@@ -471,7 +506,9 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       drop_global(id);
       return 0;
     }
-    case 8: case 9:  // remove bridged values / bulk attachments
+    case 9:  // remove bulk attachments (id, mask)
+      return static_cast<uint32_t>(bulk_write(id, p[1], nullptr, 0));
+    case 8:  // remove bridged values
       return 0;
     default:
       ILOG(kMissing, "IOSurface trap %u", index);
