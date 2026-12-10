@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -62,6 +63,11 @@ class DisplayOut {
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
+
+  // What is called, on the link's thread, when the app has a surface to show pictures on that
+  // it did not have: at its start, as it comes back, and where its screen became another (a
+  // foldable's). Said before start().
+  void on_showing(std::function<void()> call) { on_showing_ = std::move(call); }
 
   // Whether the app shows what is presented now.
   bool showing() {
@@ -212,7 +218,7 @@ class DisplayOut {
         do n = recv(sv[0], &p, sizeof p, 0);
         while (n < 0 && errno == EINTR);
         if (n != static_cast<ssize_t>(sizeof p)) break;
-        std::lock_guard<std::mutex> hold(lock_);
+        std::unique_lock<std::mutex> hold(lock_);
         if (p.magic == kDisplayReleased) {
           auto it = held_.find(p.a);
           if (it != held_.end()) {
@@ -222,9 +228,12 @@ class DisplayOut {
           }
         } else if (p.magic == kDisplayShowing) {
           const bool showing = p.a != 0;
+          const bool began = showing && !showing_;
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
           if (!showing) forget_link();  // (its buffers stay known to it, but cost little to send again)
           showing_ = showing;
+          hold.unlock();
+          if (began && on_showing_) on_showing_();
         }
       }
       {
@@ -248,6 +257,7 @@ class DisplayOut {
   }
 
   void (*say_)(const char* fmt, ...);
+  std::function<void()> on_showing_;
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   AImageReader* reader_ = nullptr;

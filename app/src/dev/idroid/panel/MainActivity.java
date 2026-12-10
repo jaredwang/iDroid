@@ -36,8 +36,12 @@ public final class MainActivity extends Activity {
         // The whole screen, under the system bars (hidden, onWindowFocusChanged) and around
         // a camera cutout, as the phone's own panel goes around its.
         WindowManager.LayoutParams attrs = getWindow().getAttributes();
-        attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        // (On a long edge too: a foldable's inner screen, held wide, has it there.)
+        attrs.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(attrs);
+        orient();
         if (android.os.Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
         panel = new PanelView(this);
@@ -128,10 +132,41 @@ public final class MainActivity extends Activity {
         return true;
     }
 
+    /** The shorter side, in dp, from which a screen is a large one (a tablet's, a foldable's inner one). */
+    private static final int LARGE_DP = 600;
+
+    /**
+     * The window's way up, for the screen it is on. A phone's is upright, as iOS's panel is.
+     * A large one may be held wide, where an upright window is a column with Android's own
+     * bars beside it: the window is the whole screen instead, the panel in its middle.
+     */
+    private void orient() {
+        // The screen's own size: the window may be a column of it.
+        android.view.Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
+        int side = Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight());
+        boolean large = side * 160 >= LARGE_DP * getResources().getConfiguration().densityDpi;
+        int wanted = large ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        if (getRequestedOrientation() != wanted) setRequestedOrientation(wanted);
+    }
+
+    /** The window turned or is on another screen (a foldable folded); the panel's view follows by itself. */
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration to) {
+        super.onConfigurationChanged(to);
+        if (panel == null) return;
+        orient();
+        panel.onScreenChanged();
+        hideBars();
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus) return;
+        if (hasFocus) hideBars();
+    }
+
+    private void hideBars() {
         WindowInsetsController c = getWindow().getInsetsController();
         if (c != null) {
             c.hide(WindowInsets.Type.systemBars());

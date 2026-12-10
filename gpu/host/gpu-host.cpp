@@ -589,6 +589,16 @@ class Host {
     return all;
   }
 
+  // The app has a surface to show the panel on again (it came back, or its screen became another:
+  // a foldable's other one), which starts with no picture: the one iOS showed last, which draws
+  // no other while nothing on its screen moves. ikernel holds that surface (its front buffer).
+  void present_again() {
+    std::lock_guard<std::mutex> hold(present_lock_);
+    if (!wanted_surface_ || wanted_surface_ == refused_surface_) return;
+    post_present(wanted_surface_);
+    display_out_->note_presented();
+  }
+
   // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
   void dump() {
     {
@@ -2566,6 +2576,10 @@ class Host {
   int32_t present(uint32_t surface, uint64_t* copied) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
+    {
+      std::lock_guard<std::mutex> hold(present_lock_);
+      wanted_surface_ = surface;
+    }
     if (surface == 0 || !display_out_->showing()) {
       present_none(surface == 0 ? nullptr : "the app shows nothing");
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -2737,6 +2751,7 @@ class Host {
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
+  uint32_t wanted_surface_ = 0;  // the last swap's, shown or not (the app had no surface), 0 for none
   uint32_t presents_refused_ = 0;
 
   std::mutex size_cache_lock_;
@@ -2870,6 +2885,10 @@ int main(int argc, char** argv) {
   threads::install();
   static Host host;
   static DisplayOut display(say);
+  // (Only once the host serves clients: a surface to show again comes from one.)
+  display.on_showing([] {
+    if (started.load()) host.present_again();
+  });
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);

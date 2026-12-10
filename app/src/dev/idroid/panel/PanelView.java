@@ -322,6 +322,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         });
     }
 
+    /** The window may be on another screen now (a foldable's): its modes are others. */
+    void onScreenChanged() {
+        if (requestedHz > 0) onRefreshRate(requestedHz);
+    }
+
     @Override
     public void onConnection(PanelLink source, boolean isConnected) {
         synchronized (lock) {
