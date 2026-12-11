@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Thu, 10 Dec 2026 19:35:27 +0800
+Subject: [PATCH] A heap texture that needs an allocation of its own gets one
+
+Mali requires render targets to be dedicated allocations, which no heap can place: each is
+made an image of its own, its place in the heap checked.
+
+iDroid: 99b708d
+Upstream-Status: Pending
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 26 +++++++++++++++++-----
+ 1 file changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 0aafd357736cd34855eaae638bd9ffc03252315c..78b413d0465440b541f142e3f22c3bed70249fba 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1613,9 +1613,8 @@ impl Device {
+         if descriptor.texture_type == TextureType::TextureBuffer {
+             return self.heap_texels_fit(descriptor);
+         }
+-        let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
+-        let private = MemoryClass::Private;
+-        heap_fit(self.core(), descriptor, private, &requirements, dedicated)
++        let (requirements, _) = self.heap_image_requirements(descriptor)?;
++        Ok(heap_bytes(self.core(), &requirements))
+     }
+ 
+     /// The memory requirements of the device's image of `descriptor`, and whether the device
+@@ -1871,6 +1870,17 @@ impl Device {
+             heap_place(heap, offset, fit, base, block_len)?;
+             return Ok(Source::HeapOwn(block, heap));
+         }
++        // An image the device requires an allocation of its own for (Mali's render targets), or
++        // that does not take the block's memory type, cannot lie in the heap: it is an image of
++        // its own there, its place in the heap checked.
++        let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++        let taken = 1 << self.core().memory_type(block.memory.class);
++        if dedicated || requirements.memory_type_bits & taken == 0 {
++            let fit = heap_bytes(self.core(), &requirements);
++            let (base, block_len) = (block.memory.base(), block.memory.len);
++            heap_place(heap, offset, fit, base, block_len)?;
++            return Ok(Source::HeapOwn(block, heap));
++        }
+         if block.memory.own.is_some() {
+             return Err(Error::Unsupported(Gap::HeapTexture {
+                 pixel_format: descriptor.pixel_format,
+@@ -4935,11 +4945,17 @@ fn heap_fit(
+             pixel_format: d.pixel_format,
+         }));
+     }
++    Ok(heap_bytes(core, requirements))
++}
++
++/// A heap texture's size and alignment from its image's `requirements`, rounded to the device's
++/// buffer-image granularity.
++fn heap_bytes(core: &Core, requirements: &vk::MemoryRequirements) -> SizeAndAlign {
+     let granularity = core.granularity.max(1);
+-    Ok(SizeAndAlign {
++    SizeAndAlign {
+         size: requirements.size.next_multiple_of(granularity),
+         align: requirements.alignment.max(granularity),
+-    })
++    }
+ }
+ 
+ /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device

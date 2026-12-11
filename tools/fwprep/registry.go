@@ -452,6 +452,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	if !watch {
 		services = append(services, motionServices(id)...)
+		services = append(services, ringerService(id))
 	}
 
 	services = append(services, batteryService(id))
@@ -623,6 +624,14 @@ func motionServices(id *ids) []*regNode {
 		hidService(id, "devicemotion", "Device Motion", 0xFF0C, 0x05, vDict{
 			{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}),
 		hidService(id, "orientation", "Device Orientation", 0x20, 0x8A, nil)}
+}
+
+// The ring/silent switch: a telephony device whose Ringer key (0x2E) is down at ring. At start
+// backboardd asks the built-in telephony device for the key, and without one it takes the
+// switch for at silent: the ringer's HUD showed silent mode, on every boot. The kernel
+// answers with the host's ringer mode.
+func ringerService(id *ids) *regNode {
+	return hidService(id, "ringer", "Ringer", 0x0B, 0x01, nil)
 }
 
 func (s *ser) bytes(b []byte) {
