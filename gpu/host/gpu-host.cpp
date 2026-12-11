@@ -2804,7 +2804,7 @@ int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
-  uint32_t mode_width = 1398, mode_height = 2034;
+  uint32_t mode_width = 2007, mode_height = 2853;  // the larger of the phone's two panels
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {

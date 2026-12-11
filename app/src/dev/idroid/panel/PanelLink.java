@@ -23,6 +23,7 @@ final class PanelLink {
     private static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int TIME = 0x4D544449;   // 'IDTM'
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
+    private static final int FOLD = 0x44464449;   // 'IDFD'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
     /** HID consumer page usages of the phone's buttons. */
@@ -34,6 +35,11 @@ final class PanelLink {
         void onPower(boolean on);
         /** How often iOS draws at most, a second: what this screen should refresh at. */
         void onRefreshRate(int hz);
+        /**
+         * The panel iOS shows itself on (one of a foldable's two): its size, and the quarter
+         * turns to the right that make its picture upright.
+         */
+        void onPanel(int width, int height, int turns);
         void onConnection(PanelLink source, boolean connected);
     }
 
@@ -81,6 +87,21 @@ final class PanelLink {
         send(packet(KEY).putInt(0x0C).putInt(usage).putInt(down ? 1 : 0).putInt(0));
     }
 
+    private volatile int posture = -1;
+    private volatile float angle;
+
+    /** How far this phone is open: 0 closed, 1 half, 2 flat, and its hinge's angle, 0 to 180. */
+    void fold(int posture, float angle) {
+        if (posture == this.posture && angle == this.angle) return;
+        this.posture = posture;
+        this.angle = angle;
+        sayFold();
+    }
+
+    private void sayFold() {
+        if (posture >= 0) send(packet(FOLD).putInt(posture).putFloat(angle).putInt(0).putInt(0));
+    }
+
     private static ByteBuffer packet(int magic) {
         return ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).putInt(magic);
     }
@@ -103,14 +124,17 @@ final class PanelLink {
                 }
                 // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                 if (DisplayLink.LOADED) send(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0));
+                sayFold();
                 listener.onConnection(this, true);
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
-                    int magic = h.getInt(), a = h.getInt(), b = h.getInt();
+                    int magic = h.getInt(), a = h.getInt(), b = h.getInt(), shape = h.getInt();
                     if (magic == POWER) {
                         if (b > 0) listener.onRefreshRate(b);
+                        if (shape != 0)
+                            listener.onPanel(shape & 0x3fff, shape >>> 14 & 0x3fff, shape >>> 28 & 3);
                         listener.onPower(a != 0);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         int size = a * b * 4;

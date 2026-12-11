@@ -9,6 +9,7 @@
   tools/panel.py swipe 0.5 0.98 0.5 0.4 [seconds]
   tools/panel.py key power|volup|voldown   # press and release a button
   tools/panel.py wake                      # press the side button if the panel is off
+  tools/panel.py fold closed|half|flat     # how far the (foldable) phone is open
   tools/panel.py watch DIR [seconds]       # saves every frame received meanwhile
   tools/panel.py rec swipe ... save DIR 5  # every 5th frame presented during the actions
   tools/panel.py listen out.wav [seconds]  # the speaker (the audio link, port 27043), for 5 s
@@ -25,6 +26,7 @@ import time
 import zlib
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
+FOLD = 0x44464449
 AUDIO = 0x55414449
 
 
@@ -201,6 +203,11 @@ def main(argv):
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 1, 0))
             time.sleep(0.08)
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 0, 0))
+            acted = True
+            i += 2
+        elif cmd == "fold":
+            posture = ["closed", "half", "flat"].index(argv[i + 1])
+            s.sendall(struct.pack("<2If2I", FOLD, posture, 90.0 * posture, 0, 0))
             acted = True
             i += 2
         elif cmd == "watch":

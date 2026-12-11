@@ -394,7 +394,14 @@ func buildRegistry(dt *dtNode) *regNode {
 		}
 		return &regNode{name: name, class: "IOHIDEventDriver", chain: hidChain, planes: 1, id: id.take(), props: props}
 	}
-	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+	// A foldable's two panels each have their touch sensor. iDroidPanel is for the kernel: which
+	// panel a service belongs to.
+	touch := []*regNode{
+		hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}, {"iDroidPanel", vNum(0)}}),
+		hid("touchscreen2", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}, {"iDroidPanel", vNum(1)}})}
+	services = append(services, touch...)
+	services = append(services, hid("pose", "Device Pose", 0xFF0C, 0x1D, nil))
+	services = append(services, hid("hinge", "Hinge Angle", 0x20, 0xE4, nil))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
 
 	services = append(services, batteryService(id))
@@ -443,23 +450,33 @@ func buildRegistry(dt *dtNode) *regNode {
 	if cb := find(tree, "core-brightness"); cb != nil {
 		cb.props.del("sil-enabled")
 	}
-	// No foldable smart-cover/hinge sensor or secondary display pipe is emulated yet; without
-	// dropping these, backboardd treats the cover state as closed/delegated to the foldable
-	// shell and suppresses all touch input on the single emulated panel.
+	// The smart cover (a case's magnets) is not emulated: with its node and no sensor,
+	// backboardd takes the cover for closed and suppresses touch.
 	drop(tree, "aop-smart-cover")
-	drop(tree, "dispsec")
-	drop(tree, "display1")
-	if d0 := find(tree, "display0"); d0 != nil {
-		d0.props.del("surface-type")
-	}
-	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
-	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	if disp0 := find(tree, "disp0"); disp0 != nil {
-		disp0.props.del("surface-type")
-		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
-			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
+	// Displays: a framebuffer service sits on each of the DeviceTree's display pipes (the
+	// outer panel's disp0 and the inner one's dispsec), where IOMobileFramebuffer.framework
+	// looks for device_type and the panel properties.
+	for panel, pipe := range []string{"disp0", "dispsec"} {
+		n := find(tree, pipe)
+		if n == nil {
+			continue
+		}
+		props := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+			{"primary", vNum(uint64(panel))}, {"iDroidPanel", vNum(uint64(panel))}}
+		// The panel's identity, by which its touch sensor says where it is. The compositor needs
+		// one of every panel but the main one.
+		if d := find(tree, fmt.Sprintf("display%d", panel)); d != nil {
+			if v, _ := d.props.get("framebuffer-identifier"); v != nil {
+				if b, ok := v.(vData); ok {
+					uuid := vStr(strings.TrimRight(string(b), "\x00"))
+					props.set("IOMFBUUID", uuid)
+					touch[panel].props.set("displayUUID", uuid)
+				}
+			}
+		}
+		n.children = append(n.children, &regNode{name: pipe, class: "IOMobileFramebufferShim",
+			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(), props: props})
 	}
 	platform := &regNode{name: "V68AP", class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
@@ -599,7 +616,7 @@ func makeRegistry(devicetree, out string) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "3\n"
+const registryVersion = "4\n"
 
 // Where a root keeps its registry, the stamp of the version that made it, and the device
 // tree it was made from.

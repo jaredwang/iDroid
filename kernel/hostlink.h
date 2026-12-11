@@ -8,9 +8,12 @@
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
 //     bytes of RGBA (sent when the picture is not the one sent last);
-//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 0 (off: the screen is dark
+//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 the panel's shape (off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
-//     is what the client's screen should refresh at: 0 from a server that does not say).
+//     is what the client's screen should refresh at: 0 from a server that does not say; the
+//     shape is of the panel iOS shows itself on now, one of a foldable's two: its width in
+//     bits 0-13, its height in bits 14-27, and in bits 28-29 how many quarter turns to the
+//     right make its picture upright; 0 from a server that does not say).
 // Client to server, 20 bytes each:
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
@@ -23,6 +26,8 @@
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
+//   how far a foldable phone is open: u32 'IDFD', u32 posture (0 closed, 1 half open, 2 flat),
+//     f32 the hinge's angle in degrees (0 closed .. 180 flat), then zeros.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
@@ -52,10 +57,10 @@ extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey, kDisconnected } kind;
+  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kFold } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down
-  float x, y;     // touch
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; fold: posture
+  float x, y;     // touch; fold: the hinge's angle (x)
   uint64_t time_ns;  // touch: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
@@ -73,6 +78,10 @@ void battery_after_fork(bool child);
 
 // The panel is switched on or off (it starts on).
 void power(bool on);
+
+// The panel iOS shows itself on: its size, and the quarter turns to the right that make its
+// picture upright.
+void panel_shape(uint32_t width, uint32_t height, uint32_t turns);
 
 // The picture: what the framebuffer shows now, BGRA rows of bytes_per_row bytes. The link
 // reads it between lock and unlock (lock: false if there is none), when it is told the

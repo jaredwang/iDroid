@@ -47,6 +47,7 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel);
         panel.setLink(link);
+        sayFold();
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -135,19 +136,31 @@ public final class MainActivity extends Activity {
     /** The shorter side, in dp, from which a screen is a large one (a tablet's, a foldable's inner one). */
     private static final int LARGE_DP = 600;
 
+    private boolean onLargeScreen() {
+        // The screen's own size: the window may be a column of it.
+        android.view.Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
+        int side = Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight());
+        return side * 160 >= LARGE_DP * getResources().getConfiguration().densityDpi;
+    }
+
     /**
      * The window's way up, for the screen it is on. A phone's is upright, as iOS's panel is.
      * A large one may be held wide, where an upright window is a column with Android's own
      * bars beside it: the window is the whole screen instead, the panel in its middle.
      */
     private void orient() {
-        // The screen's own size: the window may be a column of it.
-        android.view.Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
-        int side = Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight());
-        boolean large = side * 160 >= LARGE_DP * getResources().getConfiguration().densityDpi;
-        int wanted = large ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        int wanted = onLargeScreen() ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                 : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
         if (getRequestedOrientation() != wanted) setRequestedOrientation(wanted);
+    }
+
+    /**
+     * Tells iOS how far the phone is open, from the screen this window is on: a large one is a
+     * foldable's inner one (or a tablet's), and iOS shows itself on its own inner one there.
+     */
+    private void sayFold() {
+        boolean open = onLargeScreen();
+        link.fold(open ? 2 : 0, open ? 180f : 0f);
     }
 
     /** The window turned or is on another screen (a foldable folded); the panel's view follows by itself. */
@@ -156,6 +169,7 @@ public final class MainActivity extends Activity {
         super.onConfigurationChanged(to);
         if (panel == null) return;
         orient();
+        sayFold();
         panel.onScreenChanged();
         hideBars();
     }
@@ -199,6 +213,7 @@ public final class MainActivity extends Activity {
         homeReady.stop();
         link = new PanelLink(panel);
         panel.setLink(link);
+        sayFold();
         super.onStop();
     }
 }

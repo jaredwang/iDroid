@@ -39,6 +39,7 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+constexpr uint32_t kFoldMagic = 0x44464449;    // 'IDFD'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -47,6 +48,7 @@ uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
 bool g_power = true;
+uint32_t g_shape = 0;  // as the power message has it
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
@@ -101,6 +103,10 @@ void* touch_main(void* arg) {
       in.kind = Input::kKey;
       in.a = w[0] << 16 | (w[1] & 0xffff);
       in.b = w[2];
+    } else if (magic == kFoldMagic) {
+      in.kind = Input::kFold;
+      in.a = w[0];
+      memcpy(&in.x, &w[1], 4);
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
@@ -199,17 +205,21 @@ void* serve_client(void* arg) {
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0, scanned_at = 0;
   int sent_power = -1;
+  uint32_t sent_shape = 0;
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && g_changes == seen && sent_power == g_power) pthread_cond_wait(&g_cond, &g_lock);
+    while (!client.gone && g_changes == seen && sent_power == g_power && sent_shape == g_shape)
+      pthread_cond_wait(&g_cond, &g_lock);
     bool gone = client.gone;
-    bool power_changed = !gone && sent_power != g_power;
+    bool power_changed = !gone && (sent_power != g_power || sent_shape != g_shape);
     if (power_changed) {
       sent_power = g_power;
+      sent_shape = g_shape;
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
+      hdr[3] = g_shape;
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
@@ -565,6 +575,13 @@ void battery_after_fork(bool child) {
 }
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
+
+void panel_shape(uint32_t width, uint32_t height, uint32_t turns) {
+  pthread_mutex_lock(&g_lock);
+  g_shape = width | height << 14 | turns << 28;
+  pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+}
 
 void power(bool on) {
   pthread_mutex_lock(&g_lock);
