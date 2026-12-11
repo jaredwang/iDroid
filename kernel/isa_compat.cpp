@@ -454,12 +454,38 @@ void add_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len) {
 
 void leave_alone(uint64_t lo, uint64_t hi) { g_left_alone = {lo, hi, 0, 0}; }
 
+// The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
+// and Android leaves the physical counter off: a guest that times its frames reads CNTPCT_EL0 and
+// takes SIGILL. Both counters count the same ticks at the same rate, so the physical one answers
+// with the virtual one's reading, and CNTFRQ_EL0 with the host's rate.
+static uint64_t host_counter() {
+  uint64_t v;
+  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t host_frequency() {
+  uint64_t f;
+  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f;
+}
+
 bool emulate(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   const uint64_t pc = m.pc;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(pc), sizeof insn);
   if (to_slab(pc, insn)) return true;
+  // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
+  const uint32_t op = insn & 0xffffffe0u;
+  if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
+      op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
+      op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
+    const unsigned rt = insn & 31;
+    if (rt != 31) m.regs[rt] = op == 0xd53be000u ? host_frequency() : host_counter();
+    m.pc += 4;
+    return true;
+  }
   if (pauth_lr(m, insn)) {
     trapped(pc, insn);
     return true;

@@ -29,8 +29,8 @@ same thing as adb's shell user, for development.
 | Path | What |
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit: `reims-vgpu.patch` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan.patch` (Adreno workarounds). `android-as-linux.py` is the mechanical first step of the port, kept for a move to a newer commit (the patch holds its result) |
-| `gpu/host/` | `gpu-host` |
-| `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework |
+| `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
+| `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
 | `gpu/perf/` | frame rate measurement |
@@ -49,8 +49,10 @@ Besides the device and build requirements ([README.md](../README.md),
 [docs/building.md](../docs/building.md)):
 
 - a device whose Vulkan driver metal2vulkan's runtime accepts (it checks a floor of
-  features as it starts). Tested on one phone: Adreno 840 (Qualcomm's driver, Vulkan
-  1.4.295), Android 16;
+  features as it starts). Tested on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295,
+  Android 16), ARM Mali-G715 (Google Pixel 9a / Tensor G4, driver `v1.r54p3`, Vulkan
+  1.4.343), and ARM Mali-G2 Ultra NX MC12 (MediaTek MT6995 / Dimensity 9600 Pro, driver
+  `v1.r56p0`, Android 17);
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
@@ -70,6 +72,18 @@ the app, puts the bundle into the root, and boots iOS with the options
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
 
+Where the device's own driver is below the floor and the package carries Turnip
+(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
+hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
+is started again with `--driver` on the package's library directory, and Turnip draws:
+the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
+`files/gpu-driver` keeps which driver the last host took a device with, tried first at
+the next boot while the package and the system are the same (an update of either tries the
+device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
+with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
+built into it).
+
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
 app's `files` directory does the same on purpose. The host's log is `files/gpu-host.log`.
@@ -78,6 +92,15 @@ app's `files` directory does the same on purpose. The host's log is `files/gpu-h
 scripts/gpu-sources.sh && scripts/build-gpu.sh && scripts/build.sh && scripts/build-apk.sh
 scripts/demo.sh                 # installs the app and the firmware, and opens it
 ```
+
+On a Mac with the command line tools and no Xcode, `scripts/build-gpu.sh lib host` has no Metal
+compiler to run (`xcrun: unable to find utility "metal"`); `RVG_COMMITTED_METALLIBS=1` in its
+environment takes the metallibs committed in the working copy instead, the path a Linux host always
+takes, whose record is checked against these sources the same way. It is the opt-in and nothing else:
+a Mac whose Xcode has a compiler that runs takes the committed metallibs too when the variable is
+set, and the build says so, because those are the ones it then links. The APK workflow sets it:
+with it the build script watches nothing of Xcode's, so the target directory the workflow keeps
+between runs is not built again on each runner.
 
 ## The development boot
 
@@ -224,20 +247,36 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## In-place attachment reads (`metal2vulkan.patch`)
 
-On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840),
-`metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's own-inputs
-`VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core Animation's
-compositor (0 differing pixels on App Library against the copy-form reference, down from
-~73,662) relies on four fixes in `gpu/patches/metal2vulkan.patch`: clearing `DontCare`
-colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`, emitting an
-explicit load-to-first-read `BY_REGION` barrier, and using a two-subpass own-inputs
-`VkRenderPass` for single-sample passes with ≥ 2 colour attachments to avoid an Adreno 840
-FlexRender direct-mode vs. GMEM split bug (which also affects
-`VK_KHR_dynamic_rendering_local_read`).
+On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840 and
+Mali-G715), `metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's
+own-inputs `VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core
+Animation's compositor (0 differing pixels on App Library against the copy-form reference,
+down from ~73,662) relies on four fixes in `gpu/patches/metal2vulkan.patch`: clearing
+`DontCare` colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`
+(and skipping per-draw in-pass barriers beyond the load-to-first-read barrier when it is
+active), emitting an explicit load-to-first-read `BY_REGION` barrier, and using a
+two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single-sample
+passes with ≥ 2 colour attachments to avoid an Adreno 840 FlexRender direct-mode vs. GMEM
+split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
+
+For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
+Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
+`metal2vulkan.patch` makes five optional features per-device instead of part of the
+required floor (`robustImageAccess2`, `shaderClipDistance`,
+`shaderTessellationAndGeometryPointSize`, `multiViewport`,
+`vertexPipelineStoresAndAtomics`) and keeps `VK_EXT_external_memory_host` pointer imports
+restricted to `HOST_COHERENT` memory types so cross-process IOSurface transfers continue
+through `reims-vgpu`'s Vulkan-mapped copy fallback.
 
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
+
+On devices without rasterization ordering, eligible single-sample triangle-list
+draws that use `[[color(n)]]` restart the render pass once before the first
+triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
+The workaround skips draws with visibility results and
+non-indexed draws whose vertex shader reads draw bases.
 
 ## What does not work yet
 
@@ -275,3 +314,8 @@ reims-vgpu and metal2vulkan are their authors', each under the GNU GPL version 2
 or the GNU LGPL version 3 or later, at the user's choice. The patches here are changes to
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
 links its library.
+
+Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass are Billy Laws',
+under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
+them, and `scripts/build-apk.sh` adds their licenses to the package's notices
+(`build/gpu/driver/LICENSES.txt`).

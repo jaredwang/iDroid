@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Which device the firmware in the root is for: what sysctl and the framebuffer report.
+// fwprep writes it beside the IOKit registry (/System/Library/Caches/idroid/identity, lines
+// of key=value) from the device tree and the root's SystemVersion.plist; a root without
+// the file is the phone's (iPhone19,4 on iOS 27.2.1), as every root was before there was one.
+#pragma once
+#include <cstdint>
+
+namespace idroid::identity {
+
+struct Identity {
+  char machine[32] = "iPhone19,4";      // hw.machine, hw.product
+  char board[32] = "V68AP";             // hw.model, hw.target
+  char target_type[32] = "V68";         // hw.targettype
+  char hostname[32] = "iPhone";
+  char os_build[32] = "24B91034";       // kern.osversion
+  char os_version[32] = "27.2.1";       // kern.osproductversion
+  char kern_version[192] =
+      "Darwin Kernel Version 27.2.0: Fri Nov  6 15:16:00 PST 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8160";
+  uint32_t panel_width = 1398, panel_height = 2034, panel_ppi = 460;
+};
+
+// Read once a process, from the root set at start.
+const Identity& get();
+// Whether the root is a phone's (the firmware iDroid was made for).
+bool phone();
+
+}  // namespace idroid::identity
