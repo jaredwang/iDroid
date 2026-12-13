@@ -86,6 +86,19 @@
 - **天空一片纯白**：壁纸层会再叠画一次，alpha 只作前景（景深）蒙版，所以图层声明「alpha 未预乘」。Core Animation 用 IOSurface 的 bulk attachments 把这一声明传给 `backboardd`，ikernel 却丢弃了它，天空于是按预乘合成、亮度翻倍。**[kernel/iosurface.cpp](kernel/iosurface.cpp)** 现实现 selector 27 与 trap 9，存入客户端共享的状态页。
 - **验证**：`tests/guest/surfacebulk.c`；真机主屏天空渐变正常。
 
+### 12. 2026-12-13：打开 App / 返回桌面卡顿
+- **定位**：打开「设置」期间宿主 CPU 合计约 1 核（共 10 核），不是 CPU 瓶颈；瓶颈在 `backboardd` 合成：`gpu-host.log` 中同步调用 `4/0x105` 每秒 65 次、合计 62.5 ms（`HEAP_TEXTURE_SIZE_AND_ALIGN`，类型 536，排在 ring 0 的提交之后），过渡期间每秒 478 ms GPU 时间、单个命令缓冲最长 44–50 ms。
+- **修复**（移植上游未合并 PR 的思路，补丁保留原作者）：
+  - tiann/iDroid#1375：**[gpu/host/gpu-host.cpp](gpu/host/gpu-host.cpp)** 未命中缓存的纹理尺寸查询直接问设备，不再进 ring 0；缓存键清零未初始化的 `reserved_2c`。配套 `gpu/patches/reims-vgpu/0024`。
+  - tiann/iDroid#1276：render pass 的 `renderArea` 按各 draw 的 scissor 包围盒收窄（只在全部 LOAD 时，语义不变），整幅 CLEAR 的颜色附件从 `UNDEFINED` 迁移，减少 Mali 分块渲染的片上读写。`gpu/patches/reims-vgpu/0025`、`gpu/patches/metal2vulkan/0045`、`0046`。
+  - 顺带：`scripts/gpu-sources.sh save` 把合并留下的重号补丁（两个 0041、两个 0042）重排为连续编号，内容不变。
+- **验证**（真机）：
+  - 稳态下 `4/0x105` 降到每秒 1–3 ms；
+  - 竖屏布局下打开「设置」约 35 fps、返回桌面 53–57 fps，最长一帧约 21–27 ms。更换 GPU 库后第一次打开会编译流水线（类型 525）、卡几百毫秒，之后有缓存，重启后仍有效。
+- **试过未采用**：
+  - #1374 的 `0045`（非 Adreno 不在 fetch 拆分前重启 render pass）：同一布局下 A/B 对比，GPU 时间 912–926 ms 对 926–970 ms，无可测收益，且有画面正确性风险；
+  - `0049`（去掉命令缓冲之间的 barrier）：无法确认安全。
+
 ---
 
 ## 三、现存问题清单（Known / Open Issues）
@@ -99,3 +112,7 @@
 
 ### 3. 启用小组件后的零星崩溃（低优先级）
 - 每次开机 `WorldClockWidget` 崩溃约 3 次后停止，`chronod` 崩溃 1 次后由 launchd 重启；未见持续重启，桌面小组件照常显示。`PassbookWidgetsExtension` / `ScreenTimeWidgetExtension` 会被系统以 signal 9 结束。
+
+### 4. 展开横屏时打开 App 仍卡（GPU 负载）
+- iOS 横屏铺满展开内屏时，过渡期间 `backboardd` 每秒约 1800 个 render pass、600–800 ms GPU 时间，打开 App 15–28 fps、返回桌面约 45 fps。
+- **后续方向**：用 `gpu-host --trace-draws`（`files/gpu-host.args`）找出最贵的 pass（疑为模糊/毛玻璃）。
