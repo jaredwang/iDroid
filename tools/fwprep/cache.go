@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
@@ -46,19 +48,62 @@ type codePatch struct {
 	addr   uint64
 	expect []uint32
 	words  []uint32
+	sum    string // the SHA-256, in hex, of the bytes that words replaces
 }
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
 
+// cbz64 is `cbz xN, to` at from (to within 1 MiB).
+func cbz64(from uint64, n uint32, to uint64) uint32 {
+	return 0xB4000000 | uint32(((to-from)>>2)&0x7FFFF)<<5 | n&0x1F
+}
+
 // Code patches, by unslid address (a patch already made is left; expect, where given, is
-// what must be there otherwise). New ones go here; `fwprep cache -patch-only` adds them to
+// what must be there otherwise, and so is what sum is of: the way to check the firmware's
+// instructions without having them here). New ones go here; `fwprep cache -patch-only` adds them to
 // a prepared cache.
 var codePatches = []codePatch{
-	// iPhone14,7 (24B156) QuartzCore:
-	// CA::WindowServer::AccelServer::renderer() -> Server::sw_renderer()
-	{0x184301BB4, []uint32{0xD503237F}, []uint32{branch(0x184301BB4, 0x1846713D8)}},
-	// CAMetalContextCreate() -> return NULL at once.
-	{0x1846BA540, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	// QuartzCore: no Metal device exists, so the window server composites in software.
+	// CA::WindowServer::AccelServer::renderer() becomes a jump to Server::sw_renderer()
+	// (the CPU renderer every server carries); render_update/render_surface take whatever
+	// renderer() returns. (Where the GPU's host runs, ikernel undoes this at load:
+	// kernel/loader.cpp.)
+	{addr: 0x184301BB4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x184301BB4, 0x1846713D8)}},
+	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
+	{addr: 0x1846BA540, words: []uint32{0xD2800000, 0xD65F03C0}},
+	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:] makes a handler
+	// even for a nil device, and the handler's block then builds its compute pipelines from
+	// functions a nil device never made: Metal aborts on "computeFunction must not be nil".
+	// Without a GPU that is every app that shows PencilKit's canvas: opening a picture in
+	// Files (Preview's markup) ends the app. The method is objc_direct: callers bl to it
+	// with no selector, so x0 is the class and x1 the device (it retains x1, then
+	// objc_opt_self's x0). Its pacibsp (a no-op with the keys off) becomes
+	// cbz x1 to -[PKSelectionView editingInteractionConfiguration], whose body is
+	// mov x0, #0; ret: no device, no handler. A device goes on as before, so where the GPU's
+	// host runs nothing is put back.
+	{addr: 0x1CADFADFC, expect: []uint32{0xD503237F}, words: []uint32{cbz64(0x1CADFADFC, 1, 0x1CAE33654)}},
+	// CA::OGL::Context::push_surface asserts (ogl-context.cpp:1309) on a surface missing from
+	// the context's lists; the software context's IOSurface wrapper never adds its surface
+	// (the Metal one does), which ends backboardd at the app-to-home zoom. The not-found
+	// branch adds it instead (mov x0, x21; mov x1, x20; bl Context::add_surface; b found).
+	// Harmless where Metal runs: only a surface that used to assert goes this way.
+	{addr: 0x18434F8C4, sum: "f783863af5fa4cb48aa0e3fcba49ef2d8018c10b258a43a90c3eccf467d8e7c6",
+		words: []uint32{0xAA1503E0, 0xAA1403E1, 0x9402997F, branch(0x18434F8D0, 0x18434F8FC)}},
+	// NeutrinoCore: -[NUDevice_iOS _newRendererWithOptions:error:] asserts "Software renderer
+	// is unsupported" without a Metal device (SBRendererService: black wallpaper; widget
+	// renderers). Its failing branch returns [[NUSoftwareRenderer alloc] initWithOptions:]
+	// instead (a NURenderer over a software_renderer CIContext): adrp/ldr the class from the
+	// superref at 0x1E16A4FF0, bl objc_alloc, mov x2, x19, bl initWithOptions:, b to the
+	// Metal branch's tail.
+	{addr: 0x1BFA6F470, sum: "ce774756cd4460c0715aaca6b741e78a0cf8531e26db1b27cf893ed8ec1a56c6",
+		words: []uint32{0xB010E1A8, 0xF947F900, 0x941A8FDA, 0xAA1303E2, 0x94173010, branch(0x1BFA6F484, 0x1BFA6F44C)}},
+	// CoreImage: -[CIContext initWithOptions:] without a Metal device falls back to the GL
+	// context (nil on iOS 27): make it the CPU one (CI::SWContext) instead, and drop the nil
+	// exit for "GLES 3 but no Metal".
+	{addr: 0x1A59AD2A8, sum: "ea1794906f8138adfa4c443d8d0d618e1c5f49a2cbbfbe613433a9ff0e4beca6",
+		words: []uint32{0x949AE3BA}}, // bl internalSWContextWithOptions:
+	{addr: 0x1A59AD100, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
+		words: []uint32{0xD503201F}}, // tbz -> nop
 }
 
 var codePatchesX1 = []codePatch{
@@ -66,20 +111,20 @@ var codePatchesX1 = []codePatch{
 	// Note: rewriteCode already turns pacibsppc (0xDAC1A7FE) into nop (0xD503201F) before
 	// applyCodePatches runs.
 	// CA::WindowServer::AccelServer::renderer() -> Server::sw_renderer()
-	{0x18428D57C, []uint32{insnNop}, []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
+	{addr: 0x18428D57C, expect: []uint32{insnNop}, words: []uint32{branch(0x18428D57C, 0x1845F3BCC)}},
 	// CAMetalContextCreate() -> return NULL at once.
-	{0x18463BC0C, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{addr: 0x18463BC0C, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// CASecureIndicatorLayer: no Exclaves SIL hardware is emulated; skip indicator name
 	// validation (b.ne -> b 0x1843E43FC) so SpringBoard does not raise CASecureIndicatorLayerInvalidName.
-	{0x1843E43B8, []uint32{0x54000221}, []uint32{branch(0x1843E43B8, 0x1843E43FC)}},
+	{addr: 0x1843E43B8, expect: []uint32{0x54000221}, words: []uint32{branch(0x1843E43B8, 0x1843E43FC)}},
 	// Force 8-bit BGRA framebuffer on iPhone19,4 (V68AP) instead of 10-bit two-plane
 	// RGB10A8_2P_XR10 ('b3a8'):
 	// 1) CADeviceUseCIF10 dispatch_once (0x18439372c): replace bl MGGetBoolAnswer("HasExtendedColorDisplay")
 	//    with mov w0, #0 so QuartzCore surfaces default to 8-bit BGRA without racing cfprefsd.
-	{0x184393754, []uint32{0x94F70497}, []uint32{0x52800000}},
+	{addr: 0x184393754, expect: []uint32{0x94F70497}, words: []uint32{0x52800000}},
 	// 2) CA::WindowServer::IOMFBDisplay pixel format selector (0x1842d7f68): skip the 'b3a8'
 	//    branches at 0x1842d8058..0x1842d809c and branch straight to 'BGRA' at 0x1842d80a0.
-	{0x1842D8058, []uint32{0xF9400290}, []uint32{branch(0x1842D8058, 0x1842D80A0)}},
+	{addr: 0x1842D8058, expect: []uint32{0xF9400290}, words: []uint32{branch(0x1842D8058, 0x1842D80A0)}},
 }
 
 var le = binary.LittleEndian
@@ -424,8 +469,8 @@ func installName(b []byte, cmds [][3]uint64) string {
 // where the GPU's host runs (kernel/loader.cpp).
 var watchCodePatches = []codePatch{
 	// The window server's two (windowServerPatches below counts them).
-	{0x183ACA964, []uint32{0xD503237F}, []uint32{branch(0x183ACA964, 0x183DB7730)}},
-	{0x183E08B14, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{addr: 0x183ACA964, expect: []uint32{0xD503237F}, words: []uint32{branch(0x183ACA964, 0x183DB7730)}},
+	{addr: 0x183E08B14, words: []uint32{0xD2800000, 0xD65F03C0}},
 	// NanoTimeKit: without a Metal device every face is unavailable (NTKFaceStyleIsAvailable
 	// asks NTKGPUIsEnabled first), and the face gallery's loading is not written for that: a
 	// bundle's default face is nil, an array is made of its options, and ClockFace ends on
@@ -433,13 +478,29 @@ var watchCodePatches = []codePatch{
 	// that loads one bundle's gallery faces (-[NTKFacesBundleArrayGalleryCollection
 	// loadFaces]'s) returns at once: the gallery is empty where no face could be added
 	// anyway.
-	{0x1C3C03CFC, []uint32{0xD503237F}, []uint32{0xD65F03C0}},
+	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
+}
+
+// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
+// probes a fixed 40-bit address (0x7180000000 + 24 GiB), where 39-bit Android hosts map
+// Bionic/linker64/stack, so fixed mach_vm_map returns KERN_NO_SPACE (3). Clearing the
+// strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
+// watchCodePatches, this patch is required with and without a GPU and is never restored.
+var macCodePatches = []codePatch{
+	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
+	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+}
+
+// Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
+// present (via idroid-restore / idroid-restore-apps).
+var restoreForGPUByCache = map[string]bool{
+	"5d2c3c24243038ad87c8de1e45cab89c": true,
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -468,13 +529,15 @@ func selectCodePatches(dir string) {
 		activePatches = codePatchesX1
 		return
 	}
-	uuid := hdr[0x58:0x68]
-	if p, ok := patchesByCache[fmt.Sprintf("%x", uuid)]; ok {
+	id := fmt.Sprintf("%x", hdr[0x58:0x68])
+	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
-		replaced.Lock()
-		replaced.uuid = fmt.Sprintf("%x", uuid)
-		replaced.words = map[uint64]uint32{}
-		replaced.Unlock()
+		if restoreForGPUByCache[id] {
+			replaced.Lock()
+			replaced.uuid = id
+			replaced.words = map[uint64]uint32{}
+			replaced.Unlock()
+		}
 	}
 }
 
@@ -550,8 +613,12 @@ func saveAppsRestore(dir string) error {
 		return nil
 	}
 	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	patches, ok := patchesByCache[strings.TrimPrefix(lines[0], "uuid ")]
-	if !ok || !strings.HasPrefix(lines[0], "uuid ") {
+	if !strings.HasPrefix(lines[0], "uuid ") {
+		return nil
+	}
+	id := strings.TrimPrefix(lines[0], "uuid ")
+	patches, ok := patchesByCache[id]
+	if !ok || !restoreForGPUByCache[id] || len(patches) < windowServerPatches {
 		return nil
 	}
 	server := map[uint64]bool{}
@@ -626,6 +693,9 @@ func applyCodePatches(b []byte) (int, error) {
 						return 0, fmt.Errorf("patch at %#x: found %#x, not %#x", p.addr, have, w)
 					}
 				}
+				if have := sha256.Sum256(b[off : off+uint64(len(p.words))*4]); p.sum != "" && hex.EncodeToString(have[:]) != p.sum {
+					return 0, fmt.Errorf("patch at %#x: not the code it was made for", p.addr)
+				}
 				todo = append(todo, located{p, off})
 			}
 			done++
@@ -655,12 +725,15 @@ type Options struct {
 // installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
-	// The phone's build is GOOS=android, which "linux" does not match: NoPauth looks for
-	// both. Ldar is left as it was, so that this changes nothing on a phone with PAuth.
-	linux := runtime.GOOS == "linux" || runtime.GOOS == "android"
+	return hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+}
+
+func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
+	linux := goos == "linux" || goos == "android"
+	arm64 := goarch == "arm64"
 	return Options{
-		Ldar:    runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && !hostHWCap(hwcapLRCPC),
-		NoPauth: linux && runtime.GOARCH == "arm64" && !hostHWCap(hwcapPACA),
+		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
+		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
 	}
 }
 
@@ -684,6 +757,19 @@ func hostHWCap(bit uint64) bool {
 	return true
 }
 
+// An install can leave these out before unpacking. The standalone cache command
+// also accepts a directory that already contains them.
+func discardCacheFile(name string) bool {
+	if !strings.HasPrefix(name, "dyld_shared_cache_arm64e") {
+		return false
+	}
+	switch filepath.Ext(name) {
+	case ".atlas", ".symbols", ".map":
+		return true
+	}
+	return false
+}
+
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
@@ -695,12 +781,11 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	sort.Strings(all)
 	var files []string
 	for _, p := range all {
-		switch filepath.Ext(p) {
-		case ".atlas", ".symbols", ".map":
+		if discardCacheFile(filepath.Base(p)) {
 			if err := os.Remove(p); err != nil {
 				return err
 			}
-		default:
+		} else {
 			files = append(files, p)
 		}
 	}
@@ -715,7 +800,7 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, o)
+				err := prepareCacheFile(p, o, true)
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -739,7 +824,10 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	return saveRestoreFiles(dir)
 }
 
-func prepareCacheFile(path string, o Options) error {
+// The standalone cache command knows the UUID before any worker starts. During
+// install a subcache may be unpacked before the main file, so leave the small
+// UUID-dependent patch list for patchCache once all files are present.
+func prepareCacheFile(path string, o Options, patch bool) error {
 	return mapFile(path, func(b []byte) error {
 		if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 			return nil
@@ -766,14 +854,32 @@ func prepareCacheFile(path string, o Options) error {
 				rewriteCode(b, m, o)
 			}
 		}
-		_, err = applyCodePatches(b)
+		if patch {
+			_, err = applyCodePatches(b)
+		}
 		return err
 	})
 }
 
 // mapFile gives fn the file, mapped shared and writable: what fn changes is the file's.
+// Sealed read-only cache files (e.g. macOS after sealMacSystemFiles) are made temporarily
+// owner-writable and restored to their original mode once unmapped.
 func mapFile(path string, fn func(b []byte) error) error {
+	var restoreMode os.FileMode
+	restore := false
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil && os.IsPermission(err) {
+		if st, serr := os.Stat(path); serr == nil && st.Mode().Perm()&0o200 == 0 {
+			if os.Chmod(path, st.Mode().Perm()|0o200) == nil {
+				restoreMode = st.Mode().Perm()
+				restore = true
+				f, err = os.OpenFile(path, os.O_RDWR, 0)
+			}
+		}
+	}
+	if restore {
+		defer os.Chmod(path, restoreMode)
+	}
 	if err != nil {
 		return err
 	}
@@ -849,6 +955,42 @@ func refreshWatchCachePatches(root string) error {
 		return err
 	}
 	return writeFileAtomic(stamp, []byte(watchCachePatchVersion))
+}
+
+const macCachePatchVersion = "mac-2\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
+
+func refreshMacCachePatches(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	var dir string
+	for _, rel := range []string{
+		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+		"System/Library/dyld",
+	} {
+		cand := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
+			dir = cand
+			break
+		}
+	}
+	if dir == "" {
+		return nil
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == macCachePatchVersion {
+		return nil
+	}
+	if err := patchCache(dir); err != nil {
+		return err
+	}
+	if err := repairMacOSData(root); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(macCachePatchVersion))
 }
 
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file

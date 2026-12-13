@@ -27,8 +27,10 @@
 //     without their times iOS sees them bunched, and a finger's speed is taken from the
 //     times. 0, and a client that never says: each happened when it arrived;
 //   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
-//   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
-//     down, in the units of a scroll event, about a point each), then zeros;
+//   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle), u32 flags (bit 0:
+//     absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
+//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
+//     zeros;
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -63,7 +65,18 @@
 // charge left in mAh and the charge cycles (-1 each: not known). The first process (launchd)
 // serves it from the start: a process reads whether there is a battery once (MobileGestalt's
 // gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
+//
+// The camera LED torch uses a second Unix socket in the Android app's private directory
+// (--torch-socket, served from the first process). Client (Android's TorchLink) to server,
+// 16-byte status records: u32 'IDTS', u32 flags (bit 0 available, bit 1 on, bit 2 has flash,
+// bit 3 capability reported, bit 4 bridge enabled),
+// u32 max strength (API 33+ FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, 1 if on/off only, 0 if no
+// flash), f32 level (0..1). Server to client, 12-byte request records: u32 'IDTR', u32 op
+// (0: explicit off, 1: on, 2: release if still owned by iDroid), f32 level (0..1). All
+// little-endian; peer UID checked with SO_PEERCRED. Guest processes open /dev/idroid-torch
+// (kernel/torch.h) to read status and write requests (op 0 or 1).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace idroid::hostlink {
@@ -77,12 +90,12 @@ enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMot
 inline constexpr int kSensors = 5;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kFold } kind;
+  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer, kFold } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; fold: posture
-  float x, y, z;  // touch: x, y; wheel: y, how far; sensor: x, y, z; fold: hinge angle (x)
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; pointer: buttons, flags; fold: posture
+  float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z; fold: hinge angle (x)
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
-  uint64_t time_ns;  // touch, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint64_t time_ns;  // touch, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
 
@@ -96,6 +109,35 @@ void set_input_sink(InputSink sink);
 bool serve_battery(const char* path);
 void battery_before_fork();
 void battery_after_fork(bool child);
+
+// Serves the torch link from the first process. Status goes to and requests come from
+// kernel/torch.h.
+bool serve_torch(const char* path);
+void torch_before_fork();
+void torch_after_fork(bool child);
+
+// Internal poll-loop state for the torch link (exposed for host unit testing).
+struct TorchSession {
+  int ls = -1;
+  int wake = -1;
+  uint32_t uid = 0;
+  int32_t self_host_pid = 0;
+  int client = -1;
+  int owner_pidfd = -1;
+  int32_t watched_pid = 0;
+  bool allow_pidfd = true;  // cleared once the host reports ENOSYS
+  uint8_t rec[16] = {};
+  size_t have = 0;
+  uint32_t sent_cmd_gen = 0;
+
+  void clear_owner_watch();
+  bool sync_owner_watch(uint32_t op, int32_t owner_pid);
+  void drop_client();
+  void send_desired();
+  bool handle_poll(short ls_revents, short wake_revents, short client_revents, short owner_revents,
+                   int polled_client, int polled_owner_pidfd, int32_t polled_owner_pid);
+  void shutdown();
+};
 
 // The panel is switched on or off (it starts on).
 void power(bool on);
