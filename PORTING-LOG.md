@@ -115,4 +115,16 @@
 
 ### 4. 展开横屏时打开 App 仍卡（GPU 负载）
 - iOS 横屏铺满展开内屏时，过渡期间 `backboardd` 每秒约 1800 个 render pass、600–800 ms GPU 时间，打开 App 15–28 fps、返回桌面约 45 fps。
-- **后续方向**：用 `gpu-host --trace-draws`（`files/gpu-host.args`）找出最贵的 pass（疑为模糊/毛玻璃）。
+- **2026-12-14 `--trace-draws` 分析**（竖屏，打开「设置」+ 返回桌面两轮，445 个命令缓冲共 1765 ms GPU）：
+  - **主要开销**：78% 的 GPU 时间（1384 ms）在含 2624×3840 离屏纹理的帧里。这张纹理约 1000 万像素，是屏幕的 3.5 倍；这类帧平均每帧附件面积 57 Mpx，其余帧仅 5 Mpx。
+  - **离屏内容**：是正在打开/关闭的 App。Core Animation 把它画在离屏中间（偏移 588,882），整幅 Clear+Store（scissor 2575×3799），再做毛玻璃模糊、合成到屏幕。
+  - **耗时规律**：拟合约 0.057 ms/Mpx + 0.16–0.19 ms/pass，耗时随像素面积走。
+  - **大纹理的创建参数**：`B8G8R8A8_UNORM`，usage `0x97`（transfer/sampled/colour/input attachment），flags `MUTABLE_FORMAT`（2 个视图格式），无 `STORAGE`。`MUTABLE_FORMAT` 是否关掉了 Mali 的 AFBC 压缩，尚未确认。
+- **已排除**：
+  - **现象**：`metal2vulkan` 的 `ops()` 把所有 `DontCare` store 都转成 `STORE`，因为一个 Metal 编码器可能被拆成多段 Vulkan rendering，而 store op 在 rendering 开始时就定了；memoryless 附件（RGBA16F + R32F，12 B/px）因此每个 pass 都写回内存。
+  - **#1067 不生效**：上游 #1067 把它们标成 transient，但 Core Animation 给这些附件带了 `ShaderRead`，补丁的 `!plan.read` 条件把它们排除了。
+  - **实验**：强制 memoryless 的 `DontCare` 用 `DONT_CARE`，GPU 时间只降 11%（1765 → 1564 ms），画面正常。
+  - **结论**：编码器被拆分时有丢内容的风险，未采用。
+- **后续方向**：
+  1. 核对真机上 2624×3840 是否也是这个尺寸，还是我们的显示配置让 Core Animation 选了更大的离屏；
+  2. 只对确定不会被拆分的编码器安全地用 `DONT_CARE` store，上限约 11%。
