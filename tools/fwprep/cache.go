@@ -125,6 +125,27 @@ var codePatchesX1 = []codePatch{
 	// 2) CA::WindowServer::IOMFBDisplay pixel format selector (0x1842d7f68): skip the 'b3a8'
 	//    branches at 0x1842d8058..0x1842d809c and branch straight to 'BGRA' at 0x1842d80a0.
 	{addr: 0x1842D8058, expect: []uint32{0xF9400290}, words: []uint32{branch(0x1842D8058, 0x1842D80A0)}},
+	// The phone's software-rendering patches (codePatches), at this cache's addresses; each
+	// says what it is there.
+	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
+	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
+	// editingInteractionConfiguration] (mov x0, #0; ret).
+	{addr: 0x1CA1D8D0C, expect: []uint32{insnNop}, words: []uint32{cbz64(0x1CA1D8D0C, 1, 0x1CA210820)}},
+	// QuartzCore: CA::OGL::Context::push_surface's not-found branch adds the surface (mov x0,
+	// x21; mov x1, x20; bl Context::track_surface, this cache's name of add_surface; b found).
+	{addr: 0x1842DA820, sum: "bfff5b033a094171170d69fe4582270ce990d598bb40c2d301fa97e73ea444d7",
+		words: []uint32{0xAA1503E0, 0xAA1403E1, 0x9402945A, branch(0x1842DA82C, 0x1842DA858)}},
+	// NeutrinoCore: -[NUDevice_iOS _newRendererWithOptions:error:]'s failing branch returns
+	// [[NUSoftwareRenderer alloc] initWithOptions:]: adrp/ldr the class from the superref at
+	// 0x1E16A0C38, bl objc_alloc, mov x2, x19, bl initWithOptions:, b to the Metal branch's tail.
+	{addr: 0x1BF0DED48, sum: "2ef9afc3592f5a6e7b0d8f9adecbf0b7ad899f0e55e20074afb3b8012e1b44d9",
+		words: []uint32{0xD0112E08, 0xF9461D00, 0x944107C0, 0xAA1303E2, 0x943E336A, branch(0x1BF0DED5C, 0x1BF0DED24)}},
+	// CoreImage: -[CIContext initWithOptions:] takes the CPU context, not the GL one, and keeps
+	// no nil exit for "GLES 3 but no Metal".
+	{addr: 0x1A54011C0, sum: "d816098026ea731d28657cd5b8cebad25676a78f29c7ec8379b714f80f2da79f",
+		words: []uint32{0x94B15EF4}}, // bl internalSWContextWithOptions:
+	{addr: 0x1A5401018, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65",
+		words: []uint32{0xD503201F}}, // tbz -> nop
 }
 
 var le = binary.LittleEndian
