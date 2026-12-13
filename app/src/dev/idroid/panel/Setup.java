@@ -66,11 +66,13 @@ final class Setup {
     /**
      * Should the app open the guide instead of booting? Not where a computer set the device
      * up (scripts/demo.sh, which leaves `setup-by-script` beside the root): it did what the
-     * guide does, and the scripts that open the app expect iOS.
+     * guide does, and the scripts that open the app expect iOS. Unless the phantom process
+     * limit is back (a reboot or a system update can reset what the script raised): Android
+     * would then end launchd and the GPU's host as soon as the app leaves the screen.
      */
     static boolean needed(Context c) {
         if (!Kernel.hasFirmware(c)) return true;
-        if (new File(Kernel.home(c), "setup-by-script").exists()) return false;
+        if (new File(Kernel.home(c), "setup-by-script").exists()) return phantom(c) == Phantom.ON;
         if (needsMacGuide(c)) return true;
         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
     }
