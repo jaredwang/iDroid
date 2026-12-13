@@ -100,8 +100,6 @@ public final class MainActivity extends Activity {
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
         if (Build.VERSION.SDK_INT >= 28) configureDisplayCutout();
-        watch = Device.current(this) == Device.WATCH;
-        orient();
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
 
         audio = getSystemService(android.media.AudioManager.class);
@@ -109,9 +107,7 @@ public final class MainActivity extends Activity {
         Device device = Device.current(this);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
-        setRequestedOrientation(mac
-                ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        orient();
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
@@ -302,7 +298,8 @@ public final class MainActivity extends Activity {
      */
     private void orient() {
         if (watch) return;
-        int wanted = onLargeScreen() ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        int wanted = mac ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : onLargeScreen() ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
                 : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
         if (getRequestedOrientation() != wanted) setRequestedOrientation(wanted);
     }
