@@ -51,7 +51,9 @@
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
 //   how far a foldable phone is open: u32 'IDFD', u32 posture (0 closed, 1 half open, 2 flat),
-//     f32 the hinge's angle in degrees (0 closed .. 180 flat), then zeros.
+//     f32 the hinge's angle in degrees (0 closed .. 180 flat), f32 angular velocity in
+//     degrees a second (0 if unknown), u32 flags (bit 0: live sensor reading, bit 1: hinge in
+//     motion; 0: discrete jump).
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
@@ -101,16 +103,20 @@ extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
 inline constexpr int kSensors = 5;
 
+// Flags in 'IDFD' (Input::b for kFold).
+inline constexpr uint32_t kFoldLive = 1u << 0;    // live hinge sensor sample (vs discrete screen switch)
+inline constexpr uint32_t kFoldMoving = 1u << 1;  // hinge is currently moving (expect follow-up or settle)
+
 struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer, kFold } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags; fold: posture
-  float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z; fold: hinge angle (x)
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; pointer: buttons, flags; fold: posture, flags
+  float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z; fold: hinge angle (x), angular velocity deg/s (y)
   float pressure;  // stylus tip pressure (0..1)
   float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)
   float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
-  uint64_t time_ns;  // touch, stylus, pointer, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint64_t time_ns;  // touch, stylus, pointer, sensor, device motion, fold: when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
 

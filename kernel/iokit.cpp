@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -125,8 +126,10 @@ std::atomic<int> g_active_panel{0};
 // first goes on to (hinge_sweep).
 struct {
   std::atomic<uint32_t> posture{0}, to_posture{0};  // hostlink.h's
-  std::atomic<float> angle{0}, to_angle{0};
-  bool sweeps = false;  // under g_hid_lock
+  std::atomic<float> angle{0}, to_angle{0}, velocity{0};
+  bool sweeps = false;     // under g_hid_lock: hinge_sweep thread active
+  bool moving = false;     // under g_hid_lock: kHingeBegan emitted, kHingeEnded pending
+  bool to_moving = false;  // under g_hid_lock: keep moving=true after sweep catches up to live stream
 } g_fold;
 // The main panel's geometry (panel_at(0)).
 #define kPanelWidth (panel_at(0).width)
@@ -2132,9 +2135,12 @@ struct HingeEvent {
   } __attribute__((packed)) child;
 } __attribute__((packed));
 
-PoseEvent pose_event(HidService& d) {
+// Forward-declared helper returning the host's latest UIDeviceOrientation (1..6, default 1).
+uint32_t current_host_orientation();
+
+PoseEvent pose_event(HidService& d, uint64_t time_ns = 0) {
   PoseEvent q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
@@ -2144,9 +2150,11 @@ PoseEvent pose_event(HidService& d) {
   q.e.usage_page = 0xff00;
   q.e.usage = 0x23;
   q.e.length = sizeof q.e.report;
-  const uint8_t hinge = g_fold.posture == 0 ? 1 : g_fold.posture == 1 ? 2 : 3;  // closed, partially, flat
-  const uint8_t table = g_fold.posture == 0 ? 0 : g_fold.posture == 1 ? 3 : 10;
-  const uint8_t report[8] = {2, 1 /*portrait*/, 1, 1, hinge, table, 1, 0};
+  const uint32_t cur_posture = g_fold.posture.load(std::memory_order_relaxed);
+  const uint8_t hinge = cur_posture == 0 ? 1 : cur_posture == 1 ? 2 : 3;  // closed, partially, flat
+  const uint8_t table = cur_posture == 0 ? 0 : cur_posture == 1 ? 3 : 10;
+  const uint8_t orient = static_cast<uint8_t>(current_host_orientation());
+  const uint8_t report[8] = {2, orient, 1, 1, hinge, table, 1, 0};
   memcpy(q.e.report, report, sizeof report);
   return q;
 }
@@ -2154,16 +2162,18 @@ PoseEvent pose_event(HidService& d) {
 // The phases of the hinge's moving (IOHIDEvent's): none is also an answer to how it is now.
 constexpr uint32_t kHingeStill = 0, kHingeBegan = 1, kHingeChanged = 2, kHingeEnded = 4;
 
-HingeEvent hinge_event(HidService& d, uint32_t phase = kHingeStill) {
+HingeEvent hinge_event(HidService& d, uint32_t phase = kHingeStill, uint64_t time_ns = 0) {
   HingeEvent q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.options = phase << 24;
   q.h.event_count = 2;
   q.e.size = sizeof q.e;
   q.e.type = 44;
   q.e.options = phase << 24;
-  q.e.angle = q.e.mechanical_angle = g_fold.angle;
+  const float a = std::clamp(g_fold.angle.load(std::memory_order_relaxed), 0.f, 180.f);
+  q.e.angle = q.e.mechanical_angle = a;
+  q.e.velocity = g_fold.velocity.load(std::memory_order_relaxed);
   q.e.state = g_fold.posture == 0 ? 1 : 2;
   q.child_h = q.h;
   q.child_h.options = q.child.options = kHidOptAbsolute;
@@ -2173,33 +2183,33 @@ HingeEvent hinge_event(HidService& d, uint32_t phase = kHingeStill) {
   q.child.usage_page = 0xff0c;
   q.child.usage = 0x80;
   q.child.length = sizeof q.child.unknown + sizeof q.child.progress + sizeof q.child.flag;
-  q.child.progress = g_fold.angle / 180;
+  q.child.progress = a / 180.f;
   return q;
 }
 
 // Lock held.
-void fold_report(HidService& d) {
+void fold_report(HidService& d, uint64_t time_ns = 0) {
   if (d.usage_page == kUsagePageAppleVendorMotion && d.usage == kUsagePose) {
-    const PoseEvent q = pose_event(d);
+    const PoseEvent q = pose_event(d, time_ns);
     hid_enqueue(d, &q, sizeof q);
   } else if (d.usage_page == kUsagePageSensor && d.usage == kUsageHinge) {
-    const HingeEvent q = hinge_event(d);
+    const HingeEvent q = hinge_event(d, kHingeStill, time_ns);
     hid_enqueue(d, &q, sizeof q);
   }
 }
 
 // Lock held.
-void hinge_moves(uint32_t phase) {
+void hinge_moves(uint32_t phase, uint64_t time_ns = 0) {
   HidService* hinge = hid_service_for(kUsagePageSensor, kUsageHinge);
   if (!hinge) return;
-  const HingeEvent q = hinge_event(*hinge, phase);
+  const HingeEvent q = hinge_event(*hinge, phase, time_ns);
   hid_enqueue(*hinge, &q, sizeof q);
 }
 
 // Lock held.
-void pose_changes(uint32_t posture) {
+void pose_changes(uint32_t posture, uint64_t time_ns = 0) {
   if (g_fold.posture.exchange(posture) == posture) return;
-  if (HidService* pose = hid_service_for(kUsagePageAppleVendorMotion, kUsagePose)) fold_report(*pose);
+  if (HidService* pose = hid_service_for(kUsagePageAppleVendorMotion, kUsagePose)) fold_report(*pose, time_ns);
 }
 
 // Moves the hinge to where the host said last, as fast as a hand does. The host says only
@@ -2212,39 +2222,83 @@ void* hinge_sweep(void*) {
     {
       std::lock_guard<std::mutex> hold(g_hid_lock);
       const float to = g_fold.to_angle, from = g_fold.angle;
-      if (!began) hinge_moves(kHingeBegan);
+      if (!began && !g_fold.moving) {
+        hinge_moves(kHingeBegan);
+        g_fold.moving = true;
+      }
       began = true;
       const bool there = std::abs(to - from) <= kDegrees;
-      g_fold.angle = there ? to : from + (to > from ? kDegrees : -kDegrees);
+      const float next = there ? to : from + (to > from ? kDegrees : -kDegrees);
+      g_fold.velocity = (next - from) / (static_cast<float>(kStepUs) * 1e-6f);
+      g_fold.angle = next;
       pose_changes(there ? g_fold.to_posture.load() : 1);
-      hinge_moves(kHingeChanged);
       if (there) {
-        hinge_moves(kHingeEnded);
+        if (!g_fold.to_moving) {
+          g_fold.velocity = 0.f;
+          hinge_moves(kHingeChanged);
+          hinge_moves(kHingeEnded);
+          g_fold.moving = false;
+        } else {
+          hinge_moves(kHingeChanged);
+        }
         g_fold.sweeps = false;
         return nullptr;
       }
+      hinge_moves(kHingeChanged);
     }
     usleep(kStepUs);
   }
 }
 
 // Lock held.
-void fold_from_host(uint32_t posture, float angle) {
-  if (posture > 2 || !(angle >= 0 && angle <= 360)) return;
-  if (g_fold.to_posture == posture && g_fold.to_angle == angle) return;
-  ILOG(kMissing, "fold: posture %u angle %f", posture, static_cast<double>(angle));
+void fold_from_host(uint32_t posture, float angle, float velocity, uint32_t flags, uint64_t time_ns) {
+  if (posture > 2 || !std::isfinite(angle) || angle < 0.f || angle > 180.f) return;
+  const float vel = std::isfinite(velocity) ? std::clamp(velocity, -720.f, 720.f) : 0.f;
+  const bool live = (flags & hostlink::kFoldLive) != 0;
+  const bool moving = (flags & hostlink::kFoldMoving) != 0;
+  if (g_fold.to_posture == posture && g_fold.to_angle == angle && !(g_fold.moving && !moving) &&
+      !g_fold.sweeps)
+    return;
+  if (g_fold.to_posture != posture || !live) {
+    ILOG(kMissing, "fold: posture %u angle %.1f vel %.1f flags %#x", posture, static_cast<double>(angle),
+         static_cast<double>(vel), flags);
+  }
   g_fold.to_posture = posture;
   g_fold.to_angle = angle;
+  g_fold.to_moving = live && moving;
   HidService* hinge = hid_service_for(kUsagePageSensor, kUsageHinge);
+  const float delta = std::abs(angle - g_fold.angle.load());
   pthread_t thread;
-  if (g_fold.sweeps) {  // it is on its way already
-  } else if (hinge && hinge->notify_port && create_host_thread(&thread, nullptr, hinge_sweep, nullptr) == 0) {
-    pthread_detach(thread);
-    g_fold.sweeps = true;
-  } else {  // nobody saw it where it was
+  if (!hinge || !hinge->notify_port) {  // nobody saw it where it was
     g_fold.posture = posture;
     g_fold.angle = angle;
-    for (auto& d : g_hid) fold_report(d);
+    g_fold.velocity = 0.f;
+    g_fold.moving = false;
+    for (auto& d : g_hid) fold_report(d, time_ns);
+  } else if (g_fold.sweeps) {  // it is on its way already; hinge_sweep chases to_angle/to_moving
+  } else if (live && delta <= 35.f) {
+    if (!g_fold.moving && (moving || delta > 0.01f)) {
+      hinge_moves(kHingeBegan, time_ns);
+      g_fold.moving = true;
+    }
+    g_fold.angle = angle;
+    g_fold.velocity = moving ? vel : 0.f;
+    pose_changes(posture, time_ns);
+    hinge_moves(kHingeChanged, time_ns);
+    if (g_fold.moving && !moving) {
+      g_fold.velocity = 0.f;
+      hinge_moves(kHingeEnded, time_ns);
+      g_fold.moving = false;
+    }
+  } else if (create_host_thread(&thread, nullptr, hinge_sweep, nullptr) == 0) {
+    pthread_detach(thread);
+    g_fold.sweeps = true;
+  } else {
+    g_fold.posture = posture;
+    g_fold.angle = angle;
+    g_fold.velocity = 0.f;
+    g_fold.moving = false;
+    for (auto& d : g_hid) fold_report(d, time_ns);
   }
   pick_panel();
 }
@@ -2536,6 +2590,11 @@ struct ButtonReports {
 ButtonReports* g_buttons;
 pid_t g_button_reader;
 
+uint32_t current_host_orientation() {
+  uint32_t orient = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 1;
+  return (orient >= 1 && orient <= 6) ? orient : 1;
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kDisconnected) {
@@ -2690,7 +2749,7 @@ void input_from_host(const hostlink::Input& in) {
       }
     }
   } else if (in.kind == hostlink::Input::kFold) {
-    fold_from_host(in.a, in.x);
+    fold_from_host(in.a, in.x, in.y, in.b, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
     // Only emit a HID transition when the switch actually moves: PanelLink sends the
     // current ringer position on every reconnect (such as reopening the app), and
@@ -2724,11 +2783,16 @@ void input_from_host(const hostlink::Input& in) {
         uint32_t orient = static_cast<uint32_t>(in.x);
         const bool synthetic = in.y != 0.f;
         const bool seed_only = in.z != 0.f;
+        bool orient_changed = false;
         if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
-          g_buttons->orientation.store(orient, std::memory_order_release);
+          orient_changed = g_buttons->orientation.exchange(orient, std::memory_order_acq_rel) != orient;
         if (!seed_only) {
           if (HidService* d = hid_service_for(m.page, m.usage))
             orientation_from_host(*d, orient, in.time_ns);
+          if (orient_changed) {
+            if (HidService* pose = hid_service_for(kUsagePageAppleVendorMotion, kUsagePose))
+              fold_report(*pose, in.time_ns);
+          }
         }
         return;
       }

@@ -263,3 +263,73 @@ func TestCameraPadProfile(t *testing.T) {
 		}
 	}
 }
+
+func TestCameraFoldableV68Profile(t *testing.T) {
+	root := t.TempDir()
+	v68 := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework/V68/AVCaptureSession.plist")
+	if err := os.MkdirAll(filepath.Dir(v68), 0755); err != nil {
+		t.Fatal(err)
+	}
+	devices := []any{
+		map[string]any{
+			"uniqueName": "Back Camera",
+			"MultiStream": map[string]any{
+				"AVCaptureSessionPresets": map[string]any{
+					"Common": map[string]any{},
+					"Photo":  map[string]any{},
+					"Video":  map[string]any{},
+				},
+			},
+		},
+		map[string]any{"uniqueName": "Back Ultra Wide Camera", "MultiStream": map[string]any{}},
+		map[string]any{"uniqueName": "Outer Wide Camera", "MultiStream": map[string]any{}},
+		map[string]any{"uniqueName": "Inner Wide Camera", "MultiStream": map[string]any{}},
+	}
+	if err := writePlist(v68, map[string]any{"AVCaptureDevices": devices}); err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(t.TempDir(), "provider")
+	caps := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(module, []byte("provider"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Back Ultra Wide Camera":{"width":4080,"height":3060},"Front Camera":{"width":3840,"height":2160}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for boot := 0; boot < 2; boot++ {
+		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.ReadFile(v68)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, cameraProfile))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("boot %d: D27 copy differs from V68 profile (%v)", boot, err)
+		}
+		var profile map[string]any
+		if _, err := plist.Unmarshal(got, &profile); err != nil {
+			t.Fatal(err)
+		}
+		var found []string
+		for _, entry := range profile["AVCaptureDevices"].([]any) {
+			d := entry.(map[string]any)
+			found = append(found, fmt.Sprint(d["uniqueName"], "=", d["iDroidStream"]))
+			presets := d["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
+			if _, ok := presets["Photo"]; !ok || len(presets) != 3 {
+				t.Fatalf("boot %d: %s presets = %v", boot, d["uniqueName"], presets)
+			}
+		}
+		if got := strings.Join(found, ","); got != "Back Camera=5,Back Ultra Wide Camera=6,Front Camera=7" {
+			t.Fatalf("boot %d: devices = %s", boot, got)
+		}
+	}
+}

@@ -99,13 +99,20 @@
   - #1374 的 `0045`（非 Adreno 不在 fetch 拆分前重启 render pass）：同一布局下 A/B 对比，GPU 时间 912–926 ms 对 926–970 ms，无可测收益，且有画面正确性风险；
   - `0049`（去掉命令缓冲之间的 barrier）：无法确认安全。
 
+### 13. 2026-12-14：真实铰链角传感器 (`Sensor.TYPE_HINGE_ANGLE`) 与 `V68` 相机配置泛化
+- **真实铰链与姿态 HID 链路**：
+  - **[app/src/dev/idroid/panel/FoldSensor.java](app/src/dev/idroid/panel/FoldSensor.java)**：接入标准 Android API 30+ `Sensor.TYPE_HINGE_ANGLE`（小米 18 Fold 400Hz 铰链传感器），上限 60Hz、`0.5°` 抖动死区、`165°/155°` 平展/半折迟滞、角速度估算与 `150 ms` 静止收敛；外屏/反折态下仅记录最新角度不误切内屏，无铰链传感器设备自动回退原离散开关。
+  - **[kernel/hostlink.h](kernel/hostlink.h)** / **[kernel/hostlink.cpp](kernel/hostlink.cpp)** / **[app/src/dev/idroid/panel/PanelLink.java](app/src/dev/idroid/panel/PanelLink.java)**：向后兼容扩展 20 字节 `IDFD` 尾部的角速度（`f32`）与状态标志（`kFoldLive` / `kFoldMoving`）并关联 `IDTM` 单调时钟；高优状态跳变走输入队列、连续角度微调走传感器队列。
+  - **[kernel/iokit.cpp](kernel/iokit.cpp)**：实时铰链流直推 `kHingeBegan` / `kHingeChanged` / `kHingeEnded` 与真实角速度（大跨度跳变仍由 `hinge_sweep` 平滑衔接），并让 `Device Pose`（`0xFF00/0x23`）随实际设备方向更新。
+- **`iPhone19,4` (`V68`) 相机配置准备修复**：
+  - **[tools/fwprep/camera.go](tools/fwprep/camera.go)**：由硬编码 `D27`/`J310` 泛化为自动扫描 `CMCapture.framework/*/AVCaptureSession.plist`（命中 `V68`），并将折叠双前置（`Outer Wide Camera` / `Inner Wide Camera`）映射为 `Front Camera`、缺失 `AVCaptureSessionPresets` 时继承 `Back Camera` 预设，消除启动日志 `Camera preparation failed`。
+
 ---
 
 ## 三、现存问题清单（Known / Open Issues）
 
-### 1. 小米 18 Fold 展开态内屏（`1878×2670`）与动态折叠切换尚未适配（待开发）
-- **现状**：固定按 iPhone Duo 外屏 `1398×2034 @ 460 ppi` 启动，`registry.go` 裁剪了 `display1` / `dispsec` / `aop-smart-cover`。
-- **后续方向**：适配展开态内屏，并研究折叠/展开联动。
+### 1. 小米 18 Fold 展开态内屏（`1878×2670`）与动态折叠切换（已实现基础双屏 + 实时铰链，持续调优中）
+- **现状**：已完成 `disp0`/`dispsec` 双屏切换、触摸屏旋转映射、以及基于 `Sensor.TYPE_HINGE_ANGLE` 的连续铰链角与 `Device Pose` HID 上报；展开后内屏过渡性能问题见第 4 条。
 
 ### 2. `tests/guest/bootfixes` 在本机失败
 - 未改动的 `9d15185` 上同样失败，尚未排查。

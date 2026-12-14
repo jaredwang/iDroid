@@ -35,6 +35,7 @@ final class PanelLink {
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int FOLD_LIVE = 1, FOLD_MOVING = 2;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
@@ -202,17 +203,27 @@ final class PanelLink {
 
     private volatile int posture = -1;
     private volatile float angle;
+    private volatile int foldFlags;
 
     /** How far this phone is open: 0 closed, 1 half, 2 flat, and its hinge's angle, 0 to 180. */
     void fold(int posture, float angle) {
-        if (posture == this.posture && angle == this.angle) return;
+        fold(0, posture, angle, 0f, 0, true);
+    }
+
+    /** Reports fold posture and live hinge angle/velocity to ikernel (kernel/hostlink.h). */
+    void fold(long nanos, int posture, float angle, float velocity, int flags, boolean important) {
+        if (posture < 0) return;
         this.posture = posture;
         this.angle = angle;
-        sayFold();
+        // Reconnect replays a settled state without FOLD_MOVING.
+        this.foldFlags = flags & ~FOLD_MOVING;
+        ByteBuffer pkt = packet(FOLD).putInt(posture).putFloat(angle).putFloat(velocity).putInt(flags);
+        if (important) sendInput(nanos != 0, nanos, pkt);
+        else sendSensor(nanos, pkt);
     }
 
     private void sayFold() {
-        if (posture >= 0) send(packet(FOLD).putInt(posture).putFloat(angle).putInt(0).putInt(0));
+        if (posture >= 0) send(packet(FOLD).putInt(posture).putFloat(angle).putFloat(0f).putInt(foldFlags));
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */

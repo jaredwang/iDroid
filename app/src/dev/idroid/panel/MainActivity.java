@@ -28,6 +28,7 @@ public final class MainActivity extends Activity {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
     private PanelLink link;
+    private FoldSensor foldSensor;
     private AudioLink sound;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
@@ -184,6 +185,7 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
+        if (!watch && !mac) foldSensor = new FoldSensor(this, link);
         sayFold();
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         if (device.ios()) homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
@@ -411,9 +413,10 @@ public final class MainActivity extends Activity {
      * foldable's inner one (or a tablet's), and iOS shows itself on its own inner one there.
      */
     private void sayFold() {
-        if (watch) return;
+        if (watch || mac) return;
         boolean open = onLargeScreen();
-        link.fold(open ? 2 : 0, open ? 180f : 0f);
+        if (foldSensor != null) foldSensor.setLargeScreen(open);
+        else link.fold(open ? 2 : 0, open ? 180f : 0f);
     }
 
     /** Draws into the display cutout so the iOS status bar renders edge-to-edge. */
@@ -749,6 +752,11 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         if (macExternal != null) macExternal.start();
+        if (foldSensor != null) {
+            foldSensor.setLink(link);
+            foldSensor.start();
+            sayFold();
+        }
         if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
     }
 
@@ -870,18 +878,21 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        if (foldSensor != null) foldSensor.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
         link = new PanelLink(panel, this);
         volUpHeld = volDownHeld = chord = iosVolUp = iosVolDown = false;  // the new link's server has none down
         panel.setLink(link);
+        if (foldSensor != null) foldSensor.setLink(link);
         sayFold();
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        if (foldSensor != null) foldSensor.quit();
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/blacktop/go-plist"
@@ -58,6 +59,27 @@ func profileLensName(unique string) string {
 	return ""
 }
 
+// findCameraProfile locates the board's AVCaptureSession.plist under CMCapture.framework,
+// preferring known profiles (J310, D27) before scanning board subdirectories (e.g. V68).
+func findCameraProfile(root string) string {
+	for _, rel := range []string{padCameraProfile, cameraProfile} {
+		p := filepath.Join(root, rel)
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	pattern := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework/*/AVCaptureSession.plist")
+	matches, _ := filepath.Glob(pattern)
+	sort.Strings(matches)
+	for _, m := range matches {
+		if filepath.Base(filepath.Dir(m)) == "iOS" {
+			continue
+		}
+		return m
+	}
+	return filepath.Join(root, cameraProfile)
+}
+
 func cameraCmd(args []string) error {
 	if len(args) != 3 {
 		return fmt.Errorf("camera needs ROOT PROVIDER CAPABILITIES.json")
@@ -77,11 +99,9 @@ func cameraCmd(args []string) error {
 		}
 	}
 	root := args[0]
-	// An iPad root has its own board's profile (and, after this, our D27 copy of it).
-	path := filepath.Join(root, padCameraProfile)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = filepath.Join(root, cameraProfile)
-	}
+	// Non-D27 roots (e.g. iPad J310, foldable V68) keep their own board profile and also
+	// write the D27 copy that guest/camera reads.
+	path := findCameraProfile(root)
 	original := path + ".idroid-original"
 	source, err := os.ReadFile(original)
 	if os.IsNotExist(err) {
@@ -136,9 +156,9 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 	devices, _ := profile["AVCaptureDevices"].([]any)
 	var active []any
 	seen := map[string]bool{}
-	// The back camera's preset names, which the ultra wide device takes where it has none.
+	// The back camera's preset names, which lenses without their own presets take.
 	backPresets := map[string]any{}
-	hasFront := false
+	hasFront, hasOuterFront := false, false
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
 		switch unique, _ := device["uniqueName"].(string); unique {
@@ -147,15 +167,18 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			backPresets, _ = multi["AVCaptureSessionPresets"].(map[string]any)
 		case "Front Camera":
 			hasFront = true
+		case "Outer Wide Camera":
+			hasOuterFront = true
 		}
 	}
 	for _, entry := range devices {
 		device, _ := entry.(map[string]any)
 		unique, _ := device["uniqueName"].(string)
 		name := profileLensName(unique)
-		if unique == padFrontCamera && !hasFront {
-			// Presented as the phone's front camera: under its own name, with the phone's port
-			// type, iPadOS never opened it. Its distortion correction is the Apple ISP's.
+		if !hasFront && (unique == padFrontCamera || unique == "Outer Wide Camera" ||
+			(unique == "Inner Wide Camera" && !hasOuterFront)) {
+			// Presented as the phone's front camera: under a board-specific front name (iPad's
+			// Center Stage or foldable's outer/inner selfie lens), iOS would not open it as Front Camera.
 			name = "Front Camera"
 			device["uniqueName"] = name
 			delete(device, "geometricDistortionCorrection")
@@ -168,9 +191,9 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 		seen[name] = true
 		multi, _ := device["MultiStream"].(map[string]any)
 		presets, _ := multi["AVCaptureSessionPresets"].(map[string]any)
-		if len(presets) == 0 && name == ultraWideCamera {
-			// D27's ultra wide device has no presets of its own (an S24 Ultra's firmware): it
-			// takes the back camera's names, each set to this lens's own format below.
+		if len(presets) == 0 && (name == ultraWideCamera || name == "Front Camera") && len(backPresets) > 0 {
+			// Some board profiles leave ultra wide or foldable front devices without their own
+			// presets: inherit the back camera's preset names, each set to this lens's format.
 			presets = map[string]any{}
 			for p := range backPresets {
 				presets[p] = map[string]any{}

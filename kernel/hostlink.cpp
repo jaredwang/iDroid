@@ -163,6 +163,9 @@ void* touch_main(void* arg) {
       in.kind = Input::kFold;
       in.a = w[0];
       memcpy(&in.x, &w[1], 4);
+      memcpy(&in.y, &w[2], 4);
+      in.b = w[3];
+      in.time_ns = at;
     } else if (magic == kStylusAttrMagic) {
       memcpy(&pen_pressure, &w[0], 4);
       memcpy(&pen_altitude, &w[1], 4);
