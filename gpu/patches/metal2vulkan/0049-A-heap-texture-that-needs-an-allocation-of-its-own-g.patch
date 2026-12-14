@@ -14,10 +14,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  1 file changed, 21 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 012f66fa7447d233dd64c376317be9bf3a60f136..c282a6a533746cc3a921cb9ffcf63fa00e50388f 100644
+index a1dd937c8d07b147d78bde4fb2559f16deff1316..6b1f3659dd91546d48f987fe375799f1493fd04c 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1629,9 +1629,8 @@ impl Device {
+@@ -1627,9 +1627,8 @@ impl Device {
          if descriptor.texture_type == TextureType::TextureBuffer {
              return self.heap_texels_fit(descriptor);
          }
@@ -29,7 +29,7 @@ index 012f66fa7447d233dd64c376317be9bf3a60f136..c282a6a533746cc3a921cb9ffcf63fa0
      }
  
      /// The memory requirements of the device's image of `descriptor`, and whether the device
-@@ -1887,6 +1886,17 @@ impl Device {
+@@ -1885,6 +1884,17 @@ impl Device {
              heap_place(heap, offset, fit, base, block_len)?;
              return Ok(Source::HeapOwn(block, heap));
          }
@@ -47,7 +47,7 @@ index 012f66fa7447d233dd64c376317be9bf3a60f136..c282a6a533746cc3a921cb9ffcf63fa0
          if block.memory.own.is_some() {
              return Err(Error::Unsupported(Gap::HeapTexture {
                  pixel_format: descriptor.pixel_format,
-@@ -4965,11 +4975,17 @@ fn heap_fit(
+@@ -4963,11 +4973,17 @@ fn heap_fit(
              pixel_format: d.pixel_format,
          }));
      }
