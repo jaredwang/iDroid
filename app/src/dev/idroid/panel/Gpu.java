@@ -129,7 +129,7 @@ final class Gpu {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
                 } else if (display != null) {
-                    Collections.addAll(cmd, "--mode", display.mode());
+                    Collections.addAll(cmd, "--mode", display.largest());
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)

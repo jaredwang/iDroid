@@ -288,11 +288,13 @@ public final class SettingsActivity extends Activity {
         }
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
+            PhoneDisplay display = PhoneDisplay.of(Kernel.home(this), prefs.getInt(PhoneDisplay.WIDTH, 390),
+                    prefs.getInt(PhoneDisplay.SCALE, 3), false);
             LinearLayout screen = group(getString(R.string.phone_display));
-            row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
-                    v -> chooseDisplay(prefs, display, true));
+            // A root drawn by its own panels keeps their size in points: only the pixels a point change.
+            if (!display.own)
+                row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
+                        v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
@@ -511,7 +513,7 @@ public final class SettingsActivity extends Activity {
             int n = choices[i];
             if (n == (zoom ? current.points : current.quality)) checked = i;
             labels[i] = zoom ? getString(R.string.phone_points, n)
-                    : qualityLabel(new PhoneDisplay(current.points, n));
+                    : qualityLabel(PhoneDisplay.of(Kernel.home(this), current.points, n, false));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();

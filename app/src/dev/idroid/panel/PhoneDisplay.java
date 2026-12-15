@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
-/** The phone's logical size and the pixels drawn per point, fixed for one boot. */
+/**
+ * The phone's logical size and the pixels drawn per point, fixed for one boot. A root whose
+ * own panel is not the iPhone 14 Plus's (iPhone19,4: an outer and an inner panel) keeps its
+ * panels' size in points and only draws them at 2 or 3 pixels a point (kernel/identity.cpp).
+ */
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
     static final int AUTO = -1;
     static final int[] WIDTHS = {320, 346, 390, 460, 520};
+    /** The panels of a root with no identity file: iPhone19,4's outer and inner (kernel/iokit.cpp). */
+    static final int[] DEFAULT_PANEL = {1398, 2034}, DEFAULT_INNER = {2007, 2853};
     final int points, quality, scale, width, height;
+    /** Whether the root's own panels are drawn (no choice of points), and the inner one's size (0: none). */
+    final boolean own;
+    final int innerWidth, innerHeight;
 
     PhoneDisplay(int requested, int quality) {
         this(requested, quality, false);
@@ -21,6 +30,53 @@ final class PhoneDisplay {
         width = points * scale;
         // Round in points first so both backing scales have the same layout and even pixels.
         height = 2 * Math.round(points * 422f / 390f) * scale;
+        own = false;
+        innerWidth = innerHeight = 0;
+    }
+
+    /** The root's own panel (pixels at 3 a point) and its inner one (0 by 0: none). */
+    PhoneDisplay(int[] panel, int[] inner, int quality, boolean saving) {
+        this.quality = quality == AUTO || quality == 2 ? quality : 3;
+        scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;
+        points = panel[0] / 3;
+        width = panel[0] / 3 * scale;
+        height = panel[1] / 3 * scale;
+        own = true;
+        innerWidth = inner[0] / 3 * scale;
+        innerHeight = inner[1] / 3 * scale;
+    }
+
+    /**
+     * The display for the root under `home`: the iPhone 14 Plus's (1170x2532, the size the
+     * points choice is made for) by the points asked for, any other by its own panels.
+     */
+    static PhoneDisplay of(java.io.File home, int requested, int quality, boolean saving) {
+        int[] panel = panel(home);
+        if (panel[0] == 1170 && panel[1] == 2532) return new PhoneDisplay(requested, quality, saving);
+        if (panel[0] % 3 != 0 || panel[1] % 3 != 0) return new PhoneDisplay(requested, quality, saving);
+        int[] inner = java.util.Arrays.equals(panel, DEFAULT_PANEL) ? DEFAULT_INNER : new int[]{0, 0};
+        return new PhoneDisplay(panel, inner, quality, saving);
+    }
+
+    /** The root's panel in pixels, from the identity the firmware's preparation wrote (kernel/identity.cpp). */
+    static int[] panel(java.io.File home) {
+        int w = 0, h = 0;
+        java.util.List<String> lines;
+        try {
+            lines = java.nio.file.Files.readAllLines(
+                    new java.io.File(home, "root/System/Library/Caches/idroid/identity").toPath());
+        } catch (java.io.IOException | RuntimeException e) {
+            return DEFAULT_PANEL;
+        }
+        for (String line : lines) {
+            try {
+                if (line.startsWith("panel_width=")) w = Integer.parseInt(line.substring(12).trim());
+                else if (line.startsWith("panel_height=")) h = Integer.parseInt(line.substring(13).trim());
+            } catch (NumberFormatException ignored) {
+                return DEFAULT_PANEL;
+            }
+        }
+        return w > 0 && h > 0 ? new int[]{w, h} : DEFAULT_PANEL;
     }
 
     String spec() { return mode() + "@" + scale; }
@@ -30,9 +86,17 @@ final class PhoneDisplay {
         if (i < 0 && quality == AUTO && args.contains("--panel")) return null;
         if (i < 0) return standard() ? null : this;
         if (i + 1 < args.size()) {
-            for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
-                PhoneDisplay candidate = new PhoneDisplay(w, s);
-                if (candidate.spec().equals(args.get(i + 1))) return candidate;
+            if (own) {
+                for (int s = 2; s <= 3; s++) {
+                    PhoneDisplay candidate = new PhoneDisplay(new int[]{width / scale * 3, height / scale * 3},
+                            new int[]{innerWidth / scale * 3, innerHeight / scale * 3}, s, false);
+                    if (candidate.spec().equals(args.get(i + 1))) return candidate;
+                }
+            } else {
+                for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
+                    PhoneDisplay candidate = new PhoneDisplay(w, s);
+                    if (candidate.spec().equals(args.get(i + 1))) return candidate;
+                }
             }
         }
         throw new IllegalArgumentException("Invalid --phone-display");
@@ -47,6 +111,11 @@ final class PhoneDisplay {
         return cache.delete() || !cache.exists();
     }
 
-    boolean standard() { return points == 390 && scale == 3; }
+    boolean standard() { return own ? scale == 3 : points == 390 && scale == 3; }
     String mode() { return width + "x" + height; }
+
+    /** The largest picture the guest draws: the GPU host's window (its --mode). */
+    String largest() {
+        return innerWidth * innerHeight > width * height ? innerWidth + "x" + innerHeight : mode();
+    }
 }

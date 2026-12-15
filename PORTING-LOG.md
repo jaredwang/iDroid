@@ -112,6 +112,23 @@
 
 ---
 
+### 14. 2026-12-16：双屏 @2x 渲染（画质「2×」）
+- **起因**：iOS 按 iPhone Duo 原生分辨率出图（外屏 1398×2034、内屏 2007×2853，@3x），小米 18 Fold 的屏幕只有 1168×1712 / 1672×2364，每帧多画约 45% 的像素再缩小显示；第三章第 4 条的 GPU 耗时与像素面积成正比。
+- **修复**：
+  - **[kernel/identity.cpp](kernel/identity.cpp)**：`--phone-display` 接受根目录自身面板的 @2 版本（`932x1356@2`，点数不变）及原样的 @3；**[kernel/iokit.cpp](kernel/iokit.cpp)** `panel_at()` 让内屏按同一 scale 缩小（1338×1902 @287 ppi）。
+  - **[kernel/iokit.cpp](kernel/iokit.cpp)**：V68 的 MobileGestalt 从 `/product/display0`、`display1` 读 `display-scale`（`/chosen` 的不起作用），现在凡带 `display-scale` 的节点都改写，并把同节点的 `special-region-*-frame`（灵动岛、折痕，像素坐标）按 2/3 缩放。只改 `/chosen` 时 iOS 仍按 scale 3 把 932 像素当 310 点排版，主屏被放大裁切。
+  - **[kernel/iokit.cpp](kernel/iokit.cpp)**：内屏的 `dispsec` 带 `canvas-width/height`（2007×2853），iOS 按它定内屏尺寸，同样按 2/3 改写；不改时内屏仍出 2007×2853 的帧、布局错乱。
+  - **[app/src/dev/idroid/panel/PhoneDisplay.java](app/src/dev/idroid/panel/PhoneDisplay.java)**：`PhoneDisplay.of(home, …)`：根目录面板不是 iPhone 14 Plus（1170×2532）时按自身面板处理，只选 2×/3×（设置里隐藏「点数」项）；gpu-host 的 `--mode` 取两块屏中较大的（`largest()`，@2 时 1338×1902）。`tests/android/PhoneDisplayTest.java` 覆盖。
+- **用法**：设置 →「画质」选 2×（或「自动」：省电模式下 2×），下次启动生效；`files/ikernel.args` 写 `--phone-display` / `932x1356@2` 亦可。
+- **验证**（真机外屏，`--log frames`，打开「设置」+ 返回桌面 3 轮，`tools/panel.py` 注入点击，系统负载与温度相近时各测两次）：
+
+  | 画质 | 忙碌时帧率 | 最长一帧 |
+  | --- | --- | --- |
+  | 3×（1398×2034） | 46.9 / 49.7 fps | 58 / 39 ms |
+  | 2×（932×1356） | 67.9 / 72.3 fps | 26 / 29 ms |
+
+  主屏、状态栏、小组件、灵动岛位置正常，触摸命中正确；App 端在 scale 变化时自动清 MobileGestalt 缓存，切换后直接正确。内屏用 `tools/panel.py fold flat` 模拟展开：出 1338×1902 的帧，横屏主屏与控制中心正常（真机展开尚未实测；左侧小组件列刚展开时只有标签，待确认是否只是首次重新渲染）。第三章第 4 条的 2624×3840 离屏在 @2 下按像素同比缩到约 4/9。
+
 ### 15. 2026-12-16：气压计、距离、环境光 HID 服务（AOP 环境传感器）
 - **[tools/fwprep/registry.go](tools/fwprep/registry.go)**：按 DeviceTree `aop/iop-aop-nub` 的 usage 新增 `pressure`（page 0x14 / usage 0x31）、`prox`（0xFF00 / 0x08）、`als`（无 usage，用 Apple vendor 0xFF00 / 0x04）三个 `IOHIDEventService`；`registryVersion` 7 → 8（iPad 2 → 3）。
 - **[kernel/iokit.cpp](kernel/iokit.cpp)**：类型 31（气压，kPa 16.16）、14（距离）、12（环境光，lux/色温为 double）事件，布局与固件 `IOHIDEventCreate*` 逐字节一致（**[tests/guest/hidenv.c](tests/guest/hidenv.c)**）；`ReportInterval` 照旧开关宿主传感器。

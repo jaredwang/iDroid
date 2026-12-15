@@ -21,7 +21,9 @@ struct Identity {
   uint32_t panel_width = 1398, panel_height = 2034, panel_ppi = 460;
 };
 
-// Optional phone display for this boot. The dimensions are backing pixels.
+// Optional phone display for this boot. The dimensions are backing pixels: one of the
+// app's phone layouts, or the root's own panel at 2 pixels a point (iPhone19,4: 932x1356@2,
+// whose inner panel then draws at 2 as well).
 bool configure_display(const char* spec);
 unsigned display_scale();
 

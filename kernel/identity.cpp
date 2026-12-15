@@ -69,6 +69,22 @@ unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
+  // The root's own panel as it is, or drawn at 2 pixels a point: the same layout in points as
+  // its 3, four ninths of the pixels to draw. A panel that is no whole number of points has
+  // no 2.
+  if (g_id.panel_width % 3 == 0 && g_id.panel_height % 3 == 0) {
+    char mode[32];
+    snprintf(mode, sizeof mode, "%ux%u@3", g_id.panel_width, g_id.panel_height);
+    if (!strcmp(spec, mode)) return true;
+    snprintf(mode, sizeof mode, "%ux%u@2", g_id.panel_width / 3 * 2, g_id.panel_height / 3 * 2);
+    if (!strcmp(spec, mode)) {
+      g_id.panel_width = g_id.panel_width / 3 * 2;
+      g_id.panel_height = g_id.panel_height / 3 * 2;
+      g_id.panel_ppi = (g_id.panel_ppi * 2 + 1) / 3;
+      g_scale = 2;
+      return true;
+    }
+  }
   // Accept only the phone layouts offered by the app. No changes to the stored identity.
   for (unsigned points : {320u, 346u, 390u, 460u, 520u}) {
     for (unsigned scale : {2u, 3u}) {

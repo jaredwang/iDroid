@@ -113,6 +113,14 @@ Panel& panel_at(int index) {
     g_panels[0].width = g_panel_width ? g_panel_width : id.panel_width;
     g_panels[0].height = g_panel_height ? g_panel_height : id.panel_height;
     g_panels[0].ppi = g_panel_ppi ? g_panel_ppi : id.panel_ppi;
+    // The other panels draw at the main one's pixels a point (identity::configure_display):
+    // the same points, fewer pixels.
+    if (const unsigned scale = identity::display_scale(); scale != 3)
+      for (int i = 1; i < kPanels; ++i) {
+        g_panels[i].width = g_panels[i].width / 3 * scale;
+        g_panels[i].height = g_panels[i].height / 3 * scale;
+        g_panels[i].ppi = (g_panels[i].ppi * scale + 1) / 3;
+      }
     return true;
   }();
   (void)inited;
@@ -978,13 +986,36 @@ void load() {
   Value root;
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
-  // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
-  if (identity::display_scale() != 3) {
+  // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go), and
+  // a phone of two panels each one's from its /product/displayN, beside the frames of its
+  // special regions (the Dynamic Island's, the fold's), in pixels: drawn at another scale,
+  // those are where they were in points.
+  if (const unsigned scale = identity::display_scale(); scale != 3) {
     for (auto& n : g_nodes) {
-      if (n.name != "chosen") continue;
-      for (auto& [key, v] : n.props.dict)
-        if (key == "display-scale" && v.t == Value::kData && v.s.size() == 4)
-          v.s[0] = static_cast<char>(identity::display_scale());
+      // A display pipe's canvas (the inner panel's dispsec gives one), in pixels too.
+      for (auto& [key, v] : n.props.dict) {
+        if ((key != "canvas-width" && key != "canvas-height") || v.t != Value::kData || v.s.size() != 4) continue;
+        uint32_t px;
+        memcpy(&px, v.s.data(), 4);
+        px = px / 3 * scale;
+        memcpy(&v.s[0], &px, 4);
+      }
+      const Value* has = n.props.get("display-scale");
+      if (!has || has->t != Value::kData || has->s.size() != 4) continue;
+      for (auto& [key, v] : n.props.dict) {
+        if (key == "display-scale") {
+          v.s.assign(4, '\0');
+          v.s[0] = static_cast<char>(scale);
+        } else if (key.rfind("special-region-", 0) == 0 && key.size() > 6 &&
+                   key.compare(key.size() - 6, 6, "-frame") == 0 && v.t == Value::kData && v.s.size() == 16) {
+          for (size_t i = 0; i < 16; i += 4) {
+            float f;
+            memcpy(&f, &v.s[i], 4);
+            f = f * static_cast<float>(scale) / 3.f;
+            memcpy(&v.s[i], &f, 4);
+          }
+        }
+      }
     }
   }
   sync_display_timing();
