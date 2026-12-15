@@ -156,6 +156,7 @@ int main(int argc, char** argv) {
         hostlink::g_refresh_hz = hz;
         snprintf(beat, sizeof beat, "CA_HEARTBEAT_RATE=%d", hz);
         proc::g_panel_env = beat;
+        proc::g_panel_apt_env = hz > 60 ? "CA_DISABLE_APT=1" : nullptr;
       }
     }
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];

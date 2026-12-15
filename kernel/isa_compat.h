@@ -15,8 +15,10 @@ bool emulate(ucontext_t* uc);
 // often is replaced by a branch to code that does the same, in a slab of memory the loader
 // keeps within a branch's reach of that code.
 bool wants_slabs();
-void reset_slabs();  // the cache is being mapped anew: the slabs are gone
+void reset_slabs();  // the cache is being mapped anew: all slabs are gone
+void reset_exe_slabs();  // execve keeps shared-cache slabs and drops the previous executable's
 void add_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len);
+void add_exe_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len);
 void leave_alone(uint64_t lo, uint64_t hi);  // code that has to stay as it is
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes
 // of its file after it, executable and private to this process. Its pages lose the instructions

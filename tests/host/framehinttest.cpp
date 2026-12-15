@@ -21,9 +21,10 @@ namespace {
 // What the test's hint service is: its cap, the sessions it takes, and this process's threads.
 struct Fake {
   std::vector<int32_t> threads;
-  std::vector<int32_t> workers;  // the library's background threads among them
-  std::vector<int32_t> window;   // the library's window thread among them
-  std::vector<int32_t> frame;    // the other frame-critical pipeline threads among them
+  std::vector<int32_t> workers;   // the library's background threads among them
+  std::vector<int32_t> graphics;  // the library's graphics queue/decode threads among them
+  std::vector<int32_t> window;    // the library's window thread among them
+  std::vector<int32_t> frame;     // the other frame-critical pipeline threads among them
   int32_t self = 0;
   int64_t now = 0;
   int cap = 0;                                        // 0: no advertised limit
@@ -46,6 +47,8 @@ FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
     if (window == tid) return FrameHint::ThreadKind::kWindow;
   for (int32_t frame : g->frame)
     if (frame == tid) return FrameHint::ThreadKind::kFrame;
+  for (int32_t gfx : g->graphics)
+    if (gfx == tid) return FrameHint::ThreadKind::kGraphics;
   for (int32_t worker : g->workers)
     if (worker == tid) return FrameHint::ThreadKind::kLibrary;
   return FrameHint::ThreadKind::kHost;
@@ -273,6 +276,24 @@ void test_frame_threads_prioritized() {
         "the window thread is taken ahead of the other frame threads, host threads and workers");
 }
 
+void test_graphics_ahead_of_host_threads() {
+  Fake fake;
+  g = &fake;
+  fake.self = 950;
+  fake.cap = 8;
+  fake.refuse_above = 8;
+  fake.window = {915};
+  fake.frame = {911, 912};
+  fake.graphics = {920, 921, 922};
+  fake.workers = {901, 902};
+  fake.threads = {950, 101, 102, 103, 104, 105, 901, 902, 911, 912, 915, 920, 921, 922};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  check(fake.made.size() == 2 &&
+            fake.made[1] == std::vector<int32_t>({950, 915, 911, 912, 920, 921, 922, 101}),
+        "graphics threads rank after frame threads and ahead of generic host/client threads");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +306,7 @@ int main() {
   test_growth_after_a_session();
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
+  test_graphics_ahead_of_host_threads();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

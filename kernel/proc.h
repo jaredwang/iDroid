@@ -132,8 +132,10 @@ extern const char* g_guest_env[16];
 extern bool g_guest_env_all[16];
 extern int g_nguest_env;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
-// added to the environment of every program.
+// added to the environment of every program. High-refresh (>60 Hz) also sets CA_DISABLE_APT=1
+// so ProMotion-capable builds (iPhone19,4) do not halve the heartbeat while TimingElements are absent.
 extern const char* g_panel_env;
+extern const char* g_panel_apt_env;
 // The persona a process runs in (kNoPersona: none, or no such process): the one it was
 // spawned into, or its parent's. A process no spawn put into one is in none on the phone's
 // root, as this kernel has always answered there, and in the system persona on any other

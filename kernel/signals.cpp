@@ -1112,7 +1112,8 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
   ThreadHost* th = current_thread();
   ucontext_t* g = vm::in_guest(uc->uc_mcontext.pc) ? uc : th ? th->in_call : nullptr;
   if (!g) {
-    logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
+    logf("ikernel: thread %d (%s pid %d): not in guest code (pc %#llx lr %#llx)", self, g_exe_path,
+         proc::self_pid(), (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[30]);
   } else {
     auto& m = g->uc_mcontext;
     logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,

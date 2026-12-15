@@ -666,16 +666,13 @@ Sys handle_set_a80211(const A80211Req& req) {
       }
       return Sys::ok();
     }
-    case 19: {  // POWER
-      if (g_shared) {
-        {
-          shm::Hold hold(g_shared->lock);
-          push_80211_event_locked(kEvtPowerChanged);
-        }
-        shm::futex_wake_all(&g_shared->event_seq);
-      }
+    case 19:  // POWER
+      // Android bridge state is read-only; hardware power transitions already emit
+      // kEvtPowerChanged from wifi::report(). Emitting it here when hardware power did not
+      // change violates XNU behavior and drives wifid's PowerEventCallback into a feedback loop.
+      if (req.req_data && req.req_len && !vm::range_in_guest(req.req_data, req.req_len))
+        return Sys::fail(d::EFAULT_);
       return Sys::ok();
-    }
     case 20: {  // ASSOCIATE: report current host state
       Report r{};
       current(&r);

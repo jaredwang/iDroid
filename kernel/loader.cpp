@@ -642,6 +642,52 @@ struct KnownFile { uint64_t dev, ino; char path[path::kMax]; };
 constexpr uint64_t kMainStackSize = 8 << 20;
 constexpr uint64_t kMainStackTop = 0x170000000ull;
 constexpr uint64_t kMainStackGuard = kMainStackTop - kMainStackSize - vm::kPage;
+
+// Allocates a `len`-byte PROT_READ|PROT_EXEC slab within ARM64 `b` reach (±120 MiB) of [lo, hi),
+// avoiding the fixed main stack reservation before build_stack() runs.
+uint64_t alloc_exe_slab_near(uint64_t lo, uint64_t hi, uint64_t len) {
+  constexpr uint64_t kMaxSpan = 0x07800000ull;  // 120 MiB (< 128 MiB B limit)
+  auto fits = [&](uint64_t a) {
+    if (a < vm::kGuestLo || a + len > vm::guest_hi()) return false;
+    if (a < kMainStackTop && a + len > kMainStackGuard) return false;
+    if (a + len > lo + kMaxSpan || a < (hi > kMaxSpan ? hi - kMaxSpan : vm::kGuestLo)) return false;
+    return vm::is_free(a, len);
+  };
+  uint64_t up_start = vm::round_up(hi);
+  uint64_t up_end = lo + kMaxSpan;
+  for (uint64_t a = up_start; a + len <= up_end && a + len <= vm::guest_hi(); a += vm::kPage) {
+    if (a < kMainStackTop && a + len > kMainStackGuard) {
+      a = kMainStackTop - vm::kPage;
+      continue;
+    }
+    if (!fits(a)) continue;
+    if (mmap(reinterpret_cast<void*>(a), len, PROT_READ | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) {
+      vm::mark(a, len, true);
+      memobj::bump_maps_gen();
+      return a;
+    }
+  }
+  uint64_t dn_end = hi > kMaxSpan ? hi - kMaxSpan : vm::kGuestLo;
+  if (dn_end < vm::kGuestLo) dn_end = vm::kGuestLo;
+  uint64_t dn_start = vm::round_down(lo);
+  if (dn_start >= len + dn_end) {
+    for (uint64_t a = dn_start - len; a >= dn_end; a -= vm::kPage) {
+      if (!fits(a)) {
+        if (a < dn_end + vm::kPage) break;
+        continue;
+      }
+      if (mmap(reinterpret_cast<void*>(a), len, PROT_READ | PROT_EXEC,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED) {
+        vm::mark(a, len, true);
+        memobj::bump_maps_gen();
+        return a;
+      }
+      if (a < dn_end + vm::kPage) break;
+    }
+  }
+  return 0;
+}
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
@@ -774,6 +820,7 @@ void map_shared_cache(const char* guest_dir) {
 void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && g_cache_metal == needs_metal() && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
+    isa_compat::reset_exe_slabs();
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());
     for (int f = 0; f < g_nwr_files; ++f) {
@@ -858,6 +905,13 @@ void rewrite_pauth_lr_sections(const uint8_t* seg_cmd, uint32_t seg_cmd_size, ui
         }
       } else if ((insn & 0xFFE00000u) == 0x9B600000u) {  // MADDPT/MSUBPT (FEAT_CPA)
         w[i] = insn & ~0x00600000u;
+        ++hits;
+      } else if ((insn & 0xFFF80000u) == 0xD5900000u) {  // Apple TPRO tchangeb/tchangef
+        w[i] = 0xD503201Fu;  // nop
+        ++hits;
+      } else if ((insn & 0xFFE0FC00u) == 0x9AC01000u) {  // MTE IRG Xd, Xn, Xm
+        uint32_t rn = (insn >> 5) & 31u, rd = insn & 31u;
+        w[i] = 0x91000000u | (rn << 5) | rd;  // add xd|sp, xn|sp, #0
         ++hits;
       }
     }
@@ -983,6 +1037,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
   }
+  std::vector<vm::Range> exe_code_ranges;
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
@@ -1019,6 +1074,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
               isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
+            if (filetype == 2 && isa_compat::wants_slabs() && mapped < 0x07000000ull)
+              exe_code_ranges.push_back({vmaddr, vmaddr + mapped});
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
@@ -1059,6 +1116,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       }
     }
     off += size;
+  }
+  // Allocate per-executable CSSC slabs only after all LC_SEGMENT_64 segments are mapped and marked
+  // so slabs never overlap __DATA_CONST / __DATA / __LINKEDIT of the same image.
+  for (const vm::Range& r : exe_code_ranges) {
+    constexpr uint64_t kExeSlab = 0x10000;
+    if (uint64_t slab = alloc_exe_slab_near(r.lo, r.hi, kExeSlab))
+      isa_compat::add_exe_slab(r.lo, r.hi, slab, kExeSlab);
   }
   close(fd);
   if (!mh) return 8;

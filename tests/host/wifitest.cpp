@@ -378,6 +378,19 @@ void test_events_and_handover() {
   check(recv_kev(fd_80211, &msg) && msg.event_code == 4,
         "initial 802.11 LINK_CHANGED delivered on filter setup");
 
+  // SIOCSA80211 POWER (19) must not emit spurious kEvtPowerChanged when hardware state didn't change.
+  struct {
+    uint32_t version;
+    uint32_t num_radios;
+    uint32_t state[4];
+  } power_off_req = {1, 1, {0, 0, 0, 0}}, power_on_req = {1, 1, {1, 0, 0, 0}};
+  check(!a80211_set(19, &power_off_req, sizeof power_off_req).err,
+        "SIOCSA80211 POWER=0 succeeds");
+  check(!a80211_set(19, &power_on_req, sizeof power_on_req).err,
+        "SIOCSA80211 POWER=1 succeeds");
+  check(!recv_kev(fd_80211, &msg, 100),
+        "SIOCSA80211 POWER does not emit spurious POWER_CHANGED");
+
   // VPN changes effective en0 IP while underlying Wi-Fi IP stays unchanged.
   const uint32_t old_eff = g_mock_en0_addr.load(std::memory_order_acquire);
   const uint32_t vpn_eff = htonl(0xc6120005u);  // 198.18.0.5
@@ -413,13 +426,16 @@ void test_events_and_handover() {
   wifi::report(wifi_off);
 
   bool saw_80211_down = false;
+  bool saw_power_changed = false;
   while (recv_kev(fd_80211, &msg, 100)) {
+    if (msg.event_code == 1) saw_power_changed = true;
     if (msg.event_code == 4) {
       uint32_t down = 0;
       memcpy(&down, msg.data + 16, 4);
       if (down == 1) saw_80211_down = true;
     }
   }
+  check(saw_power_changed, "802.11 POWER_CHANGED emitted when Wi-Fi power changes");
   check(saw_80211_down, "802.11 LINK_CHANGED down emitted when Wi-Fi turns off");
   check(!recv_kev(fd_dl, &msg, 100),
         "no KEV_DL_LINK_OFF while cellular keeps en0 active");

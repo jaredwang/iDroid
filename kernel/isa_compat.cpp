@@ -356,9 +356,10 @@ bool pauth_lr(mcontext_t& m, uint32_t insn) {
 // (fork) and their programs go on with it (exec keeps the cache's code: vm::reset_keeping).
 
 struct Slab { uint64_t code_lo, code_hi, at, end; };
-constexpr int kMaxSlabs = 64;
+constexpr int kMaxSlabs = 72;
 Slab g_slabs[kMaxSlabs];
 int g_nslabs;
+int g_cache_nslabs;
 Slab g_left_alone;  // code_lo, code_hi
 bool g_cssc;  // the processor has it
 std::atomic_flag g_slab_lock = ATOMIC_FLAG_INIT;
@@ -545,11 +546,39 @@ bool wants_slabs() { return !g_cssc; }
 
 void reset_slabs() {
   g_nslabs = 0;
+  g_cache_nslabs = 0;
   g_left_alone = {};
   g_slab_lock.clear();
 }
 
+void reset_exe_slabs() {
+  g_nslabs = g_cache_nslabs;
+  g_slab_lock.clear();
+  for (Site& s : g_sites) {
+    const uint64_t pc = s.pc.load(std::memory_order_relaxed);
+    if (!pc) continue;
+    bool in_cache = false;
+    for (int i = 0; i < g_cache_nslabs; ++i) {
+      if (pc >= g_slabs[i].code_lo && pc < g_slabs[i].code_hi) {
+        in_cache = true;
+        break;
+      }
+    }
+    if (!in_cache) {
+      s.pc.store(0, std::memory_order_relaxed);
+      s.hits.store(0, std::memory_order_relaxed);
+    }
+  }
+}
+
 void add_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len) {
+  if (g_nslabs < kMaxSlabs) {
+    g_slabs[g_nslabs++] = {code_lo, code_hi, slab, slab + len};
+    g_cache_nslabs = g_nslabs;
+  }
+}
+
+void add_exe_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len) {
   if (g_nslabs < kMaxSlabs) g_slabs[g_nslabs++] = {code_lo, code_hi, slab, slab + len};
 }
 
