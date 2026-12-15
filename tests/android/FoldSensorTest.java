@@ -70,5 +70,16 @@ public final class FoldSensorTest {
         checkSample(settled, FoldSensor.POSTURE_HALF, 15f, FoldSensor.FLAG_LIVE, true, "settle finalizes gesture");
         check(settled.velocity == 0f, "settled velocity must be 0");
         check(s.onSettle(1_700_000_000L) == null, "duplicate settle ignored");
+
+        // 6. Switching to large screen while hardware hinge angle still reads 0 falls back to FLAT (180),
+        // then resumes live streaming once non-zero hinge samples arrive.
+        FoldSensor.State zeroOpen = new FoldSensor.State();
+        checkSample(zeroOpen.onScreenChanged(false, 2_000_000_000L), FoldSensor.POSTURE_CLOSED, 0f, 0, true, "zeroOpen cover");
+        check(zeroOpen.onHingeAngle(0f, 2_050_000_000L) == null, "zeroOpen cover ignores 0 deg");
+        checkSample(zeroOpen.onScreenChanged(true, 2_100_000_000L), FoldSensor.POSTURE_FLAT, 180f, 0, true,
+                "zeroOpen unfold falls back to flat 180");
+        FoldSensor.Sample liveResume = zeroOpen.onHingeAngle(160f, 2_200_000_000L);
+        checkSample(liveResume, FoldSensor.POSTURE_FLAT, 160f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true,
+                "zeroOpen resumes live streaming");
     }
 }

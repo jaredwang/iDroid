@@ -50,6 +50,7 @@ public final class MainActivity extends Activity {
     private PerformanceOverlay performance;
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
+    private android.database.ContentObserver foldableRotationObserver;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
     private DisplayManager displayManager;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
@@ -207,28 +208,30 @@ public final class MainActivity extends Activity {
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
         lastDensityDpi = getResources().getConfiguration().densityDpi;
+        panel = new PanelView(this);
+        link = new PanelLink(panel, this);
+        panel.setLink(link);
+        if (!watch && !mac) foldSensor = new FoldSensor(this, link);
         if (mac) {
             syncMacDisplay();
         } else if (watch) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        } else if (isFoldable()) {
+            // Foldable dual panels (outer turns=0, inner turns=1) require SpringBoard's orientation lock to remain off.
+            syncRequestedOrientation();
         } else {
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
                     () -> panel != null && panel.orientationSettled(),
                     () -> { if (panel != null) panel.resyncOrientation(); });
-        }
-        panel = new PanelView(this);
-        if (orientationLock != null) {
             panel.onOrientationResynced(orientationLock::onOrientationSettled);
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
-        link = new PanelLink(panel, this);
-        panel.setLink(link);
-        if (!watch && !mac) foldSensor = new FoldSensor(this, link);
         sayFold();
         if (device.ios()) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         if (device.ios()) {
             homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)), () -> {
                 if (orientationLock != null) orientationLock.onHomeReady();
+                else if (isFoldable()) Installer.setOrientationLocked(this, device, false);
             });
         }
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
@@ -450,6 +453,10 @@ public final class MainActivity extends Activity {
         return true;
     }
 
+    private boolean isFoldable() {
+        return foldSensor != null && foldSensor.hasHardwareSensor();
+    }
+
     /** The shorter side, in dp, from which a screen is a large one (a tablet's, a foldable's inner one). */
     private static final int LARGE_DP = 600;
 
@@ -641,7 +648,15 @@ public final class MainActivity extends Activity {
             runOnUiThread(this::syncRequestedOrientation);
             return;
         }
-        if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
+        if (orientationLock != null) {
+            applyRequestedOrientation(orientationLock.currentRequestedOrientation());
+        } else if (isFoldable()) {
+            boolean locked = android.provider.Settings.System.getInt(
+                    getContentResolver(), android.provider.Settings.System.ACCELEROMETER_ROTATION, 0) == 0;
+            applyRequestedOrientation(locked
+                    ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
+        }
     }
 
     private void applyRequestedOrientation(int orientation) {
@@ -679,7 +694,7 @@ public final class MainActivity extends Activity {
         } else {
             // On while iOS's screen is (PanelView.onPower); off, Android's timeout applies.
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
+            syncRequestedOrientation();
             if (resumed) {
                 openCameraLink();
                 applyImmersiveMode();
@@ -703,10 +718,10 @@ public final class MainActivity extends Activity {
         }
         if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
         if (panel != null) {
+            syncRequestedOrientation();
+            if (!mac && !watch) panel.syncRotation();
             sayFold();
             panel.onScreenChanged();
-            if (orientationLock != null) syncRequestedOrientation();
-            if (!mac && !watch) panel.syncRotation();
             applyImmersiveMode();
         }
     }
@@ -800,7 +815,24 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         if (displayManager != null && !mac && !watch) displayManager.registerDisplayListener(displayListener, volumeHandler);
-        if (orientationLock != null) orientationLock.start();
+        if (orientationLock != null) {
+            orientationLock.start();
+        } else if (isFoldable()) {
+            syncRequestedOrientation();
+            if (foldableRotationObserver == null) {
+                android.net.Uri uri = android.provider.Settings.System.getUriFor(
+                        android.provider.Settings.System.ACCELEROMETER_ROTATION);
+                if (uri != null) {
+                    foldableRotationObserver = new android.database.ContentObserver(volumeHandler) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            syncRequestedOrientation();
+                        }
+                    };
+                    getContentResolver().registerContentObserver(uri, false, foldableRotationObserver);
+                }
+            }
+        }
         if (panel != null && !mac && !watch) panel.syncRotation();
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
@@ -1057,6 +1089,10 @@ public final class MainActivity extends Activity {
         LocationLink.stop(this);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (orientationLock != null) orientationLock.stop();
+        if (foldableRotationObserver != null) {
+            getContentResolver().unregisterContentObserver(foldableRotationObserver);
+            foldableRotationObserver = null;
+        }
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

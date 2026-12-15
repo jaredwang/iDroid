@@ -84,7 +84,7 @@ final class FoldSensor implements SensorEventListener {
                 lastSentNs = nowNs;
                 return new Sample(nowNs, POSTURE_CLOSED, 0f, 0f, 0, true);
             }
-            if (!hasAngle) {
+            if (!hasAngle || lastRawAngle < 1f) {
                 if (lastSentPosture == POSTURE_FLAT && lastSentAngle == 180f) return null;
                 lastSentPosture = POSTURE_FLAT;
                 lastSentAngle = 180f;

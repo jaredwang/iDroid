@@ -2590,37 +2590,54 @@ void pose_changes(uint32_t posture, uint64_t time_ns = 0) {
 // where it ends (its screens change once it is there), and SpringBoard's change of displays
 // follows the angle: one that is at its end at once never ends for it.
 void* hinge_sweep(void*) {
-  constexpr float kDegrees = 15;  // in
+  constexpr float kDegrees = 15.f;
+  constexpr float kFineDegrees = 3.f;
   constexpr useconds_t kStepUs = 8000;
   for (bool began = false;;) {
     {
       std::lock_guard<std::mutex> hold(g_hid_lock);
-      const float to = g_fold.to_angle, from = g_fold.angle;
-      if (!began && !g_fold.moving) {
-        hinge_moves(kHingeBegan);
-        g_fold.moving = true;
-      }
-      began = true;
-      const bool there = std::abs(to - from) <= kDegrees;
-      const float next = there ? to : from + (to > from ? kDegrees : -kDegrees);
-      g_fold.velocity = (next - from) / (static_cast<float>(kStepUs) * 1e-6f);
-      g_fold.angle = next;
-      pose_changes(there ? g_fold.to_posture.load() : 1);
-      if (there) {
-        if (!g_fold.to_moving) {
-          g_fold.velocity = 0.f;
-          hinge_moves(kHingeChanged);
-          hinge_moves(kHingeEnded);
-          g_fold.moving = false;
-        } else {
-          hinge_moves(kHingeChanged);
+      if (!began) {
+        began = true;
+        if (!g_fold.moving) {
+          hinge_moves(kHingeBegan);
+          g_fold.moving = true;
+          goto wait_step;
         }
+      }
+      {
+        const float to = g_fold.to_angle, from = g_fold.angle;
+        const float step = (from <= 30.f && to <= 30.f) ? kFineDegrees : kDegrees;
+        const bool there = std::abs(to - from) <= step;
+        const float next = there ? to : from + (to > from ? step : -step);
+        g_fold.velocity = (next - from) / (static_cast<float>(kStepUs) * 1e-6f);
+        g_fold.angle = next;
+        pose_changes(there ? g_fold.to_posture.load() : 1);
+        hinge_moves(kHingeChanged);
+        if (there) {
+          if (g_fold.to_moving) {
+            g_fold.sweeps = false;
+            return nullptr;
+          }
+          goto settle_end;
+        }
+      }
+    }
+  wait_step:
+    usleep(kStepUs);
+    continue;
+  settle_end:
+    usleep(kStepUs);
+    {
+      std::lock_guard<std::mutex> hold(g_hid_lock);
+      if (!g_fold.to_moving && std::abs(g_fold.to_angle.load() - g_fold.angle.load()) <= 0.01f) {
+        g_fold.velocity = 0.f;
+        pose_changes(g_fold.to_posture.load());
+        hinge_moves(kHingeEnded);
+        g_fold.moving = false;
         g_fold.sweeps = false;
         return nullptr;
       }
-      hinge_moves(kHingeChanged);
     }
-    usleep(kStepUs);
   }
 }
 
@@ -2644,6 +2661,7 @@ void fold_from_host(uint32_t posture, float angle, float velocity, uint32_t flag
   g_fold.to_moving = live && moving;
   HidService* hinge = hid_service_for(kUsagePageSensor, kUsageHinge);
   const float delta = std::abs(angle - g_fold.angle.load());
+  const bool crossing_closed = (g_fold.posture.load() == 0) != (posture == 0);
   pthread_t thread;
   if (!hinge || !hinge->notify_port) {  // nobody saw it where it was
     g_fold.posture = posture;
@@ -2652,7 +2670,7 @@ void fold_from_host(uint32_t posture, float angle, float velocity, uint32_t flag
     g_fold.moving = false;
     for (auto& d : g_hid) fold_report(d, time_ns);
   } else if (g_fold.sweeps) {  // it is on its way already; hinge_sweep chases to_angle/to_moving
-  } else if (live && delta <= 35.f) {
+  } else if (live && !crossing_closed && delta <= 35.f && (moving || delta <= 5.f)) {
     if (!g_fold.moving && (moving || delta > 0.01f)) {
       hinge_moves(kHingeBegan, time_ns);
       g_fold.moving = true;
