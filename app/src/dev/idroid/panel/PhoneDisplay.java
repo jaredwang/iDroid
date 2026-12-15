@@ -8,10 +8,12 @@ package dev.idroid.panel;
  */
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
+    static final String PIXEL_PERFECT = "pixel-perfect";
     static final int AUTO = -1;
-    static final int[] WIDTHS = {320, 346, 390, 460, 520};
+    static final int[] WIDTHS = {320, 346, 390, 406, 460, 520};
     /** The panels of a root with no identity file: iPhone19,4's outer and inner (kernel/iokit.cpp). */
     static final int[] DEFAULT_PANEL = {1398, 2034}, DEFAULT_INNER = {2007, 2853};
+    private final int shortSide, longSide;
     final int points, quality, scale, width, height;
     /** Whether the root's own panels are drawn (no choice of points), and the inner one's size (0: none). */
     final boolean own;
@@ -22,6 +24,12 @@ final class PhoneDisplay {
     }
 
     PhoneDisplay(int requested, int quality, boolean saving) {
+        this(requested, quality, saving, 0, 0);
+    }
+
+    PhoneDisplay(int requested, int quality, boolean saving, int shortSide, int longSide) {
+        this.shortSide = shortSide;
+        this.longSide = longSide;
         int valid = 390;
         for (int w : WIDTHS) if (w == requested) valid = w;
         points = valid;
@@ -29,13 +37,18 @@ final class PhoneDisplay {
         scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;
         width = points * scale;
         // Round in points first so both backing scales have the same layout and even pixels.
-        height = 2 * Math.round(points * 422f / 390f) * scale;
+        // Extend the iPhone layout on tall phones, up to 21:9. Keep the stock
+        // layout on tablets, foldable inner displays and unusually long screens.
+        float ratio = shortSide > 0 ? (float) longSide / shortSide : 0;
+        if (ratio < 844f / 390 || ratio > 21f / 9) ratio = 844f / 390;
+        height = 2 * Math.round(points * ratio / 2) * scale;
         own = false;
         innerWidth = innerHeight = 0;
     }
 
     /** The root's own panel (pixels at 3 a point) and its inner one (0 by 0: none). */
     PhoneDisplay(int[] panel, int[] inner, int quality, boolean saving) {
+        shortSide = longSide = 0;
         this.quality = quality == AUTO || quality == 2 ? quality : 3;
         scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;
         points = panel[0] / 3;
@@ -46,14 +59,18 @@ final class PhoneDisplay {
         innerHeight = inner[1] / 3 * scale;
     }
 
+    static PhoneDisplay of(java.io.File home, int requested, int quality, boolean saving) {
+        return of(home, requested, quality, saving, 0, 0);
+    }
+
     /**
      * The display for the root under `home`: the iPhone 14 Plus's (1170x2532, the size the
      * points choice is made for) by the points asked for, any other by its own panels.
      */
-    static PhoneDisplay of(java.io.File home, int requested, int quality, boolean saving) {
+    static PhoneDisplay of(java.io.File home, int requested, int quality, boolean saving, int shortSide, int longSide) {
         int[] panel = panel(home);
-        if (panel[0] == 1170 && panel[1] == 2532) return new PhoneDisplay(requested, quality, saving);
-        if (panel[0] % 3 != 0 || panel[1] % 3 != 0) return new PhoneDisplay(requested, quality, saving);
+        if (panel[0] == 1170 && panel[1] == 2532) return new PhoneDisplay(requested, quality, saving, shortSide, longSide);
+        if (panel[0] % 3 != 0 || panel[1] % 3 != 0) return new PhoneDisplay(requested, quality, saving, shortSide, longSide);
         int[] inner = java.util.Arrays.equals(panel, DEFAULT_PANEL) ? DEFAULT_INNER : new int[]{0, 0};
         return new PhoneDisplay(panel, inner, quality, saving);
     }
@@ -81,9 +98,16 @@ final class PhoneDisplay {
 
     String spec() { return mode() + "@" + scale; }
 
+    /** Snap an initial contact at the host rim to the corresponding edge of a 1:1 frame. */
+    static float snapToHostRim(float y, int hostHeight, float top, float bottom, float band) {
+        if (y >= hostHeight - band) return bottom;
+        if (y <= band) return top;
+        return y;
+    }
+
     PhoneDisplay effective(java.util.List<String> args) {
         int i = args.lastIndexOf("--phone-display");
-        if (i < 0 && quality == AUTO && args.contains("--panel")) return null;
+        if (i < 0 && args.contains("--panel")) return null;
         if (i < 0) return standard() ? null : this;
         if (i + 1 < args.size()) {
             if (own) {
@@ -95,6 +119,8 @@ final class PhoneDisplay {
             } else {
                 for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
                     PhoneDisplay candidate = new PhoneDisplay(w, s);
+                    if (candidate.spec().equals(args.get(i + 1))) return candidate;
+                    candidate = new PhoneDisplay(w, s, false, shortSide, longSide);
                     if (candidate.spec().equals(args.get(i + 1))) return candidate;
                 }
             }
@@ -111,7 +137,7 @@ final class PhoneDisplay {
         return cache.delete() || !cache.exists();
     }
 
-    boolean standard() { return own ? scale == 3 : points == 390 && scale == 3; }
+    boolean standard() { return own ? scale == 3 : (width == 1170 && height == 2532); }
     String mode() { return width + "x" + height; }
 
     /** The largest picture the guest draws: the GPU host's window (its --mode). */
