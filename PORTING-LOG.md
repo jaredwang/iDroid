@@ -101,11 +101,14 @@
 
 ### 13. 2026-12-14：真实铰链角传感器 (`Sensor.TYPE_HINGE_ANGLE`) 与 `V68` 相机配置泛化
 - **真实铰链与姿态 HID 链路**：
-  - **[app/src/dev/idroid/panel/FoldSensor.java](app/src/dev/idroid/panel/FoldSensor.java)**：接入标准 Android API 30+ `Sensor.TYPE_HINGE_ANGLE`（小米 18 Fold 400Hz 铰链传感器），上限 60Hz、`0.5°` 抖动死区、`165°/155°` 平展/半折迟滞、角速度估算与 `150 ms` 静止收敛；外屏/反折态下仅记录最新角度不误切内屏，无铰链传感器设备自动回退原离散开关。
+  - **[app/src/dev/idroid/panel/FoldSensor.java](app/src/dev/idroid/panel/FoldSensor.java)**：接入标准 Android API 30+ `Sensor.TYPE_HINGE_ANGLE`（小米 18 Fold 400Hz 铰链传感器），上限 60Hz、`0.5°` 抖动死区、`135°/115°` 平展/半折迟滞、角速度估算与 `150 ms` 静止收敛；外屏/反折态下仅记录最新角度不误切内屏，无铰链传感器设备自动回退原离散开关。
   - **[kernel/hostlink.h](kernel/hostlink.h)** / **[kernel/hostlink.cpp](kernel/hostlink.cpp)** / **[app/src/dev/idroid/panel/PanelLink.java](app/src/dev/idroid/panel/PanelLink.java)**：向后兼容扩展 20 字节 `IDFD` 尾部的角速度（`f32`）与状态标志（`kFoldLive` / `kFoldMoving`）并关联 `IDTM` 单调时钟；高优状态跳变走输入队列、连续角度微调走传感器队列。
-  - **[kernel/iokit.cpp](kernel/iokit.cpp)**：实时铰链流直推 `kHingeBegan` / `kHingeChanged` / `kHingeEnded` 与真实角速度（大跨度跳变仍由 `hinge_sweep` 平滑衔接），并让 `Device Pose`（`0xFF00/0x23`）随实际设备方向更新。
-- **`iPhone19,4` (`V68`) 相机配置准备修复**：
-  - **[tools/fwprep/camera.go](tools/fwprep/camera.go)**：由硬编码 `D27`/`J310` 泛化为自动扫描 `CMCapture.framework/*/AVCaptureSession.plist`（命中 `V68`），并将折叠双前置（`Outer Wide Camera` / `Inner Wide Camera`）映射为 `Front Camera`、缺失 `AVCaptureSessionPresets` 时继承 `Back Camera` 预设，消除启动日志 `Camera preparation failed`。
+  - **[kernel/iokit.cpp](kernel/iokit.cpp)**：实时铰链流直推 `kHingeBegan` / `kHingeChanged` / `kHingeEnded` 与真实角速度（大跨度切换保留 `hinge_sweep` 平滑过渡，步进提速至 `15°/8ms`），并让 `Device Pose`（`0xFF00/0x23`）随实际设备方向更新；引入 `g_panel_ready` 就绪面板原子交接与熄屏 `clear_panel` 清理，避免折叠切换时重提旧屏失效 Surface 造成黑屏；在 `fold_from_host` 与方向传感器输入处提前同步目标面板硬件旋转 `panel.turns`（`sync_panel_orientation`），确保内屏首帧直接以横屏正向渲染，消除首次展开时由竖屏闪动到横屏的问题。
+  - **[app/src/dev/idroid/panel/PanelView.java](app/src/dev/idroid/panel/PanelView.java)**、**[PanelLink.java](app/src/dev/idroid/panel/PanelLink.java)**、**[MotionSensors.java](app/src/dev/idroid/panel/MotionSensors.java)**：移除端侧重复叠加 `panelTurns` 的偏移，并在开机即处于折叠内屏旋转态时触发强制方向重同步脉冲。
+- **`iPhone19,4` (`V68`) 相机配置准备与 ISP 加载修复**：
+  - **[tools/fwprep/camera.go](tools/fwprep/camera.go)**：由硬编码 `D27`/`J310` 泛化为自动扫描 `CMCapture.framework/*/AVCaptureSession.plist`（命中 `V68`），将折叠双前置（`Outer Wide Camera` / `Inner Wide Camera`）映射为 `Front Camera` 并继承 `Back Camera` 预设，同时剥离 `deviceInfoBase`、补齐 `mediaType: "vide"` 并关闭未支持的 Apple ISP / Depth / MBNR / SmartStyle 管线选项，消除启动日志 `Camera preparation failed`。
+  - **[kernel/loader.cpp](kernel/loader.cpp)**：`24B91034` 的 `dyld_shared_cache_arm64e_x1` 缓存内置了苹果原版 `/System/Library/MediaCapture/ISP.mediacapture`（及 `H16ISP.mediacapture`），导致 `cameracaptured` 在 `dlopen` 时绕过磁盘文件；现于 `map_shared_cache()` 通过 `hide_disk_overridden_cache_dylib()` 在进程私有映射的 `dylibsTrie` 与 `dyld_cache_image_info` 中就地屏蔽磁盘已覆盖的条目，不改动磁盘共享缓存文件。
+  - **[guest/camera/provider.m](guest/camera/provider.m)**：`24B91034` 的 `CMCapture` 解析 `SupportedFormatsArray` 时强校验 `VideoFieldOfView` 字典键（缺失会抛出 `NSInvalidArgumentException` 导致 `cameracaptured` `abort`）；现结合镜头 `PixelSize` / `FocalLength` 计算并补齐 `VideoFieldOfView`（已实测 `cameracaptured` 成功映射磁盘 `ISP.mediacapture` 且常驻无崩溃）。
 
 ---
 

@@ -32,32 +32,33 @@ public final class FoldSensorTest {
         checkSample(s.onScreenChanged(true, 1_200_000_000L), FoldSensor.POSTURE_HALF, 120f, FoldSensor.FLAG_LIVE, true,
                 "unfold adopts latest real angle");
 
-        // 3. Continuous hinge motion, velocity estimation, and hysteresis (165 enter / 155 exit).
-        FoldSensor.Sample m1 = s.onHingeAngle(130f, 1_300_000_000L);
-        checkSample(m1, FoldSensor.POSTURE_HALF, 130f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true, "start moving");
-        check(m1.velocity > 0f, "positive velocity expected, got " + m1.velocity);
+        // 3. Continuous hinge motion, velocity estimation, and hysteresis (135 enter / 115 exit).
+        FoldSensor.Sample m1 = s.onHingeAngle(100f, 1_300_000_000L);
+        checkSample(m1, FoldSensor.POSTURE_HALF, 100f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true, "start moving");
+        check(m1.velocity < 0f, "negative velocity expected on 120->100, got " + m1.velocity);
 
         // Jitter < 0.5 deg is ignored.
-        check(s.onHingeAngle(130.3f, 1_320_000_000L) == null, "deadband ignores 0.3 deg jitter");
+        check(s.onHingeAngle(100.3f, 1_320_000_000L) == null, "deadband ignores 0.3 deg jitter");
 
         // Rate-limited (< 16ms) intermediate tick with same posture is skipped.
-        check(s.onHingeAngle(140f, 1_305_000_000L) == null, "rate limit skips <16ms tick");
+        check(s.onHingeAngle(110f, 1_305_000_000L) == null, "rate limit skips <16ms tick");
 
         // After >= 16ms, intermediate sample emits as non-important sensor update.
-        FoldSensor.Sample m2 = s.onHingeAngle(150f, 1_330_000_000L);
-        checkSample(m2, FoldSensor.POSTURE_HALF, 150f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, false, "live mid move");
+        FoldSensor.Sample m2 = s.onHingeAngle(125f, 1_330_000_000L);
+        checkSample(m2, FoldSensor.POSTURE_HALF, 125f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, false, "live mid move");
+        check(m2.velocity > 0f, "positive velocity expected, got " + m2.velocity);
 
-        // Crossing 165 deg promotes posture -> FLAT and marks important even within 16ms.
-        FoldSensor.Sample m3 = s.onHingeAngle(166f, 1_335_000_000L);
-        checkSample(m3, FoldSensor.POSTURE_FLAT, 166f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true, "enter flat >= 165");
+        // Crossing 135 deg promotes posture -> FLAT and marks important even within 16ms.
+        FoldSensor.Sample m3 = s.onHingeAngle(136f, 1_335_000_000L);
+        checkSample(m3, FoldSensor.POSTURE_FLAT, 136f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true, "enter flat >= 135");
 
-        // Hysteresis keeps FLAT at 160 deg (> 155).
-        FoldSensor.Sample m4 = s.onHingeAngle(160f, 1_360_000_000L);
-        checkSample(m4, FoldSensor.POSTURE_FLAT, 160f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, false, "hysteresis stays flat at 160");
+        // Hysteresis keeps FLAT at 120 deg (>= 115).
+        FoldSensor.Sample m4 = s.onHingeAngle(120f, 1_360_000_000L);
+        checkSample(m4, FoldSensor.POSTURE_FLAT, 120f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, false, "hysteresis stays flat at 120");
 
-        // Dropping below 155 transitions back to HALF.
-        FoldSensor.Sample m5 = s.onHingeAngle(154f, 1_390_000_000L);
-        checkSample(m5, FoldSensor.POSTURE_HALF, 154f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true, "exit flat < 155");
+        // Dropping below 115 transitions back to HALF.
+        FoldSensor.Sample m5 = s.onHingeAngle(114f, 1_390_000_000L);
+        checkSample(m5, FoldSensor.POSTURE_HALF, 114f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true, "exit flat < 115");
         check(m5.velocity < 0f, "negative velocity expected on closing, got " + m5.velocity);
 
         // 4. Open floor clamps < 15 deg to 15 deg while large screen is active.

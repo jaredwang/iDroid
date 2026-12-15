@@ -167,9 +167,14 @@ final class PanelLink {
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
     void resyncOrientation() {
+        resyncOrientation(false);
+    }
+
+    /** Re-emits display orientation, forcing a pulse when a rotated foldable inner panel is active. */
+    void resyncOrientation(boolean force) {
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
-        if (ms != null) ms.resyncOrientation();
+        if (ms != null) ms.resyncOrientation(force);
     }
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     void pointer(long nanos, int buttons, int flags, float x, float y) {

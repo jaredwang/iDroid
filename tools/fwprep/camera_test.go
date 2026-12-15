@@ -272,7 +272,9 @@ func TestCameraFoldableV68Profile(t *testing.T) {
 	}
 	devices := []any{
 		map[string]any{
-			"uniqueName": "Back Camera",
+			"uniqueName":       "Back Camera",
+			"mediaType":        "vide",
+			"ispMBNRSupported": true,
 			"MultiStream": map[string]any{
 				"AVCaptureSessionPresets": map[string]any{
 					"Common": map[string]any{},
@@ -281,11 +283,17 @@ func TestCameraFoldableV68Profile(t *testing.T) {
 				},
 			},
 		},
-		map[string]any{"uniqueName": "Back Ultra Wide Camera", "MultiStream": map[string]any{}},
-		map[string]any{"uniqueName": "Outer Wide Camera", "MultiStream": map[string]any{}},
-		map[string]any{"uniqueName": "Inner Wide Camera", "MultiStream": map[string]any{}},
+		map[string]any{"uniqueName": "Back Ultra Wide Camera", "mediaType": "vide", "MultiStream": map[string]any{}},
+		map[string]any{"uniqueName": "Outer Wide Camera", "deviceInfoBase": "BostonFrontWideCamera-DeviceInfoBase.plist"},
+		map[string]any{"uniqueName": "Inner Wide Camera", "deviceInfoBase": "RenoFrontWideCamera-DeviceInfoBase.plist"},
 	}
-	if err := writePlist(v68, map[string]any{"AVCaptureDevices": devices}); err != nil {
+	if err := writePlist(v68, map[string]any{
+		"AVCaptureDevices": devices,
+		"AVCaptureDeviceCommonSettings": map[string]any{
+			"DCProcessingSupported":           true,
+			"DepthDataDeliveryConfigurations": map[string]any{"FastModeSwitchingSupported": true},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	tree := filepath.Join(t.TempDir(), "DeviceTree")
@@ -323,10 +331,26 @@ func TestCameraFoldableV68Profile(t *testing.T) {
 		for _, entry := range profile["AVCaptureDevices"].([]any) {
 			d := entry.(map[string]any)
 			found = append(found, fmt.Sprint(d["uniqueName"], "=", d["iDroidStream"]))
+			if d["mediaType"] != "vide" {
+				t.Fatalf("boot %d: %s mediaType = %v", boot, d["uniqueName"], d["mediaType"])
+			}
+			if _, ok := d["deviceInfoBase"]; ok {
+				t.Fatalf("boot %d: %s kept deviceInfoBase", boot, d["uniqueName"])
+			}
+			if _, ok := d["ispMBNRSupported"]; ok {
+				t.Fatalf("boot %d: %s kept ispMBNRSupported", boot, d["uniqueName"])
+			}
 			presets := d["MultiStream"].(map[string]any)["AVCaptureSessionPresets"].(map[string]any)
 			if _, ok := presets["Photo"]; !ok || len(presets) != 3 {
 				t.Fatalf("boot %d: %s presets = %v", boot, d["uniqueName"], presets)
 			}
+		}
+		common := profile["AVCaptureDeviceCommonSettings"].(map[string]any)
+		if common["DCProcessingSupported"] != false {
+			t.Fatalf("boot %d: DCProcessingSupported = %v", boot, common["DCProcessingSupported"])
+		}
+		if _, ok := common["DepthDataDeliveryConfigurations"]; ok {
+			t.Fatalf("boot %d: DepthDataDeliveryConfigurations not deleted", boot)
 		}
 		if got := strings.Join(found, ","); got != "Back Camera=5,Back Ultra Wide Camera=6,Front Camera=7" {
 			t.Fatalf("boot %d: devices = %s", boot, got)

@@ -580,6 +580,123 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
+bool write_cache_byte(uint64_t addr, uint8_t value) {
+  if (!vm::range_in_guest(addr, 1)) return false;
+  const uint64_t page = vm::round_down(addr);
+  if (mprotect(reinterpret_cast<void*>(page), vm::kPage, PROT_READ | PROT_WRITE) != 0) return false;
+  *reinterpret_cast<uint8_t*>(addr) = value;
+  if (mprotect(reinterpret_cast<void*>(page), vm::kPage, PROT_READ) != 0)
+    fatal("cache override protect %#llx: %s", (unsigned long long)page, strerror(errno));
+  return true;
+}
+
+bool read_uleb128(const uint8_t*& p, const uint8_t* end, uint64_t& out) {
+  out = 0;
+  int shift = 0;
+  while (p < end) {
+    const uint8_t b = *p++;
+    if (shift >= 64) return false;
+    out |= static_cast<uint64_t>(b & 0x7f) << shift;
+    if ((b & 0x80) == 0) return true;
+    shift += 7;
+  }
+  return false;
+}
+
+// Hides a shared-cache dylib entry from dyld's in-memory prefix trie and image table when
+// an on-disk replacement is staged, without altering the on-disk shared cache files.
+void hide_disk_overridden_cache_dylib(const char* guest_path) {
+  char host_p[path::kMax];
+  if (path::resolve(guest_path, true, host_p) != 0 || access(host_p, R_OK) != 0) return;
+  if (!g_cache.base || !vm::range_in_guest(g_cache.base, 0x200)) return;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(g_cache.base);
+  const uint32_t mapping_off = rd<uint32_t>(base + 0x10);
+  int hid_trie = 0, hid_img = 0;
+
+  if (mapping_off >= 0x118) {
+    const uint64_t trie_addr = rd<uint64_t>(base + 0x108);
+    const uint64_t trie_size = rd<uint64_t>(base + 0x110);
+    if (trie_addr && trie_size && vm::range_in_guest(trie_addr, trie_size)) {
+      const uint8_t* trie_base = reinterpret_cast<const uint8_t*>(trie_addr);
+      const uint8_t* trie_end = trie_base + trie_size;
+      const uint8_t* node = trie_base;
+      const char* rem = guest_path;
+      uint64_t last_edge_addr = 0;
+      uint64_t terminal_size = 0;
+      uint8_t child_count = 0;
+      bool matched = false;
+      for (;;) {
+        const uint8_t* p = node;
+        if (!read_uleb128(p, trie_end, terminal_size) || terminal_size > static_cast<uint64_t>(trie_end - p))
+          break;
+        p += terminal_size;
+        if (p >= trie_end) break;
+        child_count = *p++;
+        if (*rem == '\0') {
+          matched = true;
+          break;
+        }
+        bool advanced = false;
+        for (uint8_t i = 0; i < child_count && p < trie_end; ++i) {
+          const uint8_t* edge = p;
+          const void* nul = memchr(edge, '\0', static_cast<size_t>(trie_end - edge));
+          if (!nul) {
+            p = trie_end;
+            break;
+          }
+          const size_t edge_len = static_cast<size_t>(static_cast<const uint8_t*>(nul) - edge);
+          p = static_cast<const uint8_t*>(nul) + 1;
+          uint64_t child_off = 0;
+          if (!read_uleb128(p, trie_end, child_off)) {
+            p = trie_end;
+            break;
+          }
+          if (edge_len > 0 && strncmp(rem, reinterpret_cast<const char*>(edge), edge_len) == 0 &&
+              child_off < trie_size) {
+            last_edge_addr = reinterpret_cast<uint64_t>(edge);
+            rem += edge_len;
+            node = trie_base + child_off;
+            advanced = true;
+            break;
+          }
+        }
+        if (!advanced) break;
+      }
+      if (matched && terminal_size > 0 && child_count == 0 && last_edge_addr != 0) {
+        const uint8_t cur = *reinterpret_cast<const uint8_t*>(last_edge_addr);
+        if (write_cache_byte(last_edge_addr, cur == '_' ? '~' : '_')) hid_trie = 1;
+      }
+    }
+  }
+
+  uint32_t images_off = rd<uint32_t>(base + 0x18);
+  uint32_t images_cnt = rd<uint32_t>(base + 0x1c);
+  if (mapping_off >= 0x1c8 && rd<uint32_t>(base + 0x1c4) > 0) {
+    images_off = rd<uint32_t>(base + 0x1c0);
+    images_cnt = rd<uint32_t>(base + 0x1c4);
+  }
+  const size_t path_len = strlen(guest_path);
+  const char* slash = strrchr(guest_path, '/');
+  const size_t name_off = slash ? static_cast<size_t>(slash + 1 - guest_path) : 0;
+  if (images_cnt > 0 && vm::range_in_guest(g_cache.base + images_off, static_cast<uint64_t>(images_cnt) * 32)) {
+    for (uint32_t i = 0; i < images_cnt; ++i) {
+      const uint32_t path_off = rd<uint32_t>(base + images_off + static_cast<uint64_t>(i) * 32 + 24);
+      if (!vm::range_in_guest(g_cache.base + path_off, path_len + 1)) continue;
+      const char* entry_path = reinterpret_cast<const char*>(base + path_off);
+      if (strcmp(entry_path, guest_path) == 0) {
+        const uint64_t target_addr = g_cache.base + path_off + name_off;
+        const uint8_t cur = *reinterpret_cast<const uint8_t*>(target_addr);
+        if (write_cache_byte(target_addr, cur == '_' ? '~' : '_')) hid_img = 1;
+        break;
+      }
+    }
+  }
+
+  if (hid_trie || hid_img) {
+    ILOG(kLoad, "cache override: hid %s from shared cache (trie=%d image=%d)", guest_path, hid_trie, hid_img);
+  }
+}
+
 // The code of corecrypto, which checks it against a digest as iOS boots (FIPS_POST, whose
 // failure is launchd's panic).
 void leave_corecrypto_alone() {
@@ -772,6 +889,7 @@ void map_shared_cache(const char* guest_dir) {
   }
   if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
+  hide_disk_overridden_cache_dylib("/System/Library/MediaCapture/ISP.mediacapture");
   if (isa_compat::wants_slabs()) {
     reserve_isa_slabs();
     leave_corecrypto_alone();

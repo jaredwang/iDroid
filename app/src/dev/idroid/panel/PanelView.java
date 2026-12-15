@@ -238,8 +238,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Runnable orientationResync = () -> {
         updateQuarterTurns(getWidth(), getHeight());
         PanelLink target;
-        synchronized (lock) { target = link; }
-        if (target != null) target.resyncOrientation();
+        boolean rotatedPanel;
+        synchronized (lock) {
+            target = link;
+            rotatedPanel = panelTurns != 0;
+        }
+        if (target != null) target.resyncOrientation(rotatedPanel);
     };
     private final Runnable pendingRotationLayout = () -> {
         int w = getWidth(), h = getHeight();
@@ -475,6 +479,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             hasExternal = externalHolder != null;
         }
         if (!hasExternal) {
+            int w = getWidth(), h = getHeight();
+            if (w > 0 && h > 0) layoutScreen(w, h);
             DisplayLink.surface(this, holder.getSurface());
             placeLayer();
             applyRateNow();
@@ -552,9 +558,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         keepMoving();
     }
 
-    /** Guest UIDeviceOrientation quarter turns accounting for a rotated hardware panel mount. Holds lock. */
+    /** Guest UIDeviceOrientation quarter turns; hardware panel-mount rotation is applied in ikernel. */
     private int guestQuarterTurns() {
-        return (quarterTurns + panelTurns) & 3;
+        return quarterTurns & 3;
     }
 
     /** The panel's rectangle: as large as fits, in the middle. */
@@ -1172,6 +1178,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         layoutScreen(getWidth(), getHeight());
         draw();
+        post(() -> {
+            int w = getWidth(), h = getHeight();
+            if (w > 0 && h > 0) layoutScreen(w, h);
+            draw();
+        });
     }
 
     @Override

@@ -72,6 +72,7 @@ struct StreamState {
   NSMutableDictionary *properties;
   bool hasStillOutput;
   int width, height;
+  float fov;
   bool front;
   /* The kernel device the stream opens (its byte to the app: 5 back, 6 ultra wide, 7 front),
      the Fig port type and the profile's uniqueName (fwprep's iDroidStream, iDroidPortType). */
@@ -387,7 +388,8 @@ static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,
         @"SensorHeight" : @(state->height),
         @"FormatDescription" : (id)fmt,
         @"VideoMaxFrameRate" : @30,
-        @"VideoMinFrameRate" : @15
+        @"VideoMinFrameRate" : @15,
+        @"VideoFieldOfView" : @(state->fov)
       } ]);
       CFRelease(fmt);
     }
@@ -776,6 +778,18 @@ int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,
     state->lockInit = true;
     state->width = [format[@"SensorWidth"] intValue];
     state->height = [format[@"SensorHeight"] intValue];
+    float fov = 65.0f;
+    NSDictionary *lensProps = device[@"iDroidLensProperties"];
+    if ([lensProps isKindOfClass:[NSDictionary class]]) {
+      double pixelUm = [lensProps[@"PixelSize"] doubleValue];
+      double focalMm = [lensProps[@"FocalLength"] doubleValue];
+      if (pixelUm > 0.0 && focalMm > 0.0 && state->width > 0) {
+        double sensorMm = (double)state->width * pixelUm * 1e-3;
+        double deg = 2.0 * atan(sensorMm / (2.0 * focalMm)) * (180.0 / M_PI);
+        if (isfinite(deg) && deg >= 10.0 && deg <= 150.0) fov = (float)deg;
+      }
+    }
+    state->fov = fov;
     state->front = front;
     state->device = path;
     state->port = CFRetain((CFStringRef)port);

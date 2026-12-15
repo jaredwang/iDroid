@@ -48,8 +48,8 @@ final class FoldSensor implements SensorEventListener {
      * Callers synchronize externally.
      */
     static final class State {
-        static final float FLAT_ENTER_DEG = 165f;
-        static final float FLAT_EXIT_DEG = 155f;
+        static final float FLAT_ENTER_DEG = 135f;
+        static final float FLAT_EXIT_DEG = 115f;
         static final float OPEN_MIN_DEG = 15f;
         static final float DEADBAND_DEG = 0.5f;
         static final long MIN_INTERVAL_NS = 16_000_000L;

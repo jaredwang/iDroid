@@ -226,6 +226,20 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			presets[p] = map[string]any{"DeviceFormat": f, "MinFrameRate": 15, "MaxFrameRate": 30}
 		}
 		device["stillImageNoiseReductionAndFusionScheme"] = 0
+		delete(device, "deviceInfoBase")
+		if _, ok := device["mediaType"]; !ok {
+			device["mediaType"] = "vide"
+		}
+		for _, k := range []string{
+			"quadraQSubProcessingSupported",
+			"ispMBNRSupported",
+			"sphereModeStillActivePreviewSupported",
+			"TNRMachineLearningImageRegistrationSupported",
+			"geometricDistortionCorrectionForSmartCropEnabled",
+			"visionDataDeliverySupported",
+		} {
+			delete(device, k)
+		}
 		device["MultiStream"] = map[string]any{"AVCaptureSessionPresets": presets, "AVCaptureDeviceFormats": formats,
 			"FigCaptureStreamFormats": map[string]any{format: map[string]any{"SensorWidth": lens.Width, "SensorHeight": lens.Height, "MaxFrameRate": 30}}}
 		if lens.HasAutoFocus != nil {
@@ -271,12 +285,15 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens) ([]byte
 			"ReactionEffectsSupported", "StudioLightingSupported",
 			"smartCameraSupported", "softISPSupported",
 			"livePhotoVitalityScoringSupported", "objectDetectionSupported",
-			"faceTrackingSupported",
+			"faceTrackingSupported", "DCProcessingSupported",
+			"StillImageGGMSupported", "SmartStyleRenderingSupported",
+			"SmartStyleLearningSupported", "DepthDataDeliverySupported",
 		} {
 			if _, ok := common[k]; ok {
 				common[k] = false
 			}
 		}
+		delete(common, "DepthDataDeliveryConfigurations")
 		if _, ok := common["SemanticRenderingVersion"]; ok {
 			common["SemanticRenderingVersion"] = 0
 		}

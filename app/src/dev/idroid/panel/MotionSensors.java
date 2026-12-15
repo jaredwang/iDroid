@@ -81,10 +81,11 @@ final class MotionSensors implements SensorEventListener {
             flatOrientation = 0;
             if (us != 0) {
                 if (gravity != null) manager.registerListener(orientation, gravity, Math.max(us, 50_000), handler);
-                if (pendingResync && displayOrientation != 1) {
+                if (pendingResync && (displayOrientation != 1 || pendingResyncForce)) {
                     // A resync was requested while ORIENTATION was still off; complete it now
-                    // so SpringBoard observes portrait -> displayOrientation.
+                    // so SpringBoard observes portrait -> target orientation.
                     pendingResync = false;
+                    pendingResyncForce = false;
                     pulseOrientation();
                 } else {
                     // Ordinary enable or reconnect: report the current orientation directly
@@ -111,6 +112,7 @@ final class MotionSensors implements SensorEventListener {
         java.util.Arrays.fill(micros, 0);
         flatOrientation = 0;
         pendingResync = false;
+        pendingResyncForce = false;
         reportOrientation = false;
     }
 
@@ -244,6 +246,7 @@ final class MotionSensors implements SensorEventListener {
     private int held;  // what was sent last; 0: none since it was turned on
     private boolean reportOrientation;
     private boolean pendingResync;  // resync requested before iOS enabled ORIENTATION
+    private boolean pendingResyncForce;  // rotated inner panel active even when Android display is portrait
     private final Runnable pulseFollowup = this::completeOrientationPulse;
 
     private synchronized void completeOrientationPulse() {
@@ -292,12 +295,18 @@ final class MotionSensors implements SensorEventListener {
      * SpringBoard pick up landscape on first boot without requiring a physical rotation.
      */
     synchronized void resyncOrientation() {
-        if (displayOrientation == 1) return;
+        resyncOrientation(false);
+    }
+
+    synchronized void resyncOrientation(boolean force) {
+        if (displayOrientation == 1 && !force) return;
         if (micros[ORIENTATION] == 0) {
             pendingResync = true;
+            pendingResyncForce = force;
             return;
         }
         pendingResync = false;
+        pendingResyncForce = false;
         pulseOrientation();
     }
 

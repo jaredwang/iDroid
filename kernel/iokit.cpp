@@ -120,8 +120,9 @@ Panel& panel_at(int index) {
 }
 // Whether panel `index` is on, as every process sees it (init_panel_power).
 bool panel_on(int index) { return g_panel_on[index].load(std::memory_order_acquire); }
-// The panel the host shows (pick_panel).
+// The panel the host shows (pick_panel) and whether each panel has committed a live swap since power-on.
 std::atomic<int> g_active_panel{0};
+std::atomic<bool> g_panel_ready[kPanels] = {true, false};
 // How far the phone is open: as the guest is told, and as the host last said, which the
 // first goes on to (hinge_sweep).
 struct {
@@ -1476,6 +1477,7 @@ struct Swap {
   int panel = 0;
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
+  int clear_panel = -1;    // >= 0: panel powered off, drop its stale last surface & signals
   bool again = false;      // no swap: the panel the host shows is another now
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
   bool held = false;       // temporary IOSurface ref held across queue wait for eventless swaps
@@ -1547,6 +1549,12 @@ void* show_swaps(void*) {
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
     }
+    if (swap.clear_panel >= 0 && swap.clear_panel < kPanels) {
+      last[swap.clear_panel] = 0;
+      for (const SwapEvent& e : shown[swap.clear_panel]) gpu::event_signal(e.name, e.value);
+      shown[swap.clear_panel].clear();
+      continue;
+    }
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it.
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
@@ -1569,7 +1577,23 @@ void* show_swaps(void*) {
       settle = true;
       continue;
     }
-    if (swap.surface) last[swap.panel] = swap.surface;
+    if (swap.surface) {
+      last[swap.panel] = swap.surface;
+      if (panel_on(swap.panel)) {
+        const bool became_ready = !g_panel_ready[swap.panel].exchange(true, std::memory_order_acq_rel);
+        const int wanted = g_fold.to_posture.load() != 0 ? 1 : 0;
+        if (became_ready && swap.panel != g_active_panel.load() &&
+            (swap.panel == wanted || !panel_on(wanted) || !g_panel_ready[wanted].load(std::memory_order_acquire))) {
+          const int prev = g_active_panel.exchange(swap.panel, std::memory_order_acq_rel);
+          if (prev != swap.panel) {
+            hostlink::panel_shape(panel_at(swap.panel).width, panel_at(swap.panel).height,
+                                  panel_at(swap.panel).turns);
+            for (const SwapEvent& e : shown[prev]) gpu::event_signal(e.name, e.value);
+            shown[prev].clear();
+          }
+        }
+      }
+    }
     // (What a panel that is not the host's shows, nobody sees.)
     const bool seen = swap.panel == g_active_panel.load();
     bool copied = !seen;
@@ -1609,9 +1633,14 @@ void swaps_blank() {
 // (it has both on for a while, as it goes from one to the other).
 void pick_panel() {
   const int wanted = g_fold.to_posture.load() != 0 ? 1 : 0;
+  const int other = 1 - wanted;
   int now = g_active_panel.load();
-  if (panel_on(wanted)) now = wanted;
-  else if (panel_on(1 - wanted)) now = 1 - wanted;
+  const bool wanted_ready = panel_on(wanted) && g_panel_ready[wanted].load(std::memory_order_acquire);
+  const bool other_ready = panel_on(other) && g_panel_ready[other].load(std::memory_order_acquire);
+  if (wanted_ready) now = wanted;
+  else if (other_ready) now = other;
+  else if (panel_on(wanted)) now = wanted;
+  else if (panel_on(other)) now = other;
   if (g_active_panel.exchange(now) == now) return;
   hostlink::panel_shape(panel_at(now).width, panel_at(now).height, panel_at(now).turns);
   std::lock_guard<std::mutex> hold(g_swaps_lock);
@@ -2135,8 +2164,9 @@ struct HingeEvent {
   } __attribute__((packed)) child;
 } __attribute__((packed));
 
-// Forward-declared helper returning the host's latest UIDeviceOrientation (1..6, default 1).
+// Forward-declared helpers for host orientation tracking and per-panel mount rotation.
 uint32_t current_host_orientation();
+void sync_panel_orientation(int panel, uint64_t time_ns, bool emit_pose);
 
 PoseEvent pose_event(HidService& d, uint64_t time_ns = 0) {
   PoseEvent q{};
@@ -2216,8 +2246,8 @@ void pose_changes(uint32_t posture, uint64_t time_ns = 0) {
 // where it ends (its screens change once it is there), and SpringBoard's change of displays
 // follows the angle: one that is at its end at once never ends for it.
 void* hinge_sweep(void*) {
-  constexpr float kDegrees = 5;  // in
-  constexpr useconds_t kStepUs = 16000;
+  constexpr float kDegrees = 15;  // in
+  constexpr useconds_t kStepUs = 8000;
   for (bool began = false;;) {
     {
       std::lock_guard<std::mutex> hold(g_hid_lock);
@@ -2263,6 +2293,8 @@ void fold_from_host(uint32_t posture, float angle, float velocity, uint32_t flag
     ILOG(kMissing, "fold: posture %u angle %.1f vel %.1f flags %#x", posture, static_cast<double>(angle),
          static_cast<double>(vel), flags);
   }
+  const int next_panel = posture != 0 ? 1 : 0;
+  sync_panel_orientation(next_panel, time_ns, false);
   g_fold.to_posture = posture;
   g_fold.to_angle = angle;
   g_fold.to_moving = live && moving;
@@ -2590,6 +2622,41 @@ struct ButtonReports {
 ButtonReports* g_buttons;
 pid_t g_button_reader;
 
+uint32_t g_host_orientation = 1;
+uint32_t g_host_upright_orientation = 1;
+int g_orient_panel = 0;
+
+uint32_t rotate_orientation(uint32_t orient, int turns) {
+  static constexpr uint32_t kUpright[4] = {1, 3, 2, 4};  // Portrait, LandscapeLeft, UpsideDown, LandscapeRight
+  int q = -1;
+  switch (orient) {
+    case 1: q = 0; break;
+    case 3: q = 1; break;
+    case 2: q = 2; break;
+    case 4: q = 3; break;
+    default: return orient;  // preserve FaceUp (5) and FaceDown (6)
+  }
+  return kUpright[(q + (turns & 3)) & 3];
+}
+
+// Lock held (g_hid_lock). Applies the panel's hardware mount rotation to the host orientation
+// before fold/pose delivery so a newly woken panel renders upright on its first frame.
+void sync_panel_orientation(int panel, uint64_t time_ns, bool emit_pose) {
+  if (panel < 0 || panel >= kPanels || g_orient_panel == panel) return;
+  const uint32_t base = g_host_upright_orientation;
+  const uint32_t guest_orient = rotate_orientation(base, panel_at(panel).turns);
+  g_orient_panel = panel;
+  const bool changed = g_buttons && g_buttons->orientation.exchange(guest_orient, std::memory_order_acq_rel) != guest_orient;
+  if (changed) {
+    if (HidService* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation))
+      orientation_from_host(*d, guest_orient, time_ns);
+    if (emit_pose) {
+      if (HidService* pose = hid_service_for(kUsagePageAppleVendorMotion, kUsagePose))
+        fold_report(*pose, time_ns);
+    }
+  }
+}
+
 uint32_t current_host_orientation() {
   uint32_t orient = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 1;
   return (orient >= 1 && orient <= 6) ? orient : 1;
@@ -2780,9 +2847,16 @@ void input_from_host(const hostlink::Input& in) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
       if (m.sensor == hostlink::kOrientation) {
-        uint32_t orient = static_cast<uint32_t>(in.x);
+        const uint32_t raw_orient = static_cast<uint32_t>(in.x);
         const bool synthetic = in.y != 0.f;
         const bool seed_only = in.z != 0.f;
+        if (!synthetic && raw_orient >= 1 && raw_orient <= 6) {
+          g_host_orientation = raw_orient;
+          if (raw_orient <= 4) g_host_upright_orientation = raw_orient;
+        }
+        const int wanted = g_fold.to_posture.load() != 0 ? 1 : 0;
+        g_orient_panel = wanted;
+        const uint32_t orient = synthetic ? raw_orient : rotate_orientation(raw_orient, panel_at(wanted).turns);
         bool orient_changed = false;
         if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
           orient_changed = g_buttons->orientation.exchange(orient, std::memory_order_acq_rel) != orient;
@@ -3569,7 +3643,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           float mm[2] = {panel.width * 25.4f / panel.ppi, panel.height * 25.4f / panel.ppi};
           memcpy(obytes.data(), mm, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
-          g_panel_on[which].store(scalars[0] != 0, std::memory_order_release);
+          const bool power_on = scalars[0] != 0;
+          g_panel_on[which].store(power_on, std::memory_order_release);
+          if (!power_on) {
+            g_panel_ready[which].store(false, std::memory_order_release);
+            std::lock_guard<std::mutex> hold(g_swaps_lock);
+            if (g_swaps_pid == getpid()) {
+              Swap clr;
+              clr.clear_panel = which;
+              g_swaps.push_back(std::move(clr));
+              g_swaps_changed.notify_one();
+            }
+          }
           pick_panel();
           bool any = false;
           for (int k = 0; k < kPanels; ++k) any |= panel_on(k);
