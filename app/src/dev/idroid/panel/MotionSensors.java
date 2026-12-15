@@ -27,9 +27,15 @@ import android.view.WindowManager;
  * What the iPhone's motion coprocessor works out from them comes from Android's sensor fusion:
  * device motion (attitude from the game rotation vector, with the calibrated gyroscope's rotation
  * rate and the linear acceleration) and which way up the phone is held, from gravity.
+ *
+ * The coprocessor's environment sensors are this phone's too: the barometer (Android's hPa, iOS's
+ * kPa), whether something is near the screen (proximity: near while the distance is below the
+ * sensor's range) and the light falling on it (lux).
  */
 final class MotionSensors implements SensorEventListener {
     static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4, ORIENTATION = 5;
+    static final int BAROMETER = 6, PROXIMITY = 7, AMBIENT_LIGHT = 8;
+    private static final int LAST = AMBIENT_LIGHT;
     // 200 Hz: faster needs HIGH_SAMPLING_RATE_SENSORS (Android 12), and iOS asks 100 at most.
     private static final int FASTEST_US = 5000;
     private static final float G = SensorManager.GRAVITY_EARTH;
@@ -37,8 +43,8 @@ final class MotionSensors implements SensorEventListener {
     private final Context context;
     private final SensorManager manager;
     private final PanelLink link;
-    private final Sensor[] sensors = new Sensor[4];
-    private final int[] micros = new int[6];  // what each is on at; 0: off
+    private final Sensor[] sensors = new Sensor[LAST + 1];
+    private final int[] micros = new int[LAST + 1];  // what each is on at; 0: off
     private final HandlerThread thread = new HandlerThread("motion-sensors");
     private final Handler handler;
 
@@ -49,6 +55,9 @@ final class MotionSensors implements SensorEventListener {
         sensors[ACCELEROMETER] = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         sensors[GYRO] = first(Sensor.TYPE_GYROSCOPE_UNCALIBRATED, Sensor.TYPE_GYROSCOPE);
         sensors[MAGNETOMETER] = first(Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED, Sensor.TYPE_MAGNETIC_FIELD);
+        sensors[BAROMETER] = manager.getDefaultSensor(Sensor.TYPE_PRESSURE);
+        sensors[PROXIMITY] = manager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+        sensors[AMBIENT_LIGHT] = manager.getDefaultSensor(Sensor.TYPE_LIGHT);
         rotation = manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         rate = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         userAcceleration = manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
@@ -64,7 +73,7 @@ final class MotionSensors implements SensorEventListener {
 
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     synchronized void rate(int sensor, int us) {
-        if (sensor < 1 || sensor > 5 || micros[sensor] == us) return;
+        if (sensor < 1 || sensor > LAST || micros[sensor] == us) return;
         if (sensor == DEVICE_MOTION) {
             if (rotation == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(motion);
@@ -95,6 +104,12 @@ final class MotionSensors implements SensorEventListener {
                     link.sensor(System.nanoTime(), ORIENTATION, held, 0, 0);
                 }
             }
+        } else if (sensor >= BAROMETER) {
+            if (sensors[sensor] == null) return;
+            if (micros[sensor] != 0) manager.unregisterListener(environment, sensors[sensor]);
+            micros[sensor] = us;
+            // Proximity and light report on change: their rate is only a ceiling.
+            if (us != 0) manager.registerListener(environment, sensors[sensor], Math.max(us, FASTEST_US), handler);
         } else {
             if (sensors[sensor] == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(this, sensors[sensor]);
@@ -108,6 +123,7 @@ final class MotionSensors implements SensorEventListener {
         manager.unregisterListener(this);
         manager.unregisterListener(motion);
         manager.unregisterListener(orientation);
+        manager.unregisterListener(environment);
         handler.removeCallbacks(pulseFollowup);
         java.util.Arrays.fill(micros, 0);
         flatOrientation = 0;
@@ -172,6 +188,28 @@ final class MotionSensors implements SensorEventListener {
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {
     }
+
+    /** Near: the distance is below the sensor's range (most report only near or far). */
+    static boolean near(float distance, float range) {
+        return distance < range && distance < 5f;
+    }
+
+    // The environment sensors: no axes to turn with the screen.
+    private final SensorEventListener environment = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent e) {
+            long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());
+            Sensor s = e.sensor;
+            if (s == sensors[BAROMETER]) link.sensor(nanos, BAROMETER, e.values[0] / 10f, 0, 0);
+            else if (s == sensors[PROXIMITY])
+                link.sensor(nanos, PROXIMITY, near(e.values[0], s.getMaximumRange()) ? 1 : 0, 0, 0);
+            else if (s == sensors[AMBIENT_LIGHT]) link.sensor(nanos, AMBIENT_LIGHT, e.values[0], 0, 0);
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
 
     // Device motion: a sample with each attitude, with the latest rotation rate and user
     // acceleration (none if older than a tenth of a second: that sensor is not reporting).

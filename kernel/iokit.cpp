@@ -1742,6 +1742,12 @@ constexpr uint32_t kUsagePageAppleVendor = 0xFF00, kUsagePageAppleVendorMotion =
 constexpr uint32_t kUsageAccel = 0x03, kUsageGyro = 0x09, kUsageCompass = 0x0A;
 constexpr uint32_t kUsageDeviceMotion = 0x05, kUsagePose = 0x1D;
 constexpr uint32_t kUsageDeviceOrientation = 0x8A, kUsageHinge = 0xE4;
+// The AOP's environment sensors. Barometer and proximity as the DeviceTree describes them
+// (device-usage-page and device-usage of pressure and prox under the AOP: page 0x14 usage
+// 0x31, Apple's vendor page usage 8); the ambient light sensors (als, als2a, als2b) carry no
+// usage there and are Apple's vendor page usage 4, its ambient light sensor.
+constexpr uint32_t kUsagePageBarometer = 0x14, kUsageBarometer = 0x31;
+constexpr uint32_t kUsageProximity = 0x08, kUsageAmbientLight = 0x04;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -2486,6 +2492,93 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
 }
 
+// The barometer's sample: an atmospheric pressure event (type 31), the pressure in kPa as
+// 16.16 fixed point and a running sequence number (laid out as IOKit's
+// IOHIDEventCreateAtmosphericPressureEvent makes it: tests/guest/hidenv.c).
+struct HidPressureEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t level;  // 16.16
+  uint32_t sequence;
+};
+static_assert(sizeof(HidPressureEventData) == 24);
+
+void pressure_from_host(HidService& d, double kpa, uint64_t time_ns) {
+  static uint32_t sequence;
+  struct {
+    HidEventHeader h;
+    HidPressureEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 31;  // kIOHIDEventTypeAtmosphericPressure
+  q.e.options = 1;  // absolute, as IOKit makes every one of these
+  q.e.level = static_cast<int32_t>(kpa * 65536.0);
+  q.e.sequence = ++sequence;
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// Whether something is near the screen: a proximity event (type 14) whose detection mask is
+// the large body contact (bit 0) while it is, 0 when it is not, and its level.
+struct HidProximityEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t detection_mask, level;
+};
+static_assert(sizeof(HidProximityEventData) == 24);
+
+void proximity_from_host(HidService& d, bool near, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidProximityEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 14;  // kIOHIDEventTypeProximity
+  q.e.options = 1;  // absolute, as IOKit makes every one of these
+  q.e.detection_mask = near ? 1 : 0;
+  q.e.level = near ? 1000 : 0;
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// The light falling on the screen: an ambient light sensor event (type 12). The integer
+// level and raw channels, whether the display's brightness changed, a colour space and its
+// three components, then the illuminance in lux and the colour temperature as doubles (laid
+// out as IOKit's IOHIDEventCreateAmbientLightSensorEvent makes it, its fields 0-11 written
+// one at a time: tests/guest/hidenv.c).
+struct HidAmbientLightEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t level, channel[4];
+  uint8_t brightness_changed, color_space, reserved2[2];
+  double color[3], illuminance, color_temperature;
+} __attribute__((packed));
+static_assert(sizeof(HidAmbientLightEventData) == 80);
+static_assert(offsetof(HidAmbientLightEventData, color) == 40);
+
+void ambient_light_from_host(HidService& d, double lux, double kelvin, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidAmbientLightEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 12;  // kIOHIDEventTypeAmbientLightSensor
+  q.e.options = 1;  // absolute, as IOKit makes every one of these
+  if (lux < 0) lux = 0;
+  q.e.level = static_cast<uint32_t>(std::min(lux, 4.0e9));
+  q.e.channel[0] = q.e.level;
+  q.e.illuminance = lux;
+  q.e.color_temperature = kelvin > 0 ? kelvin : 0;
+  hid_enqueue(d, &q, sizeof q);
+}
+
 // The host's motion sensors: their services' usages and the events they report.
 struct MotionSensor {
   hostlink::Sensor sensor;
@@ -2496,7 +2589,10 @@ constexpr MotionSensor kMotionSensors[] = {
     {hostlink::kGyro, kUsagePageAppleVendor, kUsageGyro, 20},
     {hostlink::kMagnetometer, kUsagePageAppleVendor, kUsageCompass, 21},
     {hostlink::kDeviceMotion, kUsagePageAppleVendorMotion, kUsageDeviceMotion, 1},
-    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10}};
+    {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10},
+    {hostlink::kBarometer, kUsagePageBarometer, kUsageBarometer, 31},
+    {hostlink::kProximity, kUsagePageAppleVendor, kUsageProximity, 14},
+    {hostlink::kAmbientLight, kUsagePageAppleVendor, kUsageAmbientLight, 12}};
 
 const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
   for (const auto& m : kMotionSensors)
@@ -2538,9 +2634,10 @@ void motion_properties(int node, const Request& rq) {
   Value v;
   if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
     return;
+  const MotionSensor* m = motion_sensor_of(node);
+  if (m && m->sensor >= hostlink::kBarometer) ILOG(kMissing, "sensor %d properties %s", m->sensor, describe(v).c_str());
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
-  const MotionSensor* m = motion_sensor_of(node);
   if (!m) return;
   ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
@@ -2872,6 +2969,9 @@ void input_from_host(const hostlink::Input& in) {
       }
       HidService* d = hid_service_for(m.page, m.usage);
       if (!d) return;
+      if (m.sensor == hostlink::kBarometer) return pressure_from_host(*d, in.x, in.time_ns);
+      if (m.sensor == hostlink::kProximity) return proximity_from_host(*d, in.x != 0.f, in.time_ns);
+      if (m.sensor == hostlink::kAmbientLight) return ambient_light_from_host(*d, in.x, in.y, in.time_ns);
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }

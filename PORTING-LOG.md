@@ -112,6 +112,13 @@
 
 ---
 
+### 15. 2026-12-16：气压计、距离、环境光 HID 服务（AOP 环境传感器）
+- **[tools/fwprep/registry.go](tools/fwprep/registry.go)**：按 DeviceTree `aop/iop-aop-nub` 的 usage 新增 `pressure`（page 0x14 / usage 0x31）、`prox`（0xFF00 / 0x08）、`als`（无 usage，用 Apple vendor 0xFF00 / 0x04）三个 `IOHIDEventService`；`registryVersion` 7 → 8（iPad 2 → 3）。
+- **[kernel/iokit.cpp](kernel/iokit.cpp)**：类型 31（气压，kPa 16.16）、14（距离）、12（环境光，lux/色温为 double）事件，布局与固件 `IOHIDEventCreate*` 逐字节一致（**[tests/guest/hidenv.c](tests/guest/hidenv.c)**）；`ReportInterval` 照旧开关宿主传感器。
+- **[kernel/hostlink.h](kernel/hostlink.h)** / **[MotionSensors.java](app/src/dev/idroid/panel/MotionSensors.java)**：`IDSR`/`IDSN` 新增 6 气压（Android hPa → kPa）、7 距离（近 = 1，走输入队列不丢）、8 环境光（lux）。
+- **验证**：iOS 内 HID 客户端订阅后收到环境光 56.3 lux、距离 0、气压 102.66 kPa（≈ 1026.6 hPa），随真机传感器变化。
+- **未打通（见第三章第 5 条）**：iPhone19,4 的 locationd / 自动亮度 / 距离检测不读这些 HID 服务。
+
 ## 三、现存问题清单（Known / Open Issues）
 
 ### 1. 小米 18 Fold 展开态内屏（`1878×2670`）与动态折叠切换（已实现基础双屏 + 实时铰链，持续调优中）
@@ -138,3 +145,7 @@
 - **后续方向**：
   1. 核对真机上 2624×3840 是否也是这个尺寸，还是我们的显示配置让 Core Animation 选了更大的离屏；
   2. 只对确定不会被拆分的编码器安全地用 `DONT_CARE` store，上限约 11%。
+
+### 5. CMAltimeter、自动亮度、`UIDevice` 距离检测仍不可用（AOP2 端点）
+- iPhone19,4 的 locationd 经 AOP2 的 AFK 端点取运动/气压数据：开机时反复 `IOKit match AFKEndpointInterface IONameMatch com.apple.aop2.motion-com.apple.aop2.motion.ap.client-fwd -> 0`，`[Altimeter] Device presence error: 1`，`CMAltimeter` 的回调从不触发；backboardd 也没有为第二章第 15 条的距离、环境光服务设 `ReportInterval`。
+- HID 通道已就绪（直接订阅可收到数据），要让系统功能用上需要模拟 AOP2 `com.apple.aop2.motion` 端点，或查明 backboardd / CoreBrightness 在 V68 上的环境光与距离来源。

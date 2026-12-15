@@ -474,6 +474,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	if !watch {
 		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
+		services = append(services, environmentServices(id)...)
 		services = append(services, ringerService(id))
 	}
 
@@ -717,6 +718,17 @@ func motionServices(id *ids) []*regNode {
 		hidService(id, "orientation", "Device Orientation", 0x20, 0x8A, nil)}
 }
 
+// The AOP's environment sensors, fed by the host's: the barometer and the proximity sensor
+// with the usage pairs the DeviceTree gives them (device-usage-page, device-usage of
+// aop/iop-aop-nub/pressure and prox), and the ambient light sensor (als, whose node gives
+// none) as Apple's vendor page's ambient light sensor, usage 4. The kernel answers their
+// ReportInterval with the host's sensor (kernel/iokit.cpp).
+func environmentServices(id *ids) []*regNode {
+	return []*regNode{hidService(id, "pressure", "Pressure", 0x14, 0x31, nil),
+		hidService(id, "prox", "Proximity", 0xFF00, 0x08, nil),
+		hidService(id, "als", "Ambient Light", 0xFF00, 0x04, nil)}
+}
+
 // The ring/silent switch: a telephony device whose Ringer key (0x2E) is down at ring. At start
 // backboardd asks the built-in telephony device for the key, and without one it takes the
 // switch for at silent: the ringer's HUD showed silent mode, on every boot. The kernel
@@ -824,7 +836,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "7\n"
+const registryVersion = "8\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -835,7 +847,7 @@ const watchRegistryVersion = "3.2\n"
 const macRegistryVersion = "mac-4\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "2\n"
+const padRegistryVersion = "3\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

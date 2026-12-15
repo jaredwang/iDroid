@@ -15,8 +15,9 @@
 //     bits 0-13, its height in bits 14-27, and in bits 28-29 how many quarter turns to the
 //     right make its picture upright; 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation), u32 microseconds between the samples iOS wants of it,
-//     0: none (sensor off), u32 0. Sent when it changes and, for the sensors that are on, to
+//     4 device motion, 5 orientation, 6 barometer, 7 proximity, 8 ambient light), u32
+//     microseconds between the samples iOS wants of it, 0: none (sensor off), u32 0. A sensor
+//     that reports on change (proximity, ambient light) is on at any rate but 0. Sent when it changes and, for the sensors that are on, to
 //     a client that connects.
 // Client to server, 20 bytes each but 'IDDM':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
@@ -42,7 +43,10 @@
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
 //     about the axis seen from its end), microtesla. Orientation: x is which way up the phone
 //     is held, as UIDeviceOrientation numbers it (1 portrait, 2 upside down, 3 landscape with
-//     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes;
+//     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes.
+//     Barometer: x the air's pressure in kilopascals. Proximity: x 1 while something is near
+//     the screen, 0 when nothing is, sent when it changes. Ambient light: x the illuminance in
+//     lux, y the light's correlated colour temperature in kelvin (0: not known);
 //   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
@@ -100,8 +104,11 @@ extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
 // The motion sensors, by their number in 'IDSR' and 'IDSN'.
-enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5 };
-inline constexpr int kSensors = 5;
+enum Sensor : int {
+  kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5,
+  kBarometer = 6, kProximity = 7, kAmbientLight = 8
+};
+inline constexpr int kSensors = 8;
 
 // Flags in 'IDFD' (Input::b for kFold).
 inline constexpr uint32_t kFoldLive = 1u << 0;    // live hinge sensor sample (vs discrete screen switch)

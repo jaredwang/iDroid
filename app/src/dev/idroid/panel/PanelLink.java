@@ -183,10 +183,10 @@ final class PanelLink {
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
     void sensor(long nanos, int sensor, float x, float y, float z) {
-        // Drop frequent samples when the writer falls behind touches. Keep orientation
-        // events since the next one may not arrive until the phone turns.
+        // Drop frequent samples when the writer falls behind touches. Keep orientation and
+        // proximity events since the next one may not arrive until the phone moves.
         ByteBuffer b = packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z);
-        if (sensor == MotionSensors.ORIENTATION) sendInput(true, nanos, b);
+        if (sensor == MotionSensors.ORIENTATION || sensor == MotionSensors.PROXIMITY) sendInput(true, nanos, b);
         else sendSensor(nanos, b);
     }
 
