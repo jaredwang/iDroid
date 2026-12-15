@@ -646,6 +646,9 @@ public final class MainActivity extends Activity {
 
     private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        // Large foldable inner screens can letterbox portrait-locked activities; let them fill.
+        if (onLargeScreen() && orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+            orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
             panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
@@ -702,6 +705,7 @@ public final class MainActivity extends Activity {
         if (panel != null) {
             sayFold();
             panel.onScreenChanged();
+            if (orientationLock != null) syncRequestedOrientation();
             if (!mac && !watch) panel.syncRotation();
             applyImmersiveMode();
         }

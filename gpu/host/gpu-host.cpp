@@ -648,8 +648,9 @@ class Host {
   void present_again() {
     std::lock_guard<std::mutex> hold(present_lock_);
     if (!wanted_surface_ || wanted_surface_ == refused_surface_) return;
-    post_present(wanted_surface_);
+    // Clear hidden_ before posting the present so an immediate image callback does not drop it.
     display_out_->note_presented();
+    post_present(wanted_surface_);
   }
 
   // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.

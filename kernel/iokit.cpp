@@ -4154,9 +4154,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           pick_panel();
           bool any = false;
           for (int k = 0; k < kPanels; ++k) any |= panel_on(k);
+          // Turning off the outgoing panel during a foldable handoff can leave both panels off
+          // briefly before the incoming panel powers on; keep the host link awake until then.
+          const int wanted = g_fold.to_posture.load() != 0 ? 1 : 0;
+          const bool fold_handoff = !power_on && kPanels > 1 && panel_at(1).width > 0 && which != wanted;
           ILOG(kMissing, "panel %d power %d: the host shows panel %d", which, panel_on(which), g_active_panel.load());
-          hostlink::power(any);
-          if (!any) {
+          hostlink::power(any || fold_handoff);
+          if (!any && !fold_handoff) {
             swaps_blank();
             if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, panel.width, panel.height, false);
           }
