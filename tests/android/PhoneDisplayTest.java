@@ -19,13 +19,14 @@ public final class PhoneDisplayTest {
                 java.nio.file.Files.deleteIfExists(p);
         }
         // A root with its own panels (iPhone19,4's, the default without an identity file):
-        // the same points at 2 or 3 pixels each, the GPU host's window the inner panel's.
+        // the same points, the main panel at 2 or 3 pixels each and the inner one (the GPU
+        // host's window) at its own.
         java.io.File none = new java.io.File(root.toFile(), "none");
         PhoneDisplay own = PhoneDisplay.of(none, 460, 3, false);
         if (!own.own || !own.standard() || !own.mode().equals("1398x2034") || !own.largest().equals("2007x2853")
                 || own.effective(java.util.Collections.emptyList()) != null) throw new AssertionError("own 3");
         PhoneDisplay half = PhoneDisplay.of(none, 390, 2, false);
-        if (half.standard() || !half.spec().equals("932x1356@2") || !half.largest().equals("1338x1902")
+        if (half.standard() || !half.spec().equals("932x1356@2") || !half.largest().equals("2007x2853")
                 || half.effective(java.util.Collections.emptyList()) != half) throw new AssertionError("own 2");
         PhoneDisplay saver = PhoneDisplay.of(none, 390, PhoneDisplay.AUTO, true);
         if (!saver.spec().equals("932x1356@2")) throw new AssertionError("own saving");

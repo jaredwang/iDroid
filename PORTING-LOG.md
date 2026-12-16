@@ -129,6 +129,8 @@
 
   主屏、状态栏、小组件、灵动岛位置正常，触摸命中正确；App 端在 scale 变化时自动清 MobileGestalt 缓存，切换后直接正确。内屏用 `tools/panel.py fold flat` 模拟展开：出 1338×1902 的帧，横屏主屏与控制中心正常（真机展开尚未实测；左侧小组件列刚展开时只有标签，待确认是否只是首次重新渲染）。第三章第 4 条的 2624×3840 离屏在 @2 下按像素同比缩到约 4/9。
 
+- **更正（2026-12-16）：内屏不再缩到 @2**。内屏 1338×1902@2 时，UIKit 的 `_UIScreenTypeForScreen` 在已知屏幕表里找不到它（精确匹配要求像素与 scale 都一致，退而求其次的匹配也要求 scale 相同，iPhone 条目都是 3），屏幕类型为未知：状态栏按普通手机排在折痕右侧、主屏翻页与 App 内滑动全部失效、点按落到控制中心。现在 2× 只作用于外屏：**[kernel/iokit.cpp](kernel/iokit.cpp)** `panel_at()` 不再缩放内屏，注册表只改写 `/chosen` 与 `/product/display0`（`display1` 与 `dispsec` 的 canvas 保持原样）；**[PhoneDisplay.java](app/src/dev/idroid/panel/PhoneDisplay.java)** 内屏尺寸保持 2007×2853（gpu-host `--mode` 随之）。真机验证：2× 展开开机后内屏状态栏为侧边样式，主屏翻页、点开「天气」正常。代价是内屏没有 2× 的性能收益。
+
 ### 15. 2026-12-16：气压计、距离、环境光 HID 服务（AOP 环境传感器）
 - **[tools/fwprep/registry.go](tools/fwprep/registry.go)**：按 DeviceTree `aop/iop-aop-nub` 的 usage 新增 `pressure`（page 0x14 / usage 0x31）、`prox`（0xFF00 / 0x08）、`als`（无 usage，用 Apple vendor 0xFF00 / 0x04）三个 `IOHIDEventService`；`registryVersion` 7 → 8（iPad 2 → 3）。
 - **[kernel/iokit.cpp](kernel/iokit.cpp)**：类型 31（气压，kPa 16.16）、14（距离）、12（环境光，lux/色温为 double）事件，布局与固件 `IOHIDEventCreate*` 逐字节一致（**[tests/guest/hidenv.c](tests/guest/hidenv.c)**）；`ReportInterval` 照旧开关宿主传感器。

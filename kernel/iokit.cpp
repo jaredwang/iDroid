@@ -117,14 +117,10 @@ Panel& panel_at(int index) {
     g_panels[0].width = g_panel_width ? g_panel_width : id.panel_width;
     g_panels[0].height = g_panel_height ? g_panel_height : id.panel_height;
     g_panels[0].ppi = g_panel_ppi ? g_panel_ppi : id.panel_ppi;
-    // The other panels draw at the main one's pixels a point (identity::configure_display):
-    // the same points, fewer pixels.
-    if (const unsigned scale = identity::display_scale(); scale != 3)
-      for (int i = 1; i < kPanels; ++i) {
-        g_panels[i].width = g_panels[i].width / 3 * scale;
-        g_panels[i].height = g_panels[i].height / 3 * scale;
-        g_panels[i].ppi = (g_panels[i].ppi * scale + 1) / 3;
-      }
+    // The other panels keep their own pixels: UIKit knows a screen by its pixels and scale
+    // (_UIScreenTypeForScreen), and a foldable's inner one drawn at 2 a point is none it
+    // knows, laid out and gestured as no phone is (identity::configure_display scales the
+    // main one only).
     return true;
   }();
   (void)inited;
@@ -1078,18 +1074,12 @@ void load() {
   add_node(root, -1);
   // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go), and
   // a phone of two panels each one's from its /product/displayN, beside the frames of its
-  // special regions (the Dynamic Island's, the fold's), in pixels: drawn at another scale,
-  // those are where they were in points.
+  // special regions (the Dynamic Island's), in pixels: drawn at another scale, those are
+  // where they were in points. Only the main panel's (display0's) are: the others keep their
+  // own pixels (panel_at), and their canvases (the inner panel's dispsec) with them.
   if (const unsigned scale = identity::display_scale(); scale != 3) {
     for (auto& n : g_nodes) {
-      // A display pipe's canvas (the inner panel's dispsec gives one), in pixels too.
-      for (auto& [key, v] : n.props.dict) {
-        if ((key != "canvas-width" && key != "canvas-height") || v.t != Value::kData || v.s.size() != 4) continue;
-        uint32_t px;
-        memcpy(&px, v.s.data(), 4);
-        px = px / 3 * scale;
-        memcpy(&v.s[0], &px, 4);
-      }
+      if (n.name != "chosen" && n.name != "display0") continue;
       const Value* has = n.props.get("display-scale");
       if (!has || has->t != Value::kData || has->s.size() != 4) continue;
       for (auto& [key, v] : n.props.dict) {

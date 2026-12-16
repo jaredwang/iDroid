@@ -4,7 +4,8 @@ package dev.idroid.panel;
 /**
  * The phone's logical size and the pixels drawn per point, fixed for one boot. A root whose
  * own panel is not the iPhone 14 Plus's (iPhone19,4: an outer and an inner panel) keeps its
- * panels' size in points and only draws them at 2 or 3 pixels a point (kernel/identity.cpp).
+ * panels' size in points and only draws its main one at 2 or 3 pixels a point
+ * (kernel/identity.cpp); an inner one is drawn at its own pixels.
  */
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
@@ -55,8 +56,9 @@ final class PhoneDisplay {
         width = panel[0] / 3 * scale;
         height = panel[1] / 3 * scale;
         own = true;
-        innerWidth = inner[0] / 3 * scale;
-        innerHeight = inner[1] / 3 * scale;
+        // The inner panel keeps its own pixels at any quality (kernel/iokit.cpp's panel_at).
+        innerWidth = inner[0];
+        innerHeight = inner[1];
     }
 
     static PhoneDisplay of(java.io.File home, int requested, int quality, boolean saving) {
@@ -113,7 +115,7 @@ final class PhoneDisplay {
             if (own) {
                 for (int s = 2; s <= 3; s++) {
                     PhoneDisplay candidate = new PhoneDisplay(new int[]{width / scale * 3, height / scale * 3},
-                            new int[]{innerWidth / scale * 3, innerHeight / scale * 3}, s, false);
+                            new int[]{innerWidth, innerHeight}, s, false);
                     if (candidate.spec().equals(args.get(i + 1))) return candidate;
                 }
             } else {
