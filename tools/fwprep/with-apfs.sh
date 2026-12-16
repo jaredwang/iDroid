@@ -10,17 +10,12 @@ command=$1
 shift
 module=github.com/blacktop/go-apfs
 go mod download "$module"
-version=$(go list -m -f '{{.Version}}' "$module")
-src=$(go mod download -json "$module@$version" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')
+src=$(go list -m -f '{{.Dir}}' "$module")
 test -f "$src/reader.go"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -R "$src" "$tmp/apfs"
 chmod -R u+w "$tmp/apfs"
-# go.mod replaces the module with a copy of our own (apfs_patch: the iPhone19,4 firmware's
-# APFS reads): its files go over the release's, which keeps the tests the patch also changes.
-local=$(go list -m -f '{{if .Replace}}{{.Replace.Path}}{{end}}' "$module")
-case $local in ./* | ../*) cp -R "$local"/. "$tmp/apfs/" ;; esac
 patch -s -f -F 0 -d "$tmp/apfs" -p1 < go-apfs.patch
 if [ -f go-apfs-owner.patch ]; then
 	patch -s -f -F 0 -d "$tmp/apfs" -p1 < go-apfs-owner.patch

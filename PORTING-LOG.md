@@ -30,7 +30,7 @@
 
 ### 3. iPhone Duo (`iPhone19,4` / `24B91034` / `arm64e_x1`) 固件适配
 - **APFS Sealed Volume 哈希 `0x106` 支持**：
-  - **[tools/fwprep/go.mod](tools/fwprep/go.mod)** + **[tools/fwprep/apfs_patch/](tools/fwprep/apfs_patch/)**：通过本地 `replace` 修补 `go-apfs` `reader.go`，读取 `integrity_meta_o` 的 `hashType`，仅在 `hashType == 0 || hashType == 1` 时强制按 SHA-256 校验，兼容 `iPhone19,4` 的 `hashType = 262 (0x106)`。
+  - **[tools/fwprep/go-apfs.patch](tools/fwprep/go-apfs.patch)**：（2026-12-16 改为采用 tiann/iDroid#2456 的做法，删去本地 `apfs_patch/` 与 `go.mod` 的 `replace`）读取 `integrity_meta_o` 的 hash 类型，`0x106` 时按 SHA3-256 校验节点哈希，其余仍按 SHA-256，兼容 `iPhone19,4` 的 OS cryptex。
 - **ARMv9.5 `arm64e_x1` 指令兼容**：
   - **[tools/fwprep/cache.go](tools/fwprep/cache.go)**：支持 `dyld_shared_cache_arm64e(_x1)?`；在 `plainPauth()` 中静态 1:1 重写 `FEAT_PAuth_LR`（`pac*sppc` / `aut*sppc*` / `{pac,aut}i{a,b}171615` → `nop`，`ret*sppc*` → `ret`）和 `FEAT_CPA`（`addpt`/`subpt`/`maddpt`/`msubpt` → 普通算术指令）；新增 `codePatchesX1`（`24B91034` QuartzCore 软件渲染器跳转、`CAMetalContextCreate` 及 `CASecureIndicatorLayer` 校验跳过）。
   - **[kernel/loader.cpp](kernel/loader.cpp)**：自动识别 `dyld_shared_cache_arm64e_x1`；更新 `restore_metal_compositor()` 适配 `24B91034`；加载独立可执行 `__TEXT` 段时静态重写 `FEAT_PAuth_LR` 与 `FEAT_CPA`。

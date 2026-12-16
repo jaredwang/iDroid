@@ -119,10 +119,6 @@ if command -v go >/dev/null; then
     if [ -n "$go_lic" ]; then cat "$go_lic"; else echo "(Go BSD-3-Clause license: https://go.dev/LICENSE)"; fi
     echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
-      if [ "$ver" = "(devel)" ] && [ -f "tools/fwprep/apfs_patch/LICENSE" ]; then
-        echo "== $mod (local patch)"; cat "tools/fwprep/apfs_patch/LICENSE"; echo
-        continue
-      fi
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
       echo "== $mod $ver"

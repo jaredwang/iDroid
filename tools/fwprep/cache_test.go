@@ -897,3 +897,32 @@ func TestRefreshSoftPacga(t *testing.T) {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
+// A cache prepared anew (cache -from into a prepared directory) gets islands of its own: the
+// file of the ones made for the files it replaces goes with them.
+func TestCloneCacheDropsIslands(t *testing.T) {
+	src, dir := t.TempDir(), t.TempDir()
+	for _, name := range []string{"dyld_shared_cache_arm64e_x1", "dyld_shared_cache_arm64e_x1.01"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("new "+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("old "+name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, islandFile), []byte("old islands"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cloneCache(src, dir); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(filepath.Join(dir, islandFile)) {
+		t.Error("the islands of the replaced cache are still there")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "dyld_shared_cache_arm64e_x1.01")); err != nil || string(b) != "new dyld_shared_cache_arm64e_x1.01" {
+		t.Errorf("subcache = %q, %v; want the new one", b, err)
+	}
+	// And again, with no islands there: nothing to remove is no error.
+	if err := cloneCache(src, dir); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1138,6 +1138,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	sort.Strings(all)
 	var files []string
 	for _, p := range all {
+		if filepath.Base(p) == islandFile {
+			continue
+		}
 		if discardCacheFile(filepath.Base(p)) {
 			if err := os.Remove(p); err != nil {
 				return err
@@ -1177,6 +1180,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	wg.Wait()
 	if failure != nil {
 		return failure
+	}
+	if err := islandCSSC(dir); err != nil {
+		return err
 	}
 	return saveRestoreFiles(dir)
 }
@@ -1283,6 +1289,9 @@ func patchCache(dir string) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
+	if err := islandCSSC(dir); err != nil {
+		return err
+	}
 	return saveRestoreFiles(dir)
 }
 
@@ -1291,7 +1300,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"               // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-7-library\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search
+	phoneCachePatchVersion = "phone-7-library-islands\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; islands: an arm64e_x1 cache's CSSC islands (islands.go)
 )
 
 func refreshCachePatches(root string) error {
@@ -1306,7 +1315,7 @@ func refreshCachePatches(root string) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if fileExists(mainCacheFile(d)) {
 			dir = d
 			break
 		}
@@ -1481,6 +1490,24 @@ func refreshMacCachePatches(root string) error {
 // what other tools leave beside them (ipsw's .a2s).
 var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
+// mainCacheFile is the path of the cache's main file in dir: dyld_shared_cache_arm64e, or
+// dyld_shared_cache_arm64e_x1 where the firmware is built for arm64e_x1 (iPhone19,4's, whose
+// code has Armv9.5's PAuth_LR, CPA and CSSC) and has no plain arm64e cache.
+func mainCacheFile(dir string) string {
+	p := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if _, err := os.Stat(p); err != nil {
+		if x1 := p + "_x1"; fileExists(x1) {
+			return x1
+		}
+	}
+	return p
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
 func cloneCache(src, dir string) error {
 	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))
 	if err != nil {
@@ -1490,6 +1517,10 @@ func cloneCache(src, dir string) error {
 		return fmt.Errorf("no dyld_shared_cache_arm64e* in %s", src)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	// The islands were made for the files replaced here: the new ones' branches go to none yet.
+	if err := os.Remove(filepath.Join(dir, islandFile)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	for _, p := range all {
