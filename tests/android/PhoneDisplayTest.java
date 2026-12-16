@@ -18,20 +18,20 @@ public final class PhoneDisplayTest {
             for (java.nio.file.Path p = cache; p.startsWith(root); p = p.getParent())
                 java.nio.file.Files.deleteIfExists(p);
         }
-        // A root with its own panels (iPhone19,4's, the default without an identity file):
-        // the same points, the main panel at 2 or 3 pixels each and the inner one (the GPU
-        // host's window) at its own.
+        // A root with two panels (iPhone19,4's, the default without an identity file): both at
+        // their own pixels, whatever the choice; --phone-display still asks for 2 a point.
         java.io.File none = new java.io.File(root.toFile(), "none");
         PhoneDisplay own = PhoneDisplay.of(none, 460, 3, false);
-        if (!own.own || !own.standard() || !own.mode().equals("1398x2034") || !own.largest().equals("2007x2853")
+        if (!own.own || !own.standard() || own.scalable() || !own.mode().equals("1398x2034")
+                || !own.largest().equals("2007x2853")
                 || own.effective(java.util.Collections.emptyList()) != null) throw new AssertionError("own 3");
         PhoneDisplay half = PhoneDisplay.of(none, 390, 2, false);
-        if (half.standard() || !half.spec().equals("932x1356@2") || !half.largest().equals("2007x2853")
-                || half.effective(java.util.Collections.emptyList()) != half) throw new AssertionError("own 2");
+        if (!half.standard() || !half.spec().equals("1398x2034@3")
+                || half.effective(java.util.Collections.emptyList()) != null) throw new AssertionError("own 2");
         PhoneDisplay saver = PhoneDisplay.of(none, 390, PhoneDisplay.AUTO, true);
-        if (!saver.spec().equals("932x1356@2")) throw new AssertionError("own saving");
-        if (!own.effective(java.util.Arrays.asList("--phone-display", "932x1356@2")).spec().equals("932x1356@2")
-                || !half.effective(java.util.Arrays.asList("--phone-display", "1398x2034@3")).spec().equals("1398x2034@3"))
+        if (!saver.spec().equals("1398x2034@3")) throw new AssertionError("own saving");
+        PhoneDisplay asked = own.effective(java.util.Arrays.asList("--phone-display", "932x1356@2"));
+        if (!asked.spec().equals("932x1356@2") || !asked.largest().equals("2007x2853"))
             throw new AssertionError("own override");
         try {
             own.effective(java.util.Arrays.asList("--phone-display", "780x1688@2"));

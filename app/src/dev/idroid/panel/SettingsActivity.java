@@ -361,8 +361,9 @@ public final class SettingsActivity extends Activity {
             if (!display.own)
                 row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                         v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), qualityLabel(display),
-                    v -> chooseDisplay(prefs, display, false));
+            if (display.scalable())
+                row(screen, getString(R.string.phone_quality), qualityLabel(display),
+                        v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
             ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),

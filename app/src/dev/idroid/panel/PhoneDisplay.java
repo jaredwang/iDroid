@@ -3,9 +3,11 @@ package dev.idroid.panel;
 
 /**
  * The phone's logical size and the pixels drawn per point, fixed for one boot. A root whose
- * own panel is not the iPhone 14 Plus's (iPhone19,4: an outer and an inner panel) keeps its
- * panels' size in points and only draws its main one at 2 or 3 pixels a point
- * (kernel/identity.cpp); an inner one is drawn at its own pixels.
+ * own panel is not the iPhone 14 Plus's keeps its panels' size in points and draws its main
+ * one at 2 or 3 pixels a point (kernel/identity.cpp). A root of two panels (iPhone19,4: an
+ * outer and an inner one) draws both at their own pixels: UIKit knows none of its screens at
+ * 2 a point (_UIScreenTypeForScreen), and SpringBoard lays such a screen out with no status
+ * bar of its own and takes its touches turned by a quarter.
  */
 final class PhoneDisplay {
     static final String PREFS = "phone-display", WIDTH = "points", SCALE = "scale";
@@ -74,7 +76,8 @@ final class PhoneDisplay {
         if (panel[0] == 1170 && panel[1] == 2532) return new PhoneDisplay(requested, quality, saving, shortSide, longSide);
         if (panel[0] % 3 != 0 || panel[1] % 3 != 0) return new PhoneDisplay(requested, quality, saving, shortSide, longSide);
         int[] inner = java.util.Arrays.equals(panel, DEFAULT_PANEL) ? DEFAULT_INNER : new int[]{0, 0};
-        return new PhoneDisplay(panel, inner, quality, saving);
+        // Two panels: 3 a point, whatever the choice (only --phone-display asks for another).
+        return new PhoneDisplay(panel, inner, inner[0] > 0 ? 3 : quality, saving);
     }
 
     /** The root's panel in pixels, from the identity the firmware's preparation wrote (kernel/identity.cpp). */
@@ -138,6 +141,9 @@ final class PhoneDisplay {
                 + "systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
         return cache.delete() || !cache.exists();
     }
+
+    /** Whether the choice of pixels a point applies: not to a root of two panels (of). */
+    boolean scalable() { return innerWidth == 0; }
 
     boolean standard() { return own ? scale == 3 : (width == 1170 && height == 2532); }
     String mode() { return width + "x" + height; }

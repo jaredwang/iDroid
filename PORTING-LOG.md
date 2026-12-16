@@ -130,6 +130,7 @@
   主屏、状态栏、小组件、灵动岛位置正常，触摸命中正确；App 端在 scale 变化时自动清 MobileGestalt 缓存，切换后直接正确。内屏用 `tools/panel.py fold flat` 模拟展开：出 1338×1902 的帧，横屏主屏与控制中心正常（真机展开尚未实测；左侧小组件列刚展开时只有标签，待确认是否只是首次重新渲染）。第三章第 4 条的 2624×3840 离屏在 @2 下按像素同比缩到约 4/9。
 
 - **更正（2026-12-16）：内屏不再缩到 @2**。内屏 1338×1902@2 时，UIKit 的 `_UIScreenTypeForScreen` 在已知屏幕表里找不到它（精确匹配要求像素与 scale 都一致，退而求其次的匹配也要求 scale 相同，iPhone 条目都是 3），屏幕类型为未知：状态栏按普通手机排在折痕右侧、主屏翻页与 App 内滑动全部失效、点按落到控制中心。现在 2× 只作用于外屏：**[kernel/iokit.cpp](kernel/iokit.cpp)** `panel_at()` 不再缩放内屏，注册表只改写 `/chosen` 与 `/product/display0`（`display1` 与 `dispsec` 的 canvas 保持原样）；**[PhoneDisplay.java](app/src/dev/idroid/panel/PhoneDisplay.java)** 内屏尺寸保持 2007×2853（gpu-host `--mode` 随之）。真机验证：2× 展开开机后内屏状态栏为侧边样式，主屏翻页、点开「天气」正常。代价是内屏没有 2× 的性能收益。
+- **更正（2026-12-16，续）：折叠屏外屏也不再缩到 @2**。外屏 932×1356@2 同样是 UIKit 不认识的屏幕：时间落在屏幕正上方压住图标（上游 #1555 记的“2× 状态栏不显示时间”），SpringBoard 把触摸转了 90°（内核收到的归一化坐标正确，左滑却被当成从顶部下拉，打开控制中心）。**[PhoneDisplay.java](app/src/dev/idroid/panel/PhoneDisplay.java)** `of()` 对有内屏的根（iPhone19,4）一律按 3× 处理，设置页隐藏“渲染质量”一行；手动 `--phone-display 932x1356@2` 仍可用于实验。真机验证（偏好仍为 2×）：折叠状态外屏时间在右上角，左右翻页、点开「设置」正常。
 
 ### 15. 2026-12-16：气压计、距离、环境光 HID 服务（AOP 环境传感器）
 - **[tools/fwprep/registry.go](tools/fwprep/registry.go)**：按 DeviceTree `aop/iop-aop-nub` 的 usage 新增 `pressure`（page 0x14 / usage 0x31）、`prox`（0xFF00 / 0x08）、`als`（无 usage，用 Apple vendor 0xFF00 / 0x04）三个 `IOHIDEventService`；`registryVersion` 7 → 8（iPad 2 → 3）。
