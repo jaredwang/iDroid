@@ -18,6 +18,7 @@ import java.nio.ByteOrder;
 final class PanelLink {
     private static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
+    private static final int PANEL_SHAPE = 0x53504449;  // 'IDPS': before IDPW from a foldable's server
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
@@ -63,6 +64,7 @@ final class PanelLink {
          * turns to the right that make its picture upright.
          */
         default void onPanel(int width, int height, int turns) {}
+        void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
@@ -374,16 +376,29 @@ final class PanelLink {
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
+                int power = -1, rate = -1, percent = -1, shape = 0;
                 while (running) {
                     in.readFully(header);
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        if (c != 0) {
-                            listener.onPanel(c & 0x3fff, c >>> 14 & 0x3fff, c >>> 28 & 3);
-                            onMainPanel((c >>> 30 & 1) == 0);
+                        if (a != power || b != rate) {
+                            power = a;
+                            rate = b;
+                            listener.onPower(this, a != 0, b);
+                            if (shape != 0) onMainPanel((shape >>> 30 & 1) == 0);
                         }
-                        listener.onPower(this, a != 0, b);
+                        int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
+                        if (level != percent) {
+                            percent = level;
+                            listener.onBrightness(this, level);
+                        }
+                    } else if (magic == PANEL_SHAPE) {
+                        if (a != 0 && a != shape) {
+                            shape = a;
+                            listener.onPanel(a & 0x3fff, a >>> 14 & 0x3fff, a >>> 28 & 3);
+                            onMainPanel((a >>> 30 & 1) == 0);
+                        }
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {

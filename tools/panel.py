@@ -35,6 +35,7 @@ FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
 FOLD = 0x44464449
 WHEEL = 0x52434449
 SENSOR_RATE = 0x52534449
+PANEL_SHAPE = 0x53504449  # 'IDPS': a foldable's panel (kernel/hostlink.h)
 AUDIO = 0x55414449
 
 
@@ -50,9 +51,9 @@ def recv_exact(s, n):
 
 def read_message(s):
     """('frame', (w, h, seq, rgba)) or ('power', on). Motion sensor rates (this has no
-    sensors to send samples of) are passed over."""
+    sensors to send samples of) and a foldable's panel shape are passed over."""
     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
-    while magic == SENSOR_RATE:
+    while magic in (SENSOR_RATE, PANEL_SHAPE):
         magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
     if magic == POWER:
         return "power", bool(a)

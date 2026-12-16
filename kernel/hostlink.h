@@ -11,13 +11,15 @@
 // Server to client, 16-byte headers:
 //   a frame: u32 'IDFB', u32 width, u32 height, u32 sequence, then width * height * 4
 //     bytes of RGBA (sent when the picture is not the one sent last);
-//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 the panel's shape (off: the screen is dark
+//   the panel's power: u32 'IDPW', u32 on, u32 refresh rate, u32 slider + 1
+//     (0: unavailable, otherwise 1..65537. Off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
-//     is what the client's screen should refresh at: 0 from a server that does not say; the
-//     shape is of the panel iOS shows itself on now, one of a foldable's two: its width in
-//     bits 0-13, its height in bits 14-27, and in bits 28-29 how many quarter turns to the
-//     right make its picture upright, bit 30 set where it is not the phone's main panel (a
-//     foldable's inner one); 0 from a server that does not say);
+//     is what the client's screen should refresh at: 0 from a server that does not say);
+//   a foldable's panel: u32 'IDPS', u32 the shape of the panel iOS shows itself on now, one
+//     of a foldable's two: its width in bits 0-13, its height in bits 14-27, in bits 28-29
+//     how many quarter turns to the right make its picture upright, bit 30 set where it is
+//     not the phone's main panel (a foldable's inner one); u32 0, u32 0. Sent before the
+//     power message when it changes, never by a server with one panel;
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
 //     4 device motion, 5 orientation, 6 barometer, 7 proximity, 8 ambient light), u32
 //     microseconds between the samples iOS wants of it, 0: none (sensor off), u32 0. A sensor
@@ -193,6 +195,7 @@ struct TorchSession {
 
 // The panel is switched on or off (it starts on).
 void power(bool on);
+void brightness(uint32_t slider);
 
 // The panel iOS shows itself on: its size, the quarter turns to the right that make its
 // picture upright, and whether it is another than the main one (a foldable's inner one).
