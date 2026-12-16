@@ -36,7 +36,7 @@ final class PanelLink {
     private static final int STYLUS = 0x4E504449;         // 'IDPN'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
-    static final int FOLD_LIVE = 1, FOLD_MOVING = 2;
+    static final int FOLD_LIVE = 1, FOLD_MOVING = 2, FOLD_REPLAY = 4;
     static final int STYLUS_HOVER_ENTER = 0, STYLUS_HOVER_MOVE = 1, STYLUS_HOVER_EXIT = 2,
             STYLUS_DOWN = 3, STYLUS_MOVE = 4, STYLUS_UP = 5, STYLUS_CANCEL = 6;
     static final int STYLUS_FLAG_IN_RANGE = 1, STYLUS_FLAG_TOUCH = 2,
@@ -245,6 +245,29 @@ final class PanelLink {
         else sendSensor(nanos, pkt);
     }
 
+    private volatile boolean onMainPanel = true;
+    private long lastReplay = Long.MIN_VALUE / 2;
+    private final android.os.Handler replayHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /**
+     * iOS shows itself on its main panel (a foldable's outer one) or not. SpringBoard changes
+     * displays only as it sees the hinge move: one that came up after the phone was opened
+     * (at boot) stays on the outer panel of an open phone. Then the kernel shows it the phone
+     * opening again (kernel/hostlink.h's FOLD_REPLAY), once it has settled there, and not
+     * again for a while should it keep to that panel.
+     */
+    private void onMainPanel(boolean main) {
+        onMainPanel = main;
+        if (!main || posture <= 0) return;
+        replayHandler.postDelayed(() -> {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (!running || !onMainPanel || posture <= 0 || now - lastReplay < 10_000) return;
+            lastReplay = now;
+            sendInput(false, 0, packet(FOLD).putInt(posture).putFloat(angle).putFloat(0f)
+                    .putInt((foldFlags & ~FOLD_MOVING) | FOLD_REPLAY));
+        }, 500);
+    }
+
     private void sayFold() {
         if (posture >= 0) send(packet(FOLD).putInt(posture).putFloat(angle).putFloat(0f).putInt(foldFlags));
     }
@@ -356,8 +379,10 @@ final class PanelLink {
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        if (c != 0)
+                        if (c != 0) {
                             listener.onPanel(c & 0x3fff, c >>> 14 & 0x3fff, c >>> 28 & 3);
+                            onMainPanel((c >>> 30 & 1) == 0);
+                        }
                         listener.onPower(this, a != 0, b);
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);

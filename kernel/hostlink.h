@@ -16,7 +16,8 @@
 //     is what the client's screen should refresh at: 0 from a server that does not say; the
 //     shape is of the panel iOS shows itself on now, one of a foldable's two: its width in
 //     bits 0-13, its height in bits 14-27, and in bits 28-29 how many quarter turns to the
-//     right make its picture upright; 0 from a server that does not say);
+//     right make its picture upright, bit 30 set where it is not the phone's main panel (a
+//     foldable's inner one); 0 from a server that does not say);
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
 //     4 device motion, 5 orientation, 6 barometer, 7 proximity, 8 ambient light), u32
 //     microseconds between the samples iOS wants of it, 0: none (sensor off), u32 0. A sensor
@@ -126,6 +127,10 @@ inline constexpr int kSensors = 8;
 // Flags in 'IDFD' (Input::b for kFold).
 inline constexpr uint32_t kFoldLive = 1u << 0;    // live hinge sensor sample (vs discrete screen switch)
 inline constexpr uint32_t kFoldMoving = 1u << 1;  // hinge is currently moving (expect follow-up or settle)
+// The phone is open but iOS shows itself on its main panel: SpringBoard changes displays only
+// as it sees the hinge move, and one that came up after the phone opened (at boot) never saw
+// it. The kernel shows it the phone opening again (iokit's fold_from_host).
+inline constexpr uint32_t kFoldReplay = 1u << 2;
 
 struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kPointer, kFold } kind;
@@ -189,9 +194,9 @@ struct TorchSession {
 // The panel is switched on or off (it starts on).
 void power(bool on);
 
-// The panel iOS shows itself on: its size, and the quarter turns to the right that make its
-// picture upright.
-void panel_shape(uint32_t width, uint32_t height, uint32_t turns);
+// The panel iOS shows itself on: its size, the quarter turns to the right that make its
+// picture upright, and whether it is another than the main one (a foldable's inner one).
+void panel_shape(uint32_t width, uint32_t height, uint32_t turns, bool other = false);
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);

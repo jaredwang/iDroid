@@ -1844,7 +1844,7 @@ void* show_swaps(void*) {
           const int prev = g_active_panel.exchange(swap.panel, std::memory_order_acq_rel);
           if (prev != swap.panel) {
             hostlink::panel_shape(panel_at(swap.panel).width, panel_at(swap.panel).height,
-                                  panel_at(swap.panel).turns);
+                                  panel_at(swap.panel).turns, swap.panel != 0);
             for (const SwapEvent& e : shown[prev]) gpu::event_signal(e.name, e.value);
             shown[prev].clear();
           }
@@ -1907,7 +1907,7 @@ void pick_panel() {
   else if (panel_on(wanted)) now = wanted;
   else if (panel_on(other)) now = other;
   if (g_active_panel.exchange(now) == now) return;
-  hostlink::panel_shape(panel_at(now).width, panel_at(now).height, panel_at(now).turns);
+  hostlink::panel_shape(panel_at(now).width, panel_at(now).height, panel_at(now).turns, now != 0);
   std::lock_guard<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) return;
   Swap again;
@@ -2647,6 +2647,27 @@ void fold_from_host(uint32_t posture, float angle, float velocity, uint32_t flag
   const float vel = std::isfinite(velocity) ? std::clamp(velocity, -720.f, 720.f) : 0.f;
   const bool live = (flags & hostlink::kFoldLive) != 0;
   const bool moving = (flags & hostlink::kFoldMoving) != 0;
+  if (flags & hostlink::kFoldReplay) {
+    // The host's phone is open, and iOS shows itself on the main panel: SpringBoard, which
+    // changes displays as it sees the hinge move and not on where it is, came up after the
+    // phone opened. It sees the phone opened from closed, as a hand does.
+    HidService* hinge = hid_service_for(kUsagePageSensor, kUsageHinge);
+    if (posture == 0 || !hinge || !hinge->notify_port || g_fold.sweeps || g_fold.moving) return;
+    pthread_t thread;
+    if (create_host_thread(&thread, nullptr, hinge_sweep, nullptr) != 0) return;
+    pthread_detach(thread);
+    ILOG(kMissing, "fold: replay opening to posture %u angle %.1f", posture, static_cast<double>(angle));
+    sync_panel_orientation(1, time_ns, false);
+    g_fold.sweeps = true;
+    g_fold.to_posture = posture;
+    g_fold.to_angle = angle;
+    g_fold.to_moving = false;
+    g_fold.angle = 0.f;
+    g_fold.velocity = 0.f;
+    pose_changes(0, time_ns);
+    fold_report(*hinge, time_ns);
+    return;
+  }
   if (g_fold.to_posture == posture && g_fold.to_angle == angle && !(g_fold.moving && !moving) &&
       !g_fold.sweeps)
     return;
@@ -3964,8 +3985,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         hostlink::set_input_sink(input_from_host);
         {
-          const Panel& shown = panel_at(g_active_panel.load());
-          hostlink::panel_shape(shown.width, shown.height, shown.turns);
+          const int which = g_active_panel.load();
+          const Panel& shown = panel_at(which);
+          hostlink::panel_shape(shown.width, shown.height, shown.turns, which != 0);
         }
         hostlink::start();
       }

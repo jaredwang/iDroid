@@ -1444,9 +1444,9 @@ void torch_after_fork(bool child) {
 
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
 
-void panel_shape(uint32_t width, uint32_t height, uint32_t turns) {
+void panel_shape(uint32_t width, uint32_t height, uint32_t turns, bool other) {
   pthread_mutex_lock(&g_lock);
-  g_shape = width | height << 14 | turns << 28;
+  g_shape = width | height << 14 | turns << 28 | (other ? 1u << 30 : 0u);
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
 }
