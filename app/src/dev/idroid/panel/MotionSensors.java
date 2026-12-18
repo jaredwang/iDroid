@@ -327,8 +327,23 @@ final class MotionSensors implements SensorEventListener {
         link.sensor(0, ORIENTATION, effectiveOrientation(), 0, 1);
     }
 
+    /** Seeds only the kernel's raw host orientation ahead of a fold report on connect. */
+    synchronized void seedHostOnly() {
+        link.sensor(0, ORIENTATION, displayOrientation, 0, 2);
+    }
+
     /** Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3). */
     synchronized void setDisplayQuarterTurns(int q) {
+        setDisplayQuarterTurns(q, false);
+    }
+
+    /**
+     * Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3).
+     * When {@code seedOnly} is true (ahead of a foldable cover/inner panel transition), sends a
+     * host-only orientation seed (z=2) so ikernel updates g_host_upright_orientation without
+     * overwriting the outgoing panel's orientation or emitting a transient HID transition.
+     */
+    synchronized void setDisplayQuarterTurns(int q, boolean seedOnly) {
         int orient;
         switch (q & 3) {
             case 1:  orient = 3; break;  // LandscapeLeft (90 deg CCW)
@@ -340,7 +355,10 @@ final class MotionSensors implements SensorEventListener {
         // reading then can cancel the turn before iOS has laid out the app.
         if (orient == displayOrientation) return;
         displayOrientation = orient;
-        if (micros[ORIENTATION] != 0 && held != orient) {
+        if (seedOnly) {
+            held = orient;
+            link.sensor(0, ORIENTATION, orient, 0, 2);
+        } else if (micros[ORIENTATION] != 0 && held != orient) {
             held = orient;
             link.sensor(System.nanoTime(), ORIENTATION, orient, 0, 0);
         } else {

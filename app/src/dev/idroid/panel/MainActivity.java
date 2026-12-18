@@ -53,8 +53,8 @@ public final class MainActivity extends Activity {
     private PerformanceOverlay performance;
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
-    private android.database.ContentObserver foldableRotationObserver;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    private Boolean lastLargeScreen;
     private DisplayManager displayManager;
     private android.os.PowerManager powerManager;
     private Object thermalListener;
@@ -78,7 +78,7 @@ public final class MainActivity extends Activity {
                 int state = displayRotationState(d);
                 if (state == -1 || state != lastDisplayRotationState) {
                     lastDisplayRotationState = state;
-                    panel.syncRotation();
+                    syncFoldAndRotation();
                 }
             }
         }
@@ -347,6 +347,7 @@ public final class MainActivity extends Activity {
         mac = device == Device.MAC;
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         panel = new PanelView(this);
+        panel.onBeforeLayout(this::syncFoldIfScreenChanged);
         link = new PanelLink(panel, this, gamepad);
         panel.setLink(link);
         if (!watch && !mac) foldSensor = new FoldSensor(this, link);
@@ -355,7 +356,10 @@ public final class MainActivity extends Activity {
         } else if (watch) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } else if (isFoldable()) {
-            // Foldable dual panels (outer turns=0, inner turns=1) require SpringBoard's orientation lock to remain off.
+            // Foldable dual panels (outer turns=0, inner turns=1) require SpringBoard's orientation
+            // lock to remain off and the Activity to stay FULL_USER across cover/inner transitions:
+            // locking the cover screen to PORTRAIT causes WindowManager to letterbox the inner
+            // screen into portrait during unfold before the Activity can switch back to FULL_USER.
             syncRequestedOrientation();
         } else {
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
@@ -673,7 +677,9 @@ public final class MainActivity extends Activity {
 
     private boolean onLargeScreen() {
         // The screen's own size: the window may be a column of it.
-        android.view.Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
+        android.view.Display d = currentDisplay();
+        android.view.Display.Mode mode = d != null ? d.getMode() : null;
+        if (mode == null) return false;
         int side = Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight());
         return side * 160 >= LARGE_DP * getResources().getConfiguration().densityDpi;
     }
@@ -683,10 +689,40 @@ public final class MainActivity extends Activity {
      * foldable's inner one (or a tablet's), and iOS shows itself on its own inner one there.
      */
     private void sayFold() {
+        sayFold(onLargeScreen());
+    }
+
+    private void sayFold(boolean open) {
         if (watch || mac) return;
-        boolean open = onLargeScreen();
+        lastLargeScreen = open;
         if (foldSensor != null) foldSensor.setLargeScreen(open);
         else link.fold(open ? 2 : 0, open ? 180f : 0f);
+    }
+
+    /**
+     * Syncs host orientation and foldable posture together. Across a cover/inner screen switch,
+     * seeds the new host orientation before sending IDFD so ikernel applies the target panel's
+     * hardware mount rotation atomically without bouncing iOS through a transient orientation.
+     */
+    private void syncFoldAndRotation() {
+        if (panel == null || watch || mac) return;
+        boolean open = onLargeScreen();
+        boolean screenChanged = lastLargeScreen != null && lastLargeScreen != open;
+        panel.syncRotation(screenChanged);
+        sayFold(open);
+    }
+
+    /**
+     * Runs before PanelView lays out a resized surface so a foldable screen switch seeds host
+     * orientation and delivers IDFD before layoutScreen() can emit a standalone orientation event.
+     */
+    private void syncFoldIfScreenChanged() {
+        if (panel == null || watch || mac || !isFoldable()) return;
+        boolean open = onLargeScreen();
+        if (lastLargeScreen != null && lastLargeScreen != open) {
+            panel.seedQuarterTurns();
+            sayFold(open);
+        }
     }
 
     /** Draws into the display cutout so the iOS status bar renders edge-to-edge. */
@@ -887,18 +923,14 @@ public final class MainActivity extends Activity {
         if (orientationLock != null) {
             applyRequestedOrientation(orientationLock.currentRequestedOrientation());
         } else if (isFoldable()) {
-            boolean locked = android.provider.Settings.System.getInt(
-                    getContentResolver(), android.provider.Settings.System.ACCELEROMETER_ROTATION, 0) == 0;
-            applyRequestedOrientation(locked
-                    ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
+            applyRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER);
         }
     }
 
     private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
         // Large foldable inner screens can letterbox portrait-locked activities; let them fill.
-        if (onLargeScreen() && orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+        if ((isFoldable() || onLargeScreen()) && orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
             orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
@@ -957,8 +989,12 @@ public final class MainActivity extends Activity {
         if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
         if (panel != null) {
             syncRequestedOrientation();
-            if (!mac && !watch) panel.syncRotation();
-            sayFold();
+            if (!mac && !watch) {
+                lastDisplayRotationState = displayRotationState(currentDisplay());
+                syncFoldAndRotation();
+            } else {
+                sayFold();
+            }
             panel.onScreenChanged();
             applyImmersiveMode();
         }
@@ -1085,19 +1121,6 @@ public final class MainActivity extends Activity {
             orientationLock.start();
         } else if (isFoldable()) {
             syncRequestedOrientation();
-            if (foldableRotationObserver == null) {
-                android.net.Uri uri = android.provider.Settings.System.getUriFor(
-                        android.provider.Settings.System.ACCELEROMETER_ROTATION);
-                if (uri != null) {
-                    foldableRotationObserver = new android.database.ContentObserver(volumeHandler) {
-                        @Override
-                        public void onChange(boolean selfChange) {
-                            syncRequestedOrientation();
-                        }
-                    };
-                    getContentResolver().registerContentObserver(uri, false, foldableRotationObserver);
-                }
-            }
         }
         android.view.Display startDisplay = currentDisplay();
         lastDisplayRotationState = displayRotationState(startDisplay);
@@ -1407,10 +1430,6 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 29) unregisterThermalListener();
         lastDisplayRotationState = -1;
         if (orientationLock != null) orientationLock.stop();
-        if (foldableRotationObserver != null) {
-            getContentResolver().unregisterContentObserver(foldableRotationObserver);
-            foldableRotationObserver = null;
-        }
         if (camera != null) camera.pause();
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

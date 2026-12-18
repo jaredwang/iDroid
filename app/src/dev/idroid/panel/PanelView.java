@@ -117,6 +117,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean zooming;          // main thread: the gesture under way is the view's
     private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: the panel point between the fingers
     private Runnable onLayout;
+    private volatile Runnable onBeforeLayout;
     private final android.graphics.Path outline = new android.graphics.Path();  // guarded by lock
     /**
      * A watch seen from an angle (WatchCase turns it): the picture is drawn through this, and a
@@ -480,9 +481,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Recomputes orientation from Android's Display and syncs layer transform + guest HID orientation. */
     void syncRotation() {
+        syncRotation(false);
+    }
+
+    /**
+     * Recomputes orientation from Android's Display and syncs layer transform. When {@code seedOnly}
+     * is true, seeds host orientation in ikernel without emitting a standalone HID event so a
+     * following fold transition applies the target panel's mount rotation atomically.
+     */
+    void syncRotation(boolean seedOnly) {
         if (watch || mac) return;
         int w = getWidth(), h = getHeight();
-        int q = updateQuarterTurns(w, h);
+        int q = updateQuarterTurns(w, h, seedOnly);
         if (w > 0 && h > 0) {
             // Apply immediately for the current bounds (handles split-screen/PiP and 180-degree
             // flips where view dimensions stay unchanged). If Android still has a resize pending,
@@ -497,6 +507,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    /** Updates quarterTurns and seeds host orientation ahead of an immediate fold report. */
+    void seedQuarterTurns() {
+        if (watch || mac) return;
+        updateQuarterTurns(getWidth(), getHeight(), true);
+    }
+
+    /** Called on the main thread right before a surface resize lays out the panel. */
+    void onBeforeLayout(Runnable r) {
+        onBeforeLayout = r;
+    }
+
     // Large displays can ignore the activity orientation request. Keep frames, touch
     // coordinates and sensor reports in the same orientation even in a wide window.
     void setPortraitLocked(boolean locked) {
@@ -507,6 +528,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private int updateQuarterTurns(int width, int height) {
+        return updateQuarterTurns(width, height, false);
+    }
+
+    private int updateQuarterTurns(int width, int height, boolean seedOnly) {
         int q = 0;
         if (!watch && !mac && !portraitLocked) {
             Display d = getDisplay();
@@ -532,7 +557,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             guestQ = guestQuarterTurns();
             target = link;
         }
-        if (target != null) target.setDisplayQuarterTurns(guestQ);
+        if (target != null) target.setDisplayQuarterTurns(guestQ, seedOnly);
         return q;
     }
 
@@ -630,7 +655,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (!hasExternal) {
             int w = getWidth(), h = getHeight();
-            if (w > 0 && h > 0) layoutScreen(w, h);
+            if (w > 0 && h > 0) {
+                Runnable before = onBeforeLayout;
+                if (before != null) before.run();
+                layoutScreen(w, h);
+            }
             DisplayLink.surface(this, holder.getSurface());
             syncCursorLayer();
             placeLayer();
@@ -648,7 +677,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             surfaceCleared = false;
             if (hasExternal) trackpadDrawn = false;
         }
-        if (!hasExternal) layoutScreen(width, height);
+        if (!hasExternal) {
+            Runnable before = onBeforeLayout;
+            if (before != null) before.run();
+            layoutScreen(width, height);
+        }
         // A foldable's other screen is a new surface, of its own refresh modes: ask again.
         if (requestedHz > 0) applyRateNow();
         draw();

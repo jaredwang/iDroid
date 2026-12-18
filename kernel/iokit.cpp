@@ -4920,10 +4920,15 @@ void input_from_host(const hostlink::Input& in) {
         const uint32_t raw_orient = static_cast<uint32_t>(in.x);
         const bool synthetic = in.y != 0.f;
         const bool seed_only = in.z != 0.f;
+        // z == 2 seeds the host orientation ahead of an incoming fold transition so
+        // sync_panel_orientation() computes the new panel's guest orientation atomically
+        // without first overwriting g_buttons->orientation for the outgoing panel.
+        const bool host_seed_only = in.z >= 1.5f;
         if (!synthetic && raw_orient >= 1 && raw_orient <= 6) {
           g_host_orientation = raw_orient;
           if (raw_orient <= 4) g_host_upright_orientation = raw_orient;
         }
+        if (host_seed_only) return;
         const int wanted = g_fold.to_posture.load() != 0 ? 1 : 0;
         g_orient_panel = wanted;
         const uint32_t orient = synthetic ? raw_orient : rotate_orientation(raw_orient, panel_at(wanted).turns);

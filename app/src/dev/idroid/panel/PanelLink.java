@@ -197,10 +197,18 @@ final class PanelLink {
 
     /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
     void setDisplayQuarterTurns(int quarterTurns) {
+        setDisplayQuarterTurns(quarterTurns, false);
+    }
+
+    /**
+     * Syncs iOS's device orientation sensor with Android's display rotation (0..3). When
+     * {@code seedOnly} is true, sends a host-only seed ahead of a foldable panel switch.
+     */
+    void setDisplayQuarterTurns(int quarterTurns, boolean seedOnly) {
         displayQuarterTurns = quarterTurns & 3;
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
-        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns, seedOnly);
     }
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
@@ -486,10 +494,11 @@ final class PanelLink {
                     output = out;
                     // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                     if (DisplayLink.LOADED) packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0);
-                    sayFold();
                     packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
                 }
                 sendRinger();
+                sensors.seedHostOnly();
+                sayFold();
                 sensors.seedHostOrientation();
                 keyboard.connected();
                 gamepad.connected(this);
