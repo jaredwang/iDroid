@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Fri, 18 Dec 2026 22:26:59 +0800
+Subject: [PATCH] Zero heap textures backed by their own allocations
+
+Heap textures routed to Source::HeapOwn (including Mali dedicated render
+targets) allocate their own Bind::Pooled images outside the heap's memory,
+so they must clear to zero in their move home just like Source::Plain
+textures (main image and second plane) instead of leaving newly allocated
+or recycled driver memory and AFBC headers uninitialized.
+
+Upstream-Status: Pending
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 49afb2b7fb5c6a719bd0351e3f030e057046bdb8..87b730a0b4082bb4d3a45d9c0a546537bd065b66 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2412,7 +2412,7 @@ impl Device {
+                     }
+                     _ => Bind::Pooled,
+                 };
+-                let zeroed = matches!(source, Source::Plain);
++                let zeroed = zeroed_on_home(&source);
+                 Some(second_plane(core, &d, &shape, &second, bind, zeroed)?)
+             }
+             None => None,
+@@ -2463,9 +2463,9 @@ impl Device {
+             }
+         };
+         let (mut named, mut first, mut home) = (named, first, home);
+-        // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
+-        // memory or over a buffer's bytes.
+-        let placed = matches!(source, Source::Plain);
++        // A texture the runtime places in its own memory reads zero until written ([`Zero`]): not
++        // one in a heap's memory or over a buffer's bytes.
++        let placed = zeroed_on_home(&source);
+         // Over an import in place, the import's buffer and the image's offset in it, and, for an
+         // explicit `DRM_FORMAT_MOD_LINEAR` image, the bytes from there its move home acquires.
+         let mut acquired = None;
+@@ -5990,6 +5990,12 @@ enum Source<'a> {
+     Over(&'a Buffer, u64, u64, Unplaced),
+ }
+ 
++/// Whether a texture made from `source` takes memory of the runtime's own (not a heap's or
++/// buffer's bytes) and therefore clears to zero in its move home ([`Zero`]).
++fn zeroed_on_home(source: &Source<'_>) -> bool {
++    matches!(source, Source::Plain | Source::HeapOwn(..))
++}
++
+ /// What [`Device::texture`] does with a texture over a buffer that it would not make in place.
+ #[derive(Clone, Copy)]
+ enum Unplaced {

@@ -96,3 +96,4 @@ Runtime-keep-split-fetches-in-pass-across-disjoint-d.patch
 Runtime-honour-scissor-bounds-for-final-scratch-disc.patch
 A-heap-texture-that-needs-an-allocation-of-its-own-g.patch
 Textures-and-samplers-bound-at-program-scope-are-par.patch
+Zero-heap-textures-backed-by-their-own-allocations.patch
