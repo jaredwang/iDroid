@@ -36,6 +36,8 @@ FOLD = 0x44464449
 WHEEL = 0x52434449
 SENSOR_RATE = 0x52534449
 PANEL_SHAPE = 0x53504449  # 'IDPS': a foldable's panel (kernel/hostlink.h)
+KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR = 0x4C4B4449, 0x4C474449, 0x56474449
+GAMEPAD_COLOR, GAMEPAD_ENABLE = 0x43474449, 0x45474449
 AUDIO = 0x55414449
 
 
@@ -50,10 +52,9 @@ def recv_exact(s, n):
 
 
 def read_message(s):
-    """('frame', (w, h, seq, rgba)) or ('power', on). Motion sensor rates (this has no
-    sensors to send samples of) and a foldable's panel shape are passed over."""
+    """Read frames and power, skipping peripheral requests and foldable panel shape."""
     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
-    while magic in (SENSOR_RATE, PANEL_SHAPE):
+    while magic in (SENSOR_RATE, PANEL_SHAPE, KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR, GAMEPAD_COLOR, GAMEPAD_ENABLE):
         magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
     if magic == POWER:
         return "power", bool(a)
@@ -147,13 +148,14 @@ def listen(path, seconds):
     if magic != AUDIO:
         sys.exit("not the audio link")
     frame = channels * bits // 8
+    total = int(seconds * rate) * frame
     start = time.time()
     s.settimeout(0.1)
     out = bytearray()
     pending = b""
     heard = 0
     last = None  # when samples last arrived
-    while True:
+    while len(out) < total:
         try:
             chunk = s.recv(1 << 16)
             if not chunk:
@@ -165,18 +167,17 @@ def listen(path, seconds):
             # Sound after a pause starts where the clock says; sound that goes on follows
             # what came before it, however unevenly it arrives.
             if last is None or elapsed - last > 0.3:
-                gap = int(elapsed * rate) * frame - len(out)
+                gap = min(total, int(elapsed * rate) * frame) - len(out)
                 if gap > 0:
                     out += bytes(gap)
             last = elapsed
             pending += chunk
-            whole = len(pending) - len(pending) % frame
+            whole = min(len(pending) - len(pending) % frame, total - len(out))
             out += pending[:whole]
             heard += whole
             pending = pending[whole:]
         if elapsed >= seconds:
             break
-    total = int(seconds * rate) * frame
     out += bytes(max(0, total - len(out)))
     with wave.open(path, "wb") as w:
         w.setnchannels(channels)
