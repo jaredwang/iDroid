@@ -573,7 +573,7 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// On the OLED phone the same interface is a virtual control, not a claim
 	// about the physical panel. Without it CoreBrightness ignores slider changes.
 	if node := find(tree, "backlight"); node != nil && (lcd(dt) || strings.HasPrefix(cstr(m), "iPhone")) {
-		node.children = append(node.children, backlightService(node, id))
+		node.children = append(node.children, backlightService(node, find(tree, "brightness-primary"), id))
 	}
 	// The platform expert is named after the board and carries the device tree root's model
 	// and compatible; a tree without them is taken for the phone's.
@@ -642,15 +642,19 @@ func lcd(dt *dtNode) bool {
 // driver says the range of its brightness and its panel's calibration, which a real one
 // reads from the panel; here it is the product's own range, which the tree has (16.16
 // fixed-point nits). The slider position travels on the panel link.
-func backlightService(node *regNode, id *ids) *regNode {
-	fixed := func(name string) uint64 {
-		if v, _ := node.props.get(name); v != nil {
+func backlightService(node, primary *regNode, id *ids) *regNode {
+	fixedOf := func(n *regNode, name string) uint64 {
+		if n == nil {
+			return 0
+		}
+		if v, _ := n.props.get(name); v != nil {
 			if d, ok := v.(vData); ok && len(d) == 4 {
 				return uint64(binary.LittleEndian.Uint32(d))
 			}
 		}
 		return 0
 	}
+	fixed := func(name string) uint64 { return fixedOf(node, name) }
 	most, mid, least := fixed("LmaxProduct"), fixed("LmidProduct"), fixed("LminProduct")
 	level := func(min, max, v uint64) vDict {
 		return vDict{{"min", vNum(min)}, {"max", vNum(max)}, {"value", vNum(v)}}
@@ -663,7 +667,34 @@ func backlightService(node *regNode, id *ids) *regNode {
 			{"BrightnessMicroAmps", level(0, milli(fixed("calibratedMaxCurrent")), milli(fixed("calibratedMidCurrent")))}}},
 		{"backlight-calibration-parameters", vDict{{"lMaxProduct", vNum(most)}, {"lMidProduct", vNum(mid)},
 			{"lMinProduct", vNum(least)}, {"lMaxPanel", vNum(most)}, {"lMidPanel", vNum(mid)},
-			{"lMinPanel", vNum(least)}, {"milliAmps2NitsScaleFactor", vNum(1 << 16)}}}}, id)
+			{"lMinPanel", vNum(least)}, {"milliAmps2NitsScaleFactor", vNum(1 << 16)}}},
+		{"backlight-marketing-table", vData(marketingTable(least, most, fixedOf(primary, "user-accessible-max-nits")))}}, id)
+}
+
+// marketingTable is the slider's nits, 16.16 fixed point from the bottom of the slider to its
+// top, as a backlight driver has it. Without it BrightnessControl makes its own mapping, a
+// pair of tables, which CoreBrightness (copyMarketingTable) takes for one and reads each
+// table as a number: backboardd ended on "-[__NSFrozenArrayM floatValue]". The range is the
+// backlight node's; where it has none (a DCP panel's tree, V68's), up to the brightness
+// node's user-accessible-max-nits.
+func marketingTable(least, most, accessible uint64) []byte {
+	if most == 0 {
+		most = accessible
+	}
+	if least == 0 || least >= most {
+		least = 2 << 16
+	}
+	if most <= least {
+		most = 500 << 16
+	}
+	const n = 17
+	var b []byte
+	for i := 0; i < n; i++ {
+		t := float64(i) / (n - 1)
+		v := float64(least) + float64(most-least)*t*t
+		b = binary.LittleEndian.AppendUint32(b, uint32(v))
+	}
+	return b
 }
 
 func batteryService(id *ids) *regNode {
@@ -920,7 +951,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "13\n"
+const registryVersion = "13-marketing-table\n" // 13, then the backlight's marketing table (iPhone19,4)
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from

@@ -229,7 +229,7 @@ func addBacklightControl(v value, next *ids) {
 		}
 		props, _ := node.get("props")
 		if d, ok := props.(vDict); ok {
-			service := backlightService(&regNode{props: d}, next)
+			service := backlightService(&regNode{props: d}, nil, next)
 			node.set("children", append(children, nodeValue(service)))
 		}
 		return
