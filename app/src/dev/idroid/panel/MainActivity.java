@@ -74,6 +74,7 @@ public final class MainActivity extends Activity {
             android.view.Display d = currentDisplay();
             if (d != null && d.getDisplayId() != displayId) return;
             syncDisplayRefreshRate(d);
+            panel.onScreenChanged();
             if (!mac && !watch) {
                 int state = displayRotationState(d);
                 if (state == -1 || state != lastDisplayRotationState) {
@@ -995,6 +996,7 @@ public final class MainActivity extends Activity {
             } else {
                 sayFold();
             }
+            syncDisplayRefreshRate();
             panel.onScreenChanged();
             applyImmersiveMode();
         }
@@ -1032,6 +1034,7 @@ public final class MainActivity extends Activity {
         refreshPowerState();
         syncMacDisplay();
         syncDisplayRefreshRate();
+        if (panel != null) panel.onScreenChanged();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();

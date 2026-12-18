@@ -72,9 +72,11 @@ namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
   static unsigned used;
-  static uint32_t frame_info_queue[0x4000 / sizeof(uint32_t)];
-  if (size == sizeof frame_info_queue) {
-    *addr = reinterpret_cast<uint64_t>(frame_info_queue);
+  static uint32_t frame_info_queues[2][0x4000 / sizeof(uint32_t)];
+  static unsigned frame_info_used;
+  if (size == sizeof frame_info_queues[0]) {
+    if (frame_info_used == 2) return 1;
+    *addr = reinterpret_cast<uint64_t>(frame_info_queues[frame_info_used++]);
     return 0;
   }
   if (size != sizeof queues[0] || used == 2) return 1;
@@ -1796,6 +1798,15 @@ int main() {
       {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val fb2 = Val::dictOf({
+      {"name", Val("dispsec")},
+      {"class", Val("IOMobileFramebufferShim")},
+      {"chain", Val::arrOf({Val("IOMobileFramebufferShim"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(14)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({{"iDroidPanel", Val(1)}})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -1803,7 +1814,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, fb2})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -2460,6 +2471,110 @@ int main() {
     const uint32_t last_ids[5] = {28, 7, 0, 0, 0};
     expect("frame info: a swap after it is off", sendSwap(last_ids, zero_dst, 1, 1), 0);
     expect("frame info: nothing told once off", report() ? 1 : 0, 0);
+
+    // Dual-panel isolation (foldable disp0 + dispsec): each panel gets its own queue, port,
+    // mask, and enable state; disabling disp0 on unfold must not stop dispsec's reports, and
+    // host-shown swaps route back to the panel that issued them.
+    std::string matchDispsec;
+    putCStr(matchDispsec, "<dict><key>IONameMatch</key><string>dispsec</string></dict>");
+    const uint64_t fb2_node = ask_port(2873, mig::Kobj::kIoObject, 0, matchDispsec);
+    auto fb2_opened = hid_request(2862, mig::Kobj::kIoObject, fb2_node, 0);
+    uint64_t fb2_conn = 0;
+    expect("frame info: open secondary panel dispsec",
+           (fb2_node != ~0ull && !fb2_opened.ret && fb2_opened.ports.size() == 1 &&
+            ipc::kobject_of(fb2_opened.ports[0], &fb2_conn) != mig::Kobj::kNone) ? 0 : 1,
+           0);
+    auto fb2Method = [&](uint32_t sel, std::initializer_list<uint64_t> in, uint32_t scalar_out, uint32_t inband_out) {
+      std::string req;
+      put32(req, sel);
+      put32(req, static_cast<uint32_t>(in.size()));
+      for (uint64_t v : in) put64(req, v);
+      put32(req, 0);
+      put64(req, 0);
+      put64(req, 0);
+      put32(req, inband_out);
+      put32(req, scalar_out);
+      put64(req, 0);
+      put64(req, 0);
+      return ask(2865, static_cast<uint32_t>(fb2_conn), req, nullptr, mig::Kobj::kIoConnect);
+    };
+    auto sendSwapOn = [&](uint64_t conn_id, const uint32_t ids[5], uint64_t requested) {
+      std::string inband(0x2d0, '\0');
+      memcpy(inband.data(), &requested, 8);
+      memcpy(inband.data() + 0x98, ids, 5 * sizeof(uint32_t));
+      uint32_t mask = 1;
+      memcpy(inband.data() + 0x14c, &mask, 4);
+      std::string req;
+      put32(req, 5);
+      put32(req, 0);
+      put32(req, static_cast<uint32_t>(inband.size()));
+      req.append(inband);
+      put64(req, 0);
+      put64(req, 0);
+      put32(req, 0);
+      put32(req, 0);
+      put64(req, 0);
+      put64(req, 0);
+      return ask(2865, static_cast<uint32_t>(conn_id), req, nullptr, mig::Kobj::kIoConnect);
+    };
+    auto port2 = hid_request(2818, mig::Kobj::kIoConnect, fb2_conn, 3);
+    auto mapped2 = hid_request(2863, mig::Kobj::kIoConnect, fb2_conn, 3);
+    uint64_t addr2 = 0, size2 = 0;
+    if (mapped2.payload.size() >= 16) {
+      memcpy(&addr2, mapped2.payload.data(), 8);
+      memcpy(&size2, mapped2.payload.data() + 8, 8);
+    }
+    expect("frame info: dispsec has its own queue",
+           port2.ret == 0 && mapped2.ret == 0 && addr2 && addr2 != addr && size2 == 0x4000 ? 1 : 0, 1);
+    const uint32_t* queue2 = reinterpret_cast<const uint32_t*>(addr2);
+    if (!queue2) return 1;
+    uint32_t read_to2 = queue2[2];
+    std::vector<uint64_t> words2;
+    auto report2 = [&]() {
+      words2.clear();
+      if (queue2[2] == read_to2) return false;
+      uint32_t bytes = 0;
+      const uint8_t* entry = reinterpret_cast<const uint8_t*>(queue2 + 3) + read_to2;
+      memcpy(&bytes, entry, 4);
+      words2.assign(bytes / 8, 0);
+      memcpy(words2.data(), entry + 4, bytes);
+      read_to2 += 4 + bytes;
+      return true;
+    };
+    const int threads_before_fb2 = g_thread_spawns;
+    expect("frame info: disp0 back on", fbMethod(72, {1, 0, 3, 0}, 0, 0), 0);
+    expect("frame info: dispsec mask", fb2Method(73, {3, 3}, 0, 0), 0);
+    expect("frame info: dispsec on", fb2Method(72, {1, 0, 3, 0}, 0, 0), 0);
+    expect("frame info: one carrier thread shared across panels", g_thread_spawns, threads_before_fb2);
+    // Turning disp0 off (unfold) must leave dispsec enabled.
+    expect("frame info: disp0 off during unfold", fbMethod(72, {0, 0, 3, 0}, 0, 0), 0);
+    const uint32_t sec_ids[5] = {90, 7, 0, 0, 0};
+    commpage::now = last + 10 * interval;
+    expect("frame info: dispsec swap while disp0 is off", sendSwapOn(fb2_conn, sec_ids, last + 11 * interval), 0);
+    expect("frame info: dispsec gets its unseen swap report",
+           report2() && words2.size() == 4 && words2[1] == 90 && words2[3] == last + 11 * interval ? 1 : 0, 1);
+    expect("frame info: disp0 queue stays quiet", report() ? 1 : 0, 0);
+    // Host-shown swap 90 routes to dispsec even while active panel is still 0.
+    gpu::shown_swaps = {{90, 0, 0}};
+    commpage::now = last + 12 * interval;
+    carry(nullptr);
+    expect("frame info: carry routes dispsec swap to dispsec queue",
+           report2() && words2.size() == 4 && words2[1] == 90 && words2[3] == last + 11 * interval ? 1 : 0, 1);
+    expect("frame info: disp0 queue still quiet after dispsec carry", report() ? 1 : 0, 0);
+    // Re-enable disp0 and confirm both panels receive only their own swaps.
+    expect("frame info: disp0 re-enabled", fbMethod(72, {1, 0, 3, 0}, 0, 0), 0);
+    const uint32_t pri_ids[5] = {91, 7, 0, 0, 0};
+    expect("frame info: disp0 swap recorded", sendSwapOn(fb_conn, pri_ids, last + 13 * interval), 0);
+    expect("frame info: disp0 sync report delivered to disp0", report() && words.size() == 4 && words[1] == 91 ? 1 : 0, 1);
+    expect("frame info: dispsec did not get disp0 swap", report2() ? 1 : 0, 0);
+    gpu::shown_swaps = {{91, 0, 0}, {90, 0, 0}};
+    commpage::now = last + 14 * interval;
+    carry(nullptr);
+    expect("frame info: carry routes swap 91 to disp0", report() && words.size() == 4 && words[1] == 91 ? 1 : 0, 1);
+    expect("frame info: carry routes swap 90 to dispsec", report2() && words2.size() == 4 && words2[1] == 90 ? 1 : 0, 1);
+    expect("frame info: disp0 off cleanup", fbMethod(72, {0, 0, 3, 0}, 0, 0), 0);
+    expect("frame info: dispsec off cleanup", fb2Method(72, {0, 0, 3, 0}, 0, 0), 0);
+
     gpu::hosted = false;
     commpage::now = 0;
   }
