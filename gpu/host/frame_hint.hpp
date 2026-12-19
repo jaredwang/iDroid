@@ -114,6 +114,16 @@ class FrameHint {
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
   using PreferredRate = int64_t (*)(void* manager);
+  using CreateWorkDuration = void* (*)();
+  using ReleaseWorkDuration = void (*)(void* duration);
+  using SetWorkDurationNanos = void (*)(void* duration, int64_t nanos);
+  using ReportActual2 = int (*)(void* session, void* duration);
+  using CreateSessionConfig = void* (*)();
+  using ReleaseSessionConfig = void (*)(void* config);
+  using SetConfigTids = void (*)(void* config, const pid_t* tids, size_t size);
+  using SetConfigTarget = void (*)(void* config, int64_t target_ns);
+  using SetConfigGraphicsPipeline = void (*)(void* config, bool graphics_pipeline);
+  using CreateSessionUsingConfig = int (*)(void* manager, void* config, void** session_out);
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
@@ -241,6 +251,22 @@ class FrameHint {
     MaxThreads max_threads = nullptr;
     NotifyWorkloadIncrease notify_workload_increase = nullptr;
     PreferredRate preferred_rate = nullptr;  // negative where the power HAL has no sessions
+    // API 35+: structured CPU/GPU work duration reporting.
+    ReportActual2 report2 = nullptr;
+    CreateWorkDuration work_duration_create = nullptr;
+    ReleaseWorkDuration work_duration_release = nullptr;
+    SetWorkDurationNanos work_duration_set_start = nullptr;
+    SetWorkDurationNanos work_duration_set_total = nullptr;
+    SetWorkDurationNanos work_duration_set_cpu = nullptr;
+    SetWorkDurationNanos work_duration_set_gpu = nullptr;
+    // API 36+: graphics-pipeline hint session creation (for GPU frequency management alongside
+    // the 32-thread host session).
+    CreateSessionUsingConfig create_using_config = nullptr;
+    CreateSessionConfig config_create = nullptr;
+    ReleaseSessionConfig config_release = nullptr;
+    SetConfigTids config_set_tids = nullptr;
+    SetConfigTarget config_set_target = nullptr;
+    SetConfigGraphicsPipeline config_set_graphics_pipeline = nullptr;
   };
 
   // `say` writes a line of the host's log.
@@ -251,6 +277,13 @@ class FrameHint {
       : say_(say), seams_(seams), manager_(manager) {
     defaults();
     loaded_ = true;
+  }
+
+  ~FrameHint() {
+    if (seams_.work_duration_release) {
+      if (work_duration_cpu_) seams_.work_duration_release(work_duration_cpu_);
+      if (work_duration_gpu_) seams_.work_duration_release(work_duration_gpu_);
+    }
   }
 
   // The placement scan has already read every comm. Pass its result to the
@@ -290,13 +323,16 @@ class FrameHint {
     // iOS's threads keep a clock of their own: this process's, once due, can wait frames on end
     // for a placement scan's snapshot, and theirs are not read again at each of those frames.
     if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) update_guests(now);
-    if (!session_ && !guest_session_) return;
+    if (!session_ && !guest_session_ && !gpu_session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
     if (session_ && effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     if (guest_session_ && effective_target != guest_target_ns_ &&
         seams_.update_target(guest_session_, effective_target) == 0)
       guest_target_ns_ = effective_target;
+    if (gpu_session_ && effective_target != gpu_target_ns_ &&
+        seams_.update_target(gpu_session_, effective_target) == 0)
+      gpu_target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
     // The Home Screen can keep sending small updates at 10 Hz. No single gap
     // reaches the idle threshold there. Request headroom once when the cadence
@@ -311,12 +347,21 @@ class FrameHint {
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
+    // Mid-animation VSync overrun: a frame whose work exceeded the target budget and landed
+    // more than a quarter period late signals that CPU/GPU clocks slipped below what the
+    // animation needs. Request a rate-limited CPU+GPU workload boost.
+    const bool overrun = active && !resume && actual_ns > effective_target &&
+        gap > period_ns + period_ns / 4 &&
+        (last_overrun_hint_at_ < 0 || now - last_overrun_hint_at_ >= kOverrunHintCooldownNs);
+    if (overrun) last_overrun_hint_at_ = now;
     last_report_at_ = now;
-    for (void* session : {session_, guest_session_}) {
+    for (void* session : {session_, guest_session_, gpu_session_}) {
       if (!session) continue;
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      seams_.report(session, reported_ns);
+      else if (overrun && seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session, true, true, "idroid-overrun");
+      report_session(session, now, reported_ns, session == gpu_session_);
     }
     note(now, actual_ns, drawn);
   }
@@ -350,9 +395,12 @@ class FrameHint {
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
+  static constexpr int64_t kOverrunHintCooldownNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
   static constexpr size_t kMaxSessionThreads = 32;
+  // Cap for the auxiliary GraphicsPipeline session (Android's advertised limit is typically 5).
+  static constexpr size_t kMaxGraphicsThreads = 5;
   // The most of iOS's threads kept as named: more than a session takes, so that one left out
   // of it is still there to take once others end.
   static constexpr size_t kMaxGuests = 128;
@@ -445,11 +493,38 @@ class FrameHint {
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
         reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
+    // Introduced in API 35.
+    seams_.report2 =
+        reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    seams_.work_duration_create =
+        reinterpret_cast<CreateWorkDuration>(dlsym(lib, "AWorkDuration_create"));
+    seams_.work_duration_release =
+        reinterpret_cast<ReleaseWorkDuration>(dlsym(lib, "AWorkDuration_release"));
+    seams_.work_duration_set_start =
+        reinterpret_cast<SetWorkDurationNanos>(dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    seams_.work_duration_set_total =
+        reinterpret_cast<SetWorkDurationNanos>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    seams_.work_duration_set_cpu =
+        reinterpret_cast<SetWorkDurationNanos>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    seams_.work_duration_set_gpu =
+        reinterpret_cast<SetWorkDurationNanos>(dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
     seams_.notify_workload_increase = reinterpret_cast<NotifyWorkloadIncrease>(
         dlsym(lib, "APerformanceHint_notifyWorkloadIncrease"));
+    seams_.create_using_config = reinterpret_cast<CreateSessionUsingConfig>(
+        dlsym(lib, "APerformanceHint_createSessionUsingConfig"));
+    seams_.config_create =
+        reinterpret_cast<CreateSessionConfig>(dlsym(lib, "ASessionCreationConfig_create"));
+    seams_.config_release =
+        reinterpret_cast<ReleaseSessionConfig>(dlsym(lib, "ASessionCreationConfig_release"));
+    seams_.config_set_tids =
+        reinterpret_cast<SetConfigTids>(dlsym(lib, "ASessionCreationConfig_setTids"));
+    seams_.config_set_target =
+        reinterpret_cast<SetConfigTarget>(dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos"));
+    seams_.config_set_graphics_pipeline = reinterpret_cast<SetConfigGraphicsPipeline>(
+        dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline"));
     if (!get_manager || !seams_.create || !seams_.update_target || !seams_.report || !seams_.close) {
       say_("the frame hint: this Android has no performance hints");
       return false;
@@ -644,6 +719,77 @@ class FrameHint {
     return chosen;
   }
 
+  bool can_report2() const {
+    return seams_.report2 && seams_.work_duration_create && seams_.work_duration_release &&
+           seams_.work_duration_set_start && seams_.work_duration_set_total &&
+           seams_.work_duration_set_cpu && seams_.work_duration_set_gpu;
+  }
+
+  bool can_graphics_pipeline() const {
+    return seams_.create_using_config && seams_.config_create && seams_.config_release &&
+           seams_.config_set_tids && seams_.config_set_target &&
+           seams_.config_set_graphics_pipeline && manager_;
+  }
+
+  void report_session(void* session, int64_t now, int64_t reported_ns, bool with_gpu) {
+    if (can_report2() && !report2_unsupported_) {
+      void*& wd = with_gpu ? work_duration_gpu_ : work_duration_cpu_;
+      if (!wd) wd = seams_.work_duration_create();
+      if (wd) {
+        const int64_t start = now > reported_ns ? now - reported_ns : 1;
+        seams_.work_duration_set_start(wd, start);
+        seams_.work_duration_set_total(wd, reported_ns);
+        seams_.work_duration_set_cpu(wd, reported_ns);
+        if (with_gpu) seams_.work_duration_set_gpu(wd, reported_ns);
+        if (seams_.report2(session, wd) == 0) return;
+        report2_unsupported_ = true;
+      }
+    }
+    seams_.report(session, reported_ns);
+  }
+
+  // Keep a small auxiliary GraphicsPipeline session over the top frame-critical threads so
+  // API 36+ PowerHAL can manage GPU frequency alongside the 32-thread host session.
+  void update_graphics_session(const std::vector<ClassifiedThread>& classified) {
+    if (!can_graphics_pipeline() || gpu_session_refused_ || classified.empty()) return;
+    std::vector<int32_t> ranked = preferred(classified);
+    if (ranked.empty()) return;
+    const size_t cap = platform_limit();
+    const size_t limit = cap > 0 ? std::min(cap, kMaxGraphicsThreads) : kMaxGraphicsThreads;
+    const size_t count = std::min(ranked.size(), limit);
+    std::vector<int32_t> want(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(count));
+    std::vector<int32_t> sorted = want;
+    std::sort(sorted.begin(), sorted.end());
+    if (gpu_session_ && sorted == gpu_tids_) return;
+    if (gpu_session_ && seams_.set_threads) {
+      if (seams_.set_threads(gpu_session_, want.data(), want.size()) == 0) {
+        gpu_tids_ = std::move(sorted);
+      }
+      return;
+    }
+    if (gpu_session_) return;
+    void* cfg = seams_.config_create();
+    if (!cfg) {
+      gpu_session_refused_ = true;
+      return;
+    }
+    const int64_t target = gpu_target_ns_ ? gpu_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
+    void* made = nullptr;
+    seams_.config_set_tids(cfg, want.data(), want.size());
+    seams_.config_set_target(cfg, target);
+    seams_.config_set_graphics_pipeline(cfg, true);
+    const int rc = seams_.create_using_config(manager_, cfg, &made);
+    seams_.config_release(cfg);
+    if (rc != 0 || !made) {
+      gpu_session_refused_ = true;
+      return;
+    }
+    gpu_session_ = made;
+    gpu_target_ns_ = target;
+    gpu_tids_ = std::move(sorted);
+    say_("the frame hint: a graphics pipeline session of %zu threads", gpu_tids_.size());
+  }
+
   // A refused setThreads leaves the previous session in place.
   bool try_threads(const std::vector<int32_t>& want, size_t count) {
     count = std::min(count, want.size());
@@ -759,7 +905,10 @@ class FrameHint {
       return try_threads(src, n);
     };
 
-    if (same_tids ? try_threads(ranked, n) : try_initial(classified, eligible, ranked, n)) return;
+    if (same_tids ? try_threads(ranked, n) : try_initial(classified, eligible, ranked, n)) {
+      update_graphics_session(classified);
+      return;
+    }
 
     // A transient thread exit between /proc/self/task scan and create/setThreads can cause
     // EINVAL. Re-read live TIDs once and retry the filtered set before shrinking the session.
@@ -769,8 +918,14 @@ class FrameHint {
       classified = classify_eligible(all_, prev_all, nullptr, &next_ticks, &saw_ticks, &has_tick_source);
       if (classified.empty()) return;
       eligible = extract_tids(classified);
-      if (matches_current_session(eligible)) return;
-      if (try_initial(classified, eligible, ranked, n)) return;
+      if (matches_current_session(eligible)) {
+        update_graphics_session(classified);
+        return;
+      }
+      if (try_initial(classified, eligible, ranked, n)) {
+        update_graphics_session(classified);
+        return;
+      }
     } else if (same_tids && session_) {
       // Live TIDs did not change and the previous session is still intact: keep its
       // accepted size instead of halving down on a refused same-TID rotation or handoff.
@@ -786,7 +941,10 @@ class FrameHint {
         const size_t cap = platform_limit();
         while (n > 1) {
           n = cap && cap < n ? cap : (n + 1) / 2;
-          if (try_threads(ranked, std::min(n, ranked.size()))) return;
+          if (try_threads(ranked, std::min(n, ranked.size()))) {
+            update_graphics_session(classified);
+            return;
+          }
         }
       }
     }
@@ -933,6 +1091,13 @@ class FrameHint {
   void* manager_ = nullptr;
   void* session_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
+  void* gpu_session_ = nullptr;
+  std::vector<int32_t> gpu_tids_;
+  int64_t gpu_target_ns_ = 0;
+  bool gpu_session_refused_ = false;
+  void* work_duration_cpu_ = nullptr;
+  void* work_duration_gpu_ = nullptr;
+  bool report2_unsupported_ = false;
   struct Guest {
     int32_t tid;
     std::string comm;  // as named: another name is another thread
@@ -952,6 +1117,7 @@ class FrameHint {
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t last_overrun_hint_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;

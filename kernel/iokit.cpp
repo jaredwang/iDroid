@@ -2522,8 +2522,10 @@ struct Swap {
   int panel = 0;
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
-  uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
-  uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
+  uint64_t queued_ns = 0;       // when SwapEnd gave it, CLOCK_MONOTONIC: pacing and frames log
+  uint64_t render_lead_ns = 0;  // compositor render lead before SwapEnd (from SwapEnd timestamps)
+  uint64_t work_start_ns = 0;   // frame work start (CLOCK_MONOTONIC) for host ADPF reporting
+  uint64_t requested = 0;       // the presentation time it asks for, a mach continuous time (0: none)
   int clear_panel = -1;    // >= 0: panel powered off, drop its stale last surface & signals
   bool again = false;      // no swap: the panel the host shows is another now
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
@@ -2585,11 +2587,12 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  const uint64_t since_ns = swap ? (swap->work_start_ns ? swap->work_start_ns : swap->queued_ns) : 0;
   Result result = Result::Separate;
   if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
-    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value,
+    result = gpu::swap_surface(surface_id, since_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value,
                                swap_id, not_before_ns);
     if (result == Result::Unconfirmed) {
       // The source may be writable again, even if it has the same id as the
@@ -2640,7 +2643,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns);
+    on_host = gpu::present_surface(surface_id, &copied, since_ns, period_ns, swap_id, not_before_ns);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
@@ -3072,6 +3075,7 @@ void swap_end(Swap swap) {
     }
   }
   swap.queued_ns = frames_now_ns();
+  swap.work_start_ns = swap.queued_ns > swap.render_lead_ns ? swap.queued_ns - swap.render_lead_ns : swap.queued_ns;
   // Eventless swaps return immediately from SwapEnd; drop superseded older ones
   // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
   // Only coalesce when the incoming swap is also eventless so an evented swap's
@@ -6241,8 +6245,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98 + delta, sizeof ids);
           uint64_t stamps[7];
           memcpy(stamps, inband.data(), sizeof stamps);
+          const uint64_t now_mach = commpage::absolute_time();
           if (log_on(Log::kFrames)) {
-            const long long now = static_cast<long long>(commpage::absolute_time());
+            const long long now = static_cast<long long>(now_mach);
             char line[200];
             int n = 0;
             for (uint64_t t : stamps)
@@ -6264,6 +6269,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           swap.id = ids[0];
           swap.panel = panel_of(cn.node);
           swap.requested = delta ? 0 : stamps[0];
+          // stamps[1] is the compositor's commit/render start time (mach absolute time) on the
+          // unshifted 27.2.1/24B layout. Include that pre-SwapEnd work in the duration sent to
+          // Android ADPF so heavy CPU/GPU frames are not under-reported as just the post-SwapEnd tail.
+          if (!delta && stamps[1] && stamps[1] < now_mach) {
+            const uint64_t lead_ticks = now_mach - stamps[1];
+            if (lead_ticks <= commpage::kFrequency / 10)  // cap at 100 ms against stale timestamps
+              swap.render_lead_ns = lead_ticks * 1000000000ull / commpage::kFrequency;
+          }
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;

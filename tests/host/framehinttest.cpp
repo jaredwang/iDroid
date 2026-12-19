@@ -1530,6 +1530,135 @@ void test_no_hal_no_guest_session() {
         "without a HAL, no session of iOS's threads is asked for");
 }
 
+void test_graphics_pipeline_and_report2() {
+  struct FakeWd {
+    int64_t start = -1, total = -1, cpu = -1, gpu = -1;
+  };
+  struct FakeCfg {
+    std::vector<int32_t> tids;
+    int64_t target = 0;
+    bool graphics = false;
+  };
+  struct Rec {
+    void* session;
+    int64_t start, total, cpu, gpu;
+  };
+  static Fake* cur = nullptr;
+  static int gpu_tag = 0;
+  static int report2_rc = 0;
+  static std::vector<FakeCfg> created_cfgs;
+  static std::vector<Rec> report2_recs;
+  static int wd_live = 0;
+  static int cfg_live = 0;
+  created_cfgs.clear();
+  report2_recs.clear();
+  report2_rc = 0;
+  wd_live = 0;
+  cfg_live = 0;
+
+  Fake fake;
+  g = cur = &fake;
+  fake.self = 500;
+  fake.window = {101};
+  fake.frame = {102, 103, 104};
+  fake.cap = 5;
+  for (int32_t tid = 101; tid <= 140; ++tid) fake.threads.push_back(tid);
+  fake.threads.push_back(500);
+  fake.now = 1000000000;
+
+  auto seams = test_seams();
+  seams.work_duration_create = []() -> void* {
+    ++wd_live;
+    return new FakeWd();
+  };
+  seams.work_duration_release = [](void* p) {
+    --wd_live;
+    delete static_cast<FakeWd*>(p);
+  };
+  seams.work_duration_set_start = [](void* p, int64_t v) { static_cast<FakeWd*>(p)->start = v; };
+  seams.work_duration_set_total = [](void* p, int64_t v) { static_cast<FakeWd*>(p)->total = v; };
+  seams.work_duration_set_cpu = [](void* p, int64_t v) { static_cast<FakeWd*>(p)->cpu = v; };
+  seams.work_duration_set_gpu = [](void* p, int64_t v) { static_cast<FakeWd*>(p)->gpu = v; };
+  seams.report2 = [](void* s, void* p) -> int {
+    auto* w = static_cast<FakeWd*>(p);
+    report2_recs.push_back({s, w->start, w->total, w->cpu, w->gpu});
+    return report2_rc;
+  };
+  seams.config_create = []() -> void* {
+    ++cfg_live;
+    return new FakeCfg();
+  };
+  seams.config_release = [](void* p) {
+    --cfg_live;
+    delete static_cast<FakeCfg*>(p);
+  };
+  seams.config_set_tids = [](void* p, const pid_t* tids, size_t n) {
+    static_cast<FakeCfg*>(p)->tids.assign(tids, tids + n);
+  };
+  seams.config_set_target = [](void* p, int64_t t) {
+    static_cast<FakeCfg*>(p)->target = t;
+  };
+  seams.config_set_graphics_pipeline = [](void* p, bool gp) {
+    static_cast<FakeCfg*>(p)->graphics = gp;
+  };
+  seams.create_using_config = [](void*, void* p, void** out) -> int {
+    created_cfgs.push_back(*static_cast<FakeCfg*>(p));
+    *out = &gpu_tag;
+    return 0;
+  };
+
+  {
+    FrameHint hint(seam_say, seams, &fake);
+    hint.report(7000000, 8333333);
+    check(created_cfgs.size() == 1 && created_cfgs[0].graphics &&
+              created_cfgs[0].tids == std::vector<int32_t>({500, 101, 102, 103, 104}) && cfg_live == 0,
+          "graphics pipeline session takes top 5 frame threads alongside the 32-thread host session");
+    check(report2_recs.size() == 2 && report2_recs[0].gpu == -1 && report2_recs[0].cpu == 7000000 &&
+              report2_recs[1].session == &gpu_tag && report2_recs[1].gpu == 7000000 &&
+              report2_recs[1].total == 7000000 && fake.reports.empty(),
+          "reportActualWorkDuration2 reports CPU-only on host session and CPU+GPU on graphics session");
+
+    // Fallback when report2 fails.
+    report2_rc = -1;
+    fake.now += 8333333;
+    hint.report(6000000, 8333333);
+    check(fake.reports.size() == 2 && fake.reports[0] == 6000000 && fake.reports[1] == 6000000,
+          "reportActualWorkDuration2 failure falls back cleanly to legacy report");
+  }
+  check(wd_live == 0, "AWorkDuration handles are released on FrameHint destruction");
+}
+
+void test_overrun_workload_increase() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.now = 1000000000;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  // Smooth 120 Hz frames: no overrun hint.
+  hint.report(5000000, 8333333);
+  fake.now += 8333333;
+  hint.report(5000000, 8333333);
+  check(fake.workload_increases.empty(), "smooth 120 Hz frames emit no overrun workload hint");
+  // Missed refresh (16.7 ms gap) with actual work exceeding period (9.5 ms > 8.33 ms): boosts once.
+  fake.now += 16666666;
+  hint.report(9500000, 8333333);
+  check(fake.workload_increases.size() == 1 && fake.workload_increases[0].cpu &&
+            fake.workload_increases[0].gpu && fake.workload_increases[0].name == "idroid-overrun",
+        "mid-animation VSync overrun notifies CPU+GPU workload increase");
+  // Back-to-back overrun within 250 ms cooldown does not spam PowerHAL.
+  fake.now += 16666666;
+  hint.report(9500000, 8333333);
+  check(fake.workload_increases.size() == 1, "overrun workload increase obeys 250 ms cooldown");
+  // After 250 ms cooldown, another active overrun can notify again.
+  for (int i = 0; i < 30; ++i) {
+    fake.now += 8333333;
+    hint.report(5000000, 8333333);
+  }
+  fake.now += 16666666;
+  hint.report(9500000, 8333333);
+  check(fake.workload_increases.size() == 2, "overrun workload increase fires again after cooldown");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -1566,6 +1695,8 @@ int main() {
   test_same_tid_activity_and_tier_precedence();
   test_refused_same_tid_rotation_keeps_session_size();
   test_reporter_handoff_with_vgpu_ticks();
+  test_graphics_pipeline_and_report2();
+  test_overrun_workload_increase();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
