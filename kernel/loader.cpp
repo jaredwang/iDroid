@@ -33,6 +33,7 @@
 #include "macho.h"
 #include "pacga.h"
 #include "path.h"
+#include "plain_forms.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -820,39 +821,8 @@ void hide_disk_overridden_cache_dylib(const char* guest_path) {
 }
 
 // Plain equivalent of an ARMv9.5 FEAT_PAuth_LR / FEAT_CPA / TPRO / MTE-IRG instruction,
-// or 0 where insn needs no rewrite. Matches tools/fwprep/cache.go:plainPauth.
-uint32_t rewrite_pauth_lr_word(uint32_t insn) {
-  if ((insn & 0xFFFFDBFFu) == 0xDAC183FEu ||  // PAC{I,NBI}{A,B}SPPC
-      (insn & 0xFFFFCBFFu) == 0xDAC18BFEu ||  // {PAC,AUT}I{A,B}171615
-      (insn & 0xFFFFF81Fu) == 0xDAC1901Eu ||  // AUTI{A,B}SPPCR Xm
-      (insn & 0xFFC0001Fu) == 0xF380001Fu ||  // AUTI{A,B}SPPC #imm
-      (insn & 0xFFF80000u) == 0xD5900000u) {  // Apple TPRO tchangeb/tchangef
-    return 0xD503201Fu;  // nop
-  }
-  if ((insn & 0xFFC0001Fu) == 0x5500001Fu ||  // RET{AA,AB}SPPC #imm
-      (insn & 0xFFFFFBE0u) == 0xD65F0BE0u) {  // RET{AA,AB}SPPCR Xm
-    return 0xD65F03C0u;  // ret
-  }
-  if ((insn & 0xFFE0E000u) == 0x9A002000u ||  // ADDPT (FEAT_CPA)
-      (insn & 0xFFE0E000u) == 0xDA002000u) {  // SUBPT (FEAT_CPA)
-    const bool is_sub = (insn >> 30) & 1u;
-    const uint32_t rm = (insn >> 16) & 31u, imm3 = (insn >> 10) & 7u;
-    const uint32_t rn = (insn >> 5) & 31u, rd = insn & 31u;
-    if (rn != 31u && rd != 31u)
-      return (is_sub ? 0xCB000000u : 0x8B000000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
-    if (imm3 <= 4u)
-      return (is_sub ? 0xCB206000u : 0x8B206000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
-    return 0;
-  }
-  if ((insn & 0xFFE00000u) == 0x9B600000u) {  // MADDPT/MSUBPT (FEAT_CPA)
-    return insn & ~0x00600000u;
-  }
-  if ((insn & 0xFFE0FC00u) == 0x9AC01000u) {  // MTE IRG Xd, Xn, Xm
-    const uint32_t rn = (insn >> 5) & 31u, rd = insn & 31u;
-    return 0x91000000u | (rn << 5) | rd;  // add xd|sp, xn|sp, #0
-  }
-  return 0;
-}
+// or 0 where insn needs no rewrite. Delegates to plain_forms::plain_pauth_lr.
+uint32_t rewrite_pauth_lr_word(uint32_t insn) { return plain_forms::plain_pauth_lr(insn); }
 
 // Keep libcorecrypto.dylib's __TEXT verbatim in launchd (which forks cc_fips_test
 // and shares read-only cache pages) and in cc_fips_test itself, which verifies
@@ -1060,7 +1030,7 @@ constexpr uint64_t kMainStackGuard = kMainStackTop - kMainStackSize - vm::kPage;
 
 // Allocates a `len`-byte PROT_READ|PROT_EXEC slab within ARM64 `b` reach (±120 MiB) of [lo, hi),
 // avoiding the fixed main stack reservation before build_stack() runs.
-uint64_t alloc_exe_slab_near(uint64_t lo, uint64_t hi, uint64_t len) {
+uint64_t alloc_exe_slab_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t search_hi = 0) {
   constexpr uint64_t kMaxSpan = 0x07800000ull;  // 120 MiB (< 128 MiB B limit)
   auto fits = [&](uint64_t a) {
     if (a < vm::kGuestLo || a + len > vm::guest_hi()) return false;
@@ -1068,7 +1038,7 @@ uint64_t alloc_exe_slab_near(uint64_t lo, uint64_t hi, uint64_t len) {
     if (a + len > lo + kMaxSpan || a < (hi > kMaxSpan ? hi - kMaxSpan : vm::kGuestLo)) return false;
     return vm::is_free(a, len);
   };
-  uint64_t up_start = vm::round_up(hi);
+  uint64_t up_start = vm::round_up(search_hi > hi ? search_hi : hi);
   uint64_t up_end = lo + kMaxSpan;
   for (uint64_t a = up_start; a + len <= up_end && a + len <= vm::guest_hi(); a += vm::kPage) {
     if (a < kMainStackTop && a + len > kMainStackGuard) {
@@ -1106,6 +1076,10 @@ uint64_t alloc_exe_slab_near(uint64_t lo, uint64_t hi, uint64_t len) {
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
+
+uint64_t alloc_code_slab_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t search_hi) {
+  return alloc_exe_slab_near(lo, hi, len, search_hi);
+}
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {

@@ -58,6 +58,10 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// Allocates a `len`-byte PROT_READ|PROT_EXEC CSSC slab within ARM64 `b` reach (±120 MiB) of
+// [lo, hi), starting the upward search at `search_hi` (at least `hi`) so it skips past the rest
+// of a mapped Mach-O image. Returns 0 if no free slot fits.
+uint64_t alloc_code_slab_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t search_hi = 0);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 

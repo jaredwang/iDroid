@@ -28,6 +28,7 @@ namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
 std::atomic<bool> g_cntpct{false};
+std::atomic<bool> g_pauth_lr{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
 std::array<uint64_t, 2> g_generic_key;
@@ -115,14 +116,15 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed),
+          g_pauth_lr.load(std::memory_order_relaxed)};
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -148,7 +150,7 @@ bool rewrite_page(uint64_t pc) {
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr) return false;
   Hold hold(g_ranges_lock);
   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
@@ -334,14 +336,19 @@ bool pauth_lr(mcontext_t& m, uint32_t insn) {
 // of the stack above the red zone changed), in the slab of its mapping. Children inherit it
 // (fork) and their programs go on with it (exec keeps the cache's code: vm::reset_keeping).
 
-struct Slab { uint64_t code_lo, code_hi, at, end; };
-constexpr int kMaxSlabs = 72;
+struct Slab { uint64_t code_lo, code_hi, slab_lo, at, end; };
+constexpr int kMaxSlabs = 256;
 Slab g_slabs[kMaxSlabs];
 int g_nslabs;
 int g_cache_nslabs;
 Slab g_left_alone;  // code_lo, code_hi
 bool g_cssc;  // the processor has it
 std::atomic_flag g_slab_lock = ATOMIC_FLAG_INIT;
+
+struct SlabLock {
+  SlabLock() { while (g_slab_lock.test_and_set(std::memory_order_acquire)) {} }
+  ~SlabLock() { g_slab_lock.clear(std::memory_order_release); }
+};
 
 constexpr uint32_t kHot = 32;
 struct Site { std::atomic<uint64_t> pc; std::atomic<uint32_t> hits; };
@@ -352,8 +359,10 @@ Site g_sites[4096];  // by address, one to a place: a collision starts the count
 bool to_slab(uint64_t pc, uint32_t insn) {
   if ((insn >> 26) != 5) return false;
   const uint64_t to = pc + static_cast<int64_t>(static_cast<int32_t>(insn << 6) >> 4);
+  SlabLock lock;
   for (int i = 0; i < g_nslabs; ++i)
-    if (pc >= g_slabs[i].code_lo && pc < g_slabs[i].code_hi && to >= g_slabs[i].code_hi && to < g_slabs[i].end)
+    if (pc >= g_slabs[i].code_lo && pc < g_slabs[i].code_hi &&
+        to >= g_slabs[i].slab_lo && to < g_slabs[i].end)
       return true;
   return false;
 }
@@ -559,16 +568,17 @@ void reset_exe_slabs() {
 
 void add_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len) {
   if (g_nslabs < kMaxSlabs) {
-    g_slabs[g_nslabs++] = {code_lo, code_hi, slab, slab + len};
+    g_slabs[g_nslabs++] = {code_lo, code_hi, slab, slab, slab + len};
     g_cache_nslabs = g_nslabs;
   }
 }
 
 void add_exe_slab(uint64_t code_lo, uint64_t code_hi, uint64_t slab, uint64_t len) {
-  if (g_nslabs < kMaxSlabs) g_slabs[g_nslabs++] = {code_lo, code_hi, slab, slab + len};
+  SlabLock lock;
+  if (g_nslabs < kMaxSlabs) g_slabs[g_nslabs++] = {code_lo, code_hi, slab, slab, slab + len};
 }
 
-void leave_alone(uint64_t lo, uint64_t hi) { g_left_alone = {lo, hi, 0, 0}; }
+void leave_alone(uint64_t lo, uint64_t hi) { g_left_alone = {lo, hi, 0, 0, 0}; }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
 // and Android leaves the physical counter off: a guest that times its frames reads CNTPCT_EL0 and
@@ -598,11 +608,40 @@ void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
 }
 
 void forget(uint64_t addr, uint64_t len) {
-  Hold hold(g_ranges_lock);
-  g_ranges.forget(addr, addr + len);
+  {
+    Hold hold(g_ranges_lock);
+    g_ranges.forget(addr, addr + len);
+  }
+  const uint64_t hi = addr + len;
+  if (hi <= addr) return;
+  bool dropped_slab = false;
+  {
+    SlabLock lock;
+    for (int i = g_cache_nslabs; i < g_nslabs;) {
+      const Slab& s = g_slabs[i];
+      if ((s.code_lo < hi && s.code_hi > addr) || (s.slab_lo < hi && s.end > addr)) {
+        g_slabs[i] = g_slabs[--g_nslabs];
+        dropped_slab = true;
+      } else {
+        ++i;
+      }
+    }
+  }
+  if (dropped_slab) {
+    for (Site& s : g_sites) {
+      const uint64_t pc = s.pc.load(std::memory_order_relaxed);
+      if (pc >= addr && pc < hi) {
+        s.pc.store(0, std::memory_order_relaxed);
+        s.hits.store(0, std::memory_order_relaxed);
+      }
+    }
+  }
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void reset_after_fork() {
+  new (&g_ranges_lock) Lock();  // (the lock may be another thread's, not here)
+  g_slab_lock.clear(std::memory_order_relaxed);
+}
 
 void forget_all() {
   reset_after_fork();
@@ -629,6 +668,10 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  if (plain_forms::plain_pauth_lr(insn)) {
+    g_pauth_lr.store(true, std::memory_order_relaxed);
+    if (rewrite_page(m.pc)) return true;
+  }
   if (pauth_lr(m, insn)) {
     trapped(pc, insn);
     return true;
@@ -643,7 +686,8 @@ bool emulate(ucontext_t* uc) {
   }
   // Another thread may have rewritten a shared-cache PACGA or SoftPacga UDF to its stub after this thread trapped.
   if (pacga_stubs() && loader::is_pacga_branch(m.pc, insn)) return true;
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3)
+    return rewritten_meanwhile(m.pc);
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);

@@ -63,6 +63,7 @@
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "plain_forms.h"
 #include "lock.h"
 #include "memobj.h"
 #include "path.h"
@@ -1223,12 +1224,33 @@ Sys do_mmap(const uint64_t* a) {
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
     return Sys::fail(d::err(e));
   }
+  uint64_t cssc_code_bytes = 0;
+  uint64_t cssc_search_hi = 0;
   if (code) {
     if (meta.is_reg && meta.size > off) {
       uint64_t in_file = static_cast<uint64_t>(meta.size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
       loader::rewrite_tpidrro(addr, bytes);
-      if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
+      if (prot == (PROT_READ | PROT_EXEC)) {
+        isa_compat::note_image(addr, bytes);
+        if (isa_compat::wants_slabs() && bytes < 0x07000000ull) {
+          bool has_cssc = false;
+          plain_forms::each_code_section(addr, bytes, [&](uint64_t lo, uint64_t hi) {
+            if (has_cssc) return;
+            const auto* w = reinterpret_cast<const uint32_t*>(lo);
+            for (size_t i = 0, n = (hi - lo) / 4; i < n; ++i) {
+              if (plain_forms::is_cssc(w[i])) {
+                has_cssc = true;
+                return;
+              }
+            }
+          });
+          if (has_cssc) {
+            cssc_code_bytes = bytes;
+            cssc_search_hi = plain_forms::image_vm_end(addr, bytes);
+          }
+        }
+      }
     }
     mprotect(r, len, prot);
   }
@@ -1258,6 +1280,13 @@ Sys do_mmap(const uint64_t* a) {
     }
   }
   if (flags & d::MAP_FIXED_) vm::mark(addr, len, true);
+  if (cssc_code_bytes) {
+    constexpr uint64_t kDylibSlab = 0x10000;
+    if (uint64_t slab = loader::alloc_code_slab_near(addr, addr + cssc_code_bytes, kDylibSlab,
+                                                     cssc_search_hi)) {
+      isa_compat::add_exe_slab(addr, addr + cssc_code_bytes, slab, kDylibSlab);
+    }
+  }
   memobj::bump_maps_gen(addr, addr + len);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);

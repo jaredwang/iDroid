@@ -69,6 +69,42 @@ constexpr Case kCntpct[] = {
     {"mrs x0, cntfrq_el0: left", 0xd53be000u, 0},
 };
 
+constexpr Case kPauthLr[] = {
+    {"paciasppc -> nop", 0xdac183feu, 0xd503201fu},
+    {"pacibsppc -> nop", 0xdac1a7feu, 0xd503201fu},
+    {"pacia171615 -> nop", 0xdac18bfeu, 0xd503201fu},
+    {"autib171615 -> nop", 0xdac1bffeu, 0xd503201fu},
+    {"autiasppcr x16 -> nop", 0xdac1921eu, 0xd503201fu},
+    {"autiasppc #0 -> nop", 0xf380001fu, 0xd503201fu},
+    {"autibsppc #16 -> nop", 0xf3a0021fu, 0xd503201fu},
+    {"tpro tchangeb -> nop", 0xd5900000u, 0xd503201fu},
+    {"retaasppc #0 -> ret", 0x5500001fu, 0xd65f03c0u},
+    {"retabsppc #16 -> ret", 0x5520021fu, 0xd65f03c0u},
+    {"retaasppcr x16 -> ret", 0xd65f0bf0u, 0xd65f03c0u},
+    {"retabsppcr x17 -> ret", 0xd65f0ff1u, 0xd65f03c0u},
+    {"addpt x0, x1, x2 -> add x0, x1, x2", 0x9a022020u, 0x8b020020u},
+    {"subpt x3, x4, x5, lsl #3 -> sub", 0xda052c83u, 0xcb050c83u},
+    {"addpt sp, sp, x2, lsl #4 -> add uxtx", 0x9a0233ffu, 0x8b2273ffu},
+    {"addpt sp, sp, x2, lsl #5: no plain form", 0x9a0237ffu, 0u},
+    {"maddpt x0, x1, x2, x3 -> madd", 0x9b620c20u, 0x9b020c20u},
+    {"msubpt x0, x1, x2, x3 -> msub", 0x9b628c20u, 0x9b028c20u},
+    {"irg x0, sp, x1 -> add x0, sp, #0", 0x9ac113e0u, 0x910003e0u},
+    {"nop: left", 0xd503201fu, 0u},
+    {"ret: left", 0xd65f03c0u, 0u},
+    {"add x0, x1, x2: left", 0x8b020020u, 0u},
+    {"madd x0, x1, x2, x3: left", 0x9b020c20u, 0u},
+};
+
+void test_cssc() {
+  printf("cssc:\n");
+  check(is_cssc(0x5ac01820u) && is_cssc(0xdac01820u), "ctz w/x recognized");
+  check(is_cssc(0x5ac02020u) && is_cssc(0xdac02020u), "abs w/x recognized");
+  check(is_cssc(0x1ac26020u) && is_cssc(0x9ac26c20u), "smax/umin reg recognized");
+  check(is_cssc(0x11c00420u) && is_cssc(0x91cc0420u), "smax/umin imm recognized");
+  check(!is_cssc(0x5ac01c20u) && !is_cssc(0xd503201fu) && !is_cssc(0x8b020020u),
+        "cnt/nop/add excluded");
+}
+
 template <size_t N>
 void test_cases(const char* what, const Case (&cases)[N], Lacks lacks) {
   bool right = true, known = true, none = true;
@@ -123,6 +159,7 @@ void test_sections() {
   printf("sections:\n");
   each_code_section(at, len, each);
   check(got == std::vector<uint64_t>{0x1000, 0x1100}, "the code inside the file, and nothing else");
+  check(image_vm_end(at, len) == at + len, "image_vm_end spans mapped segment");
   got.clear();
   each_code_section(at, 40, each);
   check(got.empty(), "nothing where the load commands are cut off");
@@ -189,6 +226,8 @@ int main() {
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
   test_cases("trapped CNTPCT_EL0", kCntpct, {.address_pac = false, .rcpc = false, .cntpct = true});
+  test_cases("ARMv9.5 PAuth_LR/CPA/TPRO/IRG", kPauthLr, {.pauth_lr = true});
+  test_cssc();
   test_sections();
   test_corecrypto_kept();
   test_ranges();

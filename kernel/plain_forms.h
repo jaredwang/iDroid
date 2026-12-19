@@ -10,8 +10,49 @@
 namespace idroid::plain_forms {
 
 struct Lacks {
-  bool address_pac, rcpc, cntpct;
+  bool address_pac = false, rcpc = false, cntpct = false, pauth_lr = false;
 };
+
+// Plain equivalent of an ARMv9.5 FEAT_PAuth_LR / FEAT_CPA / TPRO / MTE-IRG instruction,
+// or 0 where w needs no rewrite. Matches tools/fwprep/cache.go:plainPauth.
+inline uint32_t plain_pauth_lr(uint32_t w) {
+  if ((w & 0xffffdbffu) == 0xdac183feu ||  // PAC{I,NBI}{A,B}SPPC
+      (w & 0xffffcbffu) == 0xdac18bfeu ||  // {PAC,AUT}I{A,B}171615
+      (w & 0xfffff81fu) == 0xdac1901eu ||  // AUTI{A,B}SPPCR Xm
+      (w & 0xffc0001fu) == 0xf380001fu ||  // AUTI{A,B}SPPC #imm
+      (w & 0xfff80000u) == 0xd5900000u) {  // Apple TPRO tchangeb/tchangef
+    return 0xd503201fu;  // nop
+  }
+  if ((w & 0xffc0001fu) == 0x5500001fu ||  // RET{AA,AB}SPPC #imm
+      (w & 0xfffffbe0u) == 0xd65f0be0u) {  // RET{AA,AB}SPPCR Xm
+    return 0xd65f03c0u;  // ret
+  }
+  if ((w & 0xffe0e000u) == 0x9a002000u ||  // ADDPT (FEAT_CPA)
+      (w & 0xffe0e000u) == 0xda002000u) {  // SUBPT (FEAT_CPA)
+    const bool is_sub = (w >> 30) & 1u;
+    const uint32_t rm = (w >> 16) & 31u, imm3 = (w >> 10) & 7u;
+    const uint32_t rn = (w >> 5) & 31u, rd = w & 31u;
+    if (rn != 31u && rd != 31u)
+      return (is_sub ? 0xcb000000u : 0x8b000000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+    if (imm3 <= 4u)
+      return (is_sub ? 0xcb206000u : 0x8b206000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+    return 0;
+  }
+  if ((w & 0xffe00000u) == 0x9b600000u) {  // MADDPT/MSUBPT (FEAT_CPA)
+    return w & ~0x00600000u;
+  }
+  if ((w & 0xffe0fc00u) == 0x9ac01000u) {  // MTE IRG Xd, Xn, Xm
+    return 0x91000000u | (w & 0x3ffu);  // add xd|sp, xn|sp, #0
+  }
+  return 0;
+}
+
+// Whether w is a FEAT_CSSC instruction replaced via isa_compat slabs (CTZ, ABS, MIN/MAX).
+inline bool is_cssc(uint32_t w) {
+  const uint32_t unary = w & 0x7ffffc00u;
+  return unary == 0x5ac01800u || unary == 0x5ac02000u ||
+         (w & 0x7fe0f000u) == 0x1ac06000u || (w & 0x7ff00000u) == 0x11c00000u;
+}
 
 // The plain form of w, which does what ikernel does for it in software where the address keys are
 // off (isa_compat.cpp), or 0 where it has none or is no such instruction: as plainPauth, plainLdapr
@@ -38,6 +79,9 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   }
   if (lacks.rcpc && (w & 0x3ffffc00u) == 0x38bfc000u) return 0x08dffc00u | (w & 0xc00003ffu);  // LDAPR: LDAR
   if (lacks.cntpct && (w & 0xffffffe0u) == 0xd53be020u) return 0xd53be040u | (w & 31u);         // CNTPCT_EL0: CNTVCT_EL0
+  if (lacks.pauth_lr) {
+    if (const uint32_t p = plain_pauth_lr(w)) return p;
+  }
   return 0;
 }
 
@@ -45,7 +89,10 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
 inline bool is_plain(uint32_t w) {
   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||
          (w & 0xffc00000u) == 0xf9400000u || (w & 0xffe00000u) == 0xf8400000u ||
-         (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u;
+         (w & 0x3ffffc00u) == 0x08dffc00u || (w & 0xffffffe0u) == 0xd53be040u ||
+         (w & 0xbfe0e000u) == 0x8b000000u ||
+         ((w & 0xbfe0e000u) == 0x8b206000u && ((w >> 10) & 7u) <= 4u) ||
+         (w & 0xffe00000u) == 0x9b000000u || (w & 0xfffffc00u) == 0x91000000u;
 }
 
 // Protected by the caller's lock. Keep only complete instruction words.
@@ -147,6 +194,42 @@ void each_code_section(uint64_t header, uint64_t len, F each) {
     }
     at += size;
   }
+}
+
+// End address of the highest LC_SEGMENT_64 of the arm64 Mach-O mapped at `header`,
+// or `header + len` if not a valid arm64 Mach-O header.
+inline uint64_t image_vm_end(uint64_t header, uint64_t len) {
+  uint64_t max_end = header + len;
+  if (len < 32) return max_end;
+  const auto* h = reinterpret_cast<const uint8_t*>(header);
+  const auto u32 = [&](uint64_t o) { uint32_t v; memcpy(&v, h + o, 4); return v; };
+  const auto u64 = [&](uint64_t o) { uint64_t v; memcpy(&v, h + o, 8); return v; };
+  if (u32(0) != 0xfeedfacfu || u32(4) != 0x0100000cu) return max_end;
+  const uint32_t ncmds = u32(16);
+  const uint64_t end = 32ull + u32(20);
+  if (end > len) return max_end;
+  bool have_slide = false;
+  uint64_t slide = 0, at = 32;
+  for (uint32_t k = 0; k < ncmds && at + 8 <= end; ++k) {
+    const uint32_t cmd = u32(at), size = u32(at + 4);
+    if (size < 8 || at + size > end) return max_end;
+    if (cmd == 0x19 && size >= 72) {
+      if (!have_slide && u64(at + 40) == 0 && u64(at + 48)) {
+        slide = header - u64(at + 24);
+        have_slide = true;
+      }
+      if (have_slide) {
+        const uint64_t seg_lo = u64(at + 24) + slide;
+        const uint64_t vmsize = u64(at + 32);
+        if (vmsize && seg_lo >= header && vmsize <= UINT64_MAX - seg_lo) {
+          const uint64_t seg_end = seg_lo + vmsize;
+          if (seg_end > max_end) max_end = seg_end;
+        }
+      }
+    }
+    at += size;
+  }
+  return max_end;
 }
 
 }  // namespace idroid::plain_forms
