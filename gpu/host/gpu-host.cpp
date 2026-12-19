@@ -211,6 +211,7 @@ constexpr uint64_t kDisplayBlock = 0x10000;
 // runs, one run a surface here.
 constexpr uint64_t kSurfaceRamBase = 0x100000000ull;
 constexpr uint64_t kSurfaceSpan = kPage;
+constexpr uint64_t kSurfaceHoldAt = kSurfaceSpan;
 constexpr uint64_t kSurfaceRunsFrom = kSurfaceSpan + RGFX_SURFACE_HOLD_ROOM;
 constexpr uint64_t kSurfaceTotal = kSurfaceRunsFrom + 0x1000;
 constexpr uint64_t kSurfaceTaken = (kSurfaceTotal + kPage - 1) & ~(kPage - 1);
@@ -415,6 +416,7 @@ class Host {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
+    RvgMemoryRangeFile ram_file = {-1, 0, 0};
     if (surface_ram_bytes) {
       // The surfaces' memory: a file ikernel's processes map their surfaces from, all of it
       // mapped here for the device, for as long as the process lives.
@@ -432,6 +434,9 @@ class Host {
         ram_range.physical_address = kSurfaceRamBase;
         ram_range.physical_length = surface_ram_bytes;
         ram_range.host_address = at;
+        ram_file.fd = ram_fd_;
+        ram_file.flags = 0;
+        ram_file.offset = 0;
       }
     }
     RvgGraphicsCallbacks cb = {};
@@ -451,7 +456,10 @@ class Host {
       rvg_android_set_native_window(display->window());
       config.window = &window;
     }
-    if (ram_size_) config.memory_map = &ram_map;
+    if (ram_size_) {
+      config.memory_map = &ram_map;
+      config.memory_files = &ram_file;
+    }
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
       say("no graphics device (status %u)", status);
@@ -490,6 +498,8 @@ class Host {
     write_reg(RGFX_REG_DRIVER_FEATURES_LO, static_cast<uint32_t>(features_) & carried);
     constexpr uint64_t kCarriedHi = RGFX_FEATURE_PIPELINE_KEYS | RGFX_FEATURE_PIPELINE_ANSWERS;
     write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>((features_ & kCarriedHi) >> 32));
+    const uint32_t carried_ext = surfaces_in_place_ ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0;
+    write_reg(RGFX_REG_DRIVER_FEATURES_EXT, features_ext_ & carried_ext);
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
@@ -499,6 +509,8 @@ class Host {
     }
     taken_ = (static_cast<uint64_t>(read_reg(RGFX_REG_DRIVER_FEATURES_HI)) << 32) |
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
+    taken_ext_ = read_reg(RGFX_REG_DRIVER_FEATURES_EXT);
+    surface_hold_ = (taken_ext_ & RGFX_FEATURE_EXT_SURFACE_HOLD) != 0;
     if (taken_ & RGFX_FEATURE_PIPELINE_KEYS)
       shared_pipelines_ = std::make_unique<SharedPipelines>();
     arm_control();
@@ -519,10 +531,10 @@ class Host {
     // A context's units hold twice the device's largest buffer.
     context_units_ = rgfxContextUnitsFor(
         info.version == RGFX_DEVICE_INFO_VERSION ? info.sizes[RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH] : 0);
-    say("wire %u, region %llu MiB, features 0x%llx ext 0x%x, taken 0x%llx, device info "
+    say("wire %u, region %llu MiB, features 0x%llx ext 0x%x, taken 0x%llx ext 0x%x, device info "
         "version %u",
         RGFX_VERSION, (unsigned long long)(size_ >> 20), (unsigned long long)features_,
-        features_ext_, (unsigned long long)taken_, info.version);
+        features_ext_, (unsigned long long)taken_, taken_ext_, info.version);
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
@@ -1152,6 +1164,8 @@ class Host {
             h.seqno = complete.header.seqno;
           } else if (h.type == kPresentCopied && h.size >= sizeof h) {
             memcpy(&h.seqno, record + offsetof(RgfxMsgHeader, seqno), sizeof h.seqno);
+          } else if (h.type == RGFX_EVT_SURFACE_HOLD_LOWERED && h.size >= sizeof h) {
+            // Only the wake signal is needed; avoid heap allocation on the completion ring.
           } else if (h.type != RGFX_MSG_PAD && h.size >= sizeof h) {
             bytes.assign(record, record + h.size);
             memcpy(&h.seqno, bytes.data() + offsetof(RgfxMsgHeader, seqno), sizeof h.seqno);
@@ -1159,6 +1173,14 @@ class Host {
           consumed_ += h.size;
           store64(ring0_complete() + kConsumer, consumed_);
           if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
+          if (h.type == RGFX_EVT_SURFACE_HOLD_LOWERED) {
+            {
+              std::lock_guard<std::mutex> hold(hold_lock_);
+              hold_wakes_.fetch_add(1, std::memory_order_release);
+            }
+            hold_changed_.notify_all();
+            continue;
+          }
           if (h.type == kPresentCopied) {
             {
               std::lock_guard<std::mutex> hold(present_lock_);
@@ -3335,6 +3357,45 @@ class Host {
     }
   }
 
+  // After a read-write CPU lock stores the surface's new CPU generation into the block header,
+  // wait while the host holds the block's hold word raised for a restoring in-place texture make
+  // (RGFX_FEATURE_EXT_SURFACE_HOLD / RgfxSurfaceHold.hpp). Called with `surface_lock_` held.
+  int32_t wait_surface_hold(int fd, uint32_t surface, uint64_t offset, std::unique_lock<std::mutex>& hold) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    constexpr auto kHoldWait = std::chrono::milliseconds(1);
+    constexpr auto kHoldPeerCheck = std::chrono::milliseconds(100);
+    auto next_check = std::chrono::steady_clock::now() + kHoldPeerCheck;
+    for (;;) {
+      volatile uint32_t* word = reinterpret_cast<volatile uint32_t*>(region_ + offset + kSurfaceHoldAt);
+      if ((__atomic_load_n(word, __ATOMIC_SEQ_CST) & RGFX_SURFACE_HOLD_RAISED) == 0)
+        return kIOReturnSuccess;
+      const uint64_t wakes = hold_wakes_.load(std::memory_order_acquire);
+      __atomic_fetch_or(word, RGFX_SURFACE_HOLD_WAITED, __ATOMIC_SEQ_CST);
+      if ((__atomic_load_n(word, __ATOMIC_SEQ_CST) & RGFX_SURFACE_HOLD_RAISED) == 0)
+        return kIOReturnSuccess;
+      hold.unlock();
+      {
+        std::unique_lock<std::mutex> hl(hold_lock_);
+        hold_changed_.wait_for(hl, kHoldWait, [&] { return hold_wakes_.load(std::memory_order_acquire) != wakes; });
+      }
+      if (std::chrono::steady_clock::now() >= next_check) {
+        if (peer_gone(fd)) {
+          hold.lock();
+          return kIOReturnAborted;
+        }
+        next_check = std::chrono::steady_clock::now() + kHoldPeerCheck;
+      }
+      hold.lock();
+      auto it = surfaces_.find(surface);
+      if (it == surfaces_.end()) return kIOReturnSuccess;
+      if (it->second.offset != offset) {
+        offset = it->second.offset;
+        store64(region_ + offset + kSurfaceGenAt, ++it->second.cpu_gen);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+      }
+    }
+  }
+
   // A CPU's lock of a surface (IOSurface's lock, as its device cache's control function hears
   // of it): the command buffers that write the surface are waited for, the device's copy is
   // written to the pages where one of them wrote it since, and a lock to write moves the
@@ -3363,7 +3424,11 @@ class Host {
     // 只有没有待完成的写入、也没有要回读的像素，才可在持锁期间直接完成。
     const bool written = b.written;
     if (!written && b.writes.empty()) {
-      if (!read_only) store64(region_ + b.offset + kSurfaceGenAt, ++b.cpu_gen);
+      if (!read_only) {
+        const uint64_t offset = b.offset;
+        store64(region_ + offset + kSurfaceGenAt, ++b.cpu_gen);
+        if (surface_hold_) return wait_surface_hold(fd, surface, offset, hold);
+      }
       return kIOReturnSuccess;
     }
     b.syncing = true;
@@ -3411,6 +3476,7 @@ class Host {
     }
     hold.lock();
     auto it = surfaces_.find(surface);
+    uint64_t hold_offset = 0;
     if (it != surfaces_.end() && it->second.serial == serial) {  // (not another block of the surface's since)
       SurfaceBlock& now = it->second;
       now.syncing = false;
@@ -3418,12 +3484,16 @@ class Host {
         if (written) ++surface_downloads_;
         // The writes waited for are done with.
         surface_writes_.downloaded(now.writes, writes);
-        if (!read_only) store64(region_ + now.offset + kSurfaceGenAt, ++now.cpu_gen);
+        if (!read_only) {
+          store64(region_ + now.offset + kSurfaceGenAt, ++now.cpu_gen);
+          if (surface_hold_) hold_offset = now.offset;
+        }
       } else if (written) {
         now.written = true;
       }
     }
     surface_changed_.notify_all();
+    if (hold_offset) result = wait_surface_hold(fd, surface, hold_offset, hold);
     return result;
   }
 
@@ -3849,7 +3919,7 @@ class Host {
   uint64_t size_ = 0;
   int region_fd_ = -1;
   uint64_t features_ = 0, taken_ = 0;
-  uint32_t features_ext_ = 0;
+  uint32_t features_ext_ = 0, taken_ext_ = 0;
 
   std::mutex irq_lock_;  // raised_
   std::condition_variable irq_changed_;
@@ -3926,6 +3996,10 @@ class Host {
   int ram_fd_ = -1;        // the surface RAM's file
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
   bool surfaces_in_place_ = false;
+  bool surface_hold_ = false;
+  std::mutex hold_lock_;  // hold_wakes_ / hold_changed_ (RGFX_EVT_SURFACE_HOLD_LOWERED)
+  std::condition_variable hold_changed_;
+  std::atomic<uint64_t> hold_wakes_{0};
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
   std::condition_variable surface_changed_;
   size_t surface_retire_waiters_ = 0;  // under surface_lock_
