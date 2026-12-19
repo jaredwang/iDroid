@@ -1,0 +1,886 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sat, 19 Dec 2026 23:49:45 +0800
+Subject: [PATCH] Runtime: pool optimal textures in image-compatible
+ device-local memory
+
+On multi-SLC-group GPUs (e.g. Mali-G2-Ultra-NX MC16 v1.r56p0),
+FLOOR_BUFFER_USAGE resolves to SLC group 6 (memoryTypeBits 0x4100,
+Private = type 8) while all non-transient optimal and linear VkImages
+resolve to SLC group 4 (memoryTypeBits 0x1040, types 6 and 12) with
+requiresDedicatedAllocation = false. Because (0x1040 & (1 << 8)) == 0,
+every texture in the system failed the Places eligibility check
+(texture_block_allocations = 0) and fell back to per-texture
+vkAllocateMemory/vkFreeMemory on the consumer thread (8,143 raw
+allocations / 738 ms across boot, 228-447 allocations / 178-186 ms in
+the first second of Return-to-Home).
+
+Query a standard optimal 2D RGBA8 color/sampled/transfer image via
+vkGetDeviceImageMemoryRequirements at device creation. When
+memory_types.private is accepted (all single-group GPUs), Places uses
+Pool's Private blocks unchanged. When disjoint, pick the first
+DEVICE_LOCAL memory type accepted by optimal images (type 6 on
+Mali-G2-Ultra-NX) and have Places allocate and sub-allocate pure
+image-only VkDeviceMemory blocks on that type (64 MiB standard blocks
+clamped to max_block_len so 11-24 MiB full-screen color/depth/RGBA16F
+targets share reusable blocks, plus 4 MiB-bucketed blocks for > 64 MiB
+targets), retaining empty blocks LRU up to min(512 MiB, heap/16) for
+immediate reuse, reclaiming all idle blocks on OOM and device teardown,
+and freeing excess blocks asynchronously via Loose::TextureBlock.
+
+Upstream-Status: Pending
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs  |  21 ++
+ crates/metal2vulkan-runtime/src/floor.rs   | 103 +++++
+ crates/metal2vulkan-runtime/src/memory.rs  |  75 +++-
+ crates/metal2vulkan-runtime/src/places.rs  | 416 ++++++++++++++++++---
+ crates/metal2vulkan-runtime/src/texture.rs |  10 +-
+ 5 files changed, 563 insertions(+), 62 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..ee97d83431b651dc1d06d133605c531c48e019df 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -269,6 +269,13 @@ pub(crate) struct Core {
+     /// `every_device_gets_one_queue_and_presents_and_submits_on_it` hold it.
+     pub(crate) queue: Mutex<vk::Queue>,
+     pub(crate) memory_types: floor::MemoryTypes,
++    /// The device-local memory type texture placement blocks (`crate::places::Places`) use:
++    /// equals `memory_types.private` whenever optimal images accept it, else the first
++    /// `DEVICE_LOCAL` type accepted by optimal images (e.g. SLC group 4 on multi-SLC Mali).
++    pub(crate) image_private: u32,
++    /// Size of the Vulkan memory heap backing `image_private` (used to scale `Places`'s idle
++    /// image-block budget on split-memory-type devices).
++    pub(crate) image_private_heap_bytes: u64,
+     /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
+     /// device's atom, and the command buffers in flight that may write Shared memory
+     /// (`crate::coherence`). `None` where the Shared type is host-coherent, decided at the make:
+@@ -1264,6 +1271,14 @@ impl Device {
+                     .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
++        // SAFETY: `device` was created with the floor's features.
++        let image_bits = unsafe { floor::optimal_image_memory_bits(&device) };
++        let image_private =
++            floor::choose_image_private(&capabilities.memory, memory_types.private, image_bits);
++        let image_private_heap_bytes = {
++            let mt = capabilities.memory.memory_types_as_slice()[image_private as usize];
++            capabilities.memory.memory_heaps_as_slice()[mt.heap_index as usize].size
++        };
+ 
+         let work = Work::new();
+         let alignment = memory::buffer_alignment(&device);
+@@ -1287,6 +1302,8 @@ impl Device {
+             consumer_features,
+             queue,
+             memory_types,
++            image_private,
++            image_private_heap_bytes,
+             coherence,
+             device_local,
+             unified_memory,
+@@ -2511,6 +2528,10 @@ impl Core {
+         }
+     }
+ 
++    pub(crate) fn image_private_memory_type(&self) -> u32 {
++        self.image_private
++    }
++
+     /// The error an allocation of `class` in its own type is to fail with, before the driver is
+     /// called: the device tests' stand-in for a full device, which only they set. A Private one
+     /// fails out of device memory while [`fail_private`](Self::fail_private) counts, a Shared one
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f1affea99ed24dee9b2fb47f385a820d554a416c..f8b0ab456f25972b999ad689eb03d1daf75d2ffe 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -2297,6 +2297,65 @@ pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
+     answer.memory_requirements.memory_type_bits
+ }
+ 
++/// The memory types a standard optimal 2D color image can use on `device`, as its
++/// `memoryTypeBits`.
++///
++/// On multi-SLC-group GPUs (such as Mali-G2-Ultra-NX MC16), buffers with [`BUFFER_USAGE`] and
++/// optimal images can reside in disjoint device-local memory-type groups; texture placement
++/// blocks (`crate::places::Places`) hold images alone and must allocate from a memory type
++/// optimal images accept.
++///
++/// # Safety
++///
++/// `device` was created with the floor's features.
++pub(crate) unsafe fn optimal_image_memory_bits(device: &ash::Device) -> u32 {
++    let image = vk::ImageCreateInfo::default()
++        .image_type(vk::ImageType::TYPE_2D)
++        .format(vk::Format::R8G8B8A8_UNORM)
++        .extent(vk::Extent3D {
++            width: 64,
++            height: 64,
++            depth: 1,
++        })
++        .mip_levels(1)
++        .array_layers(1)
++        .samples(vk::SampleCountFlags::TYPE_1)
++        .tiling(vk::ImageTiling::OPTIMAL)
++        .usage(
++            vk::ImageUsageFlags::SAMPLED
++                | vk::ImageUsageFlags::COLOR_ATTACHMENT
++                | vk::ImageUsageFlags::TRANSFER_SRC
++                | vk::ImageUsageFlags::TRANSFER_DST,
++        )
++        .sharing_mode(vk::SharingMode::EXCLUSIVE)
++        .initial_layout(vk::ImageLayout::UNDEFINED);
++    let question = vk::DeviceImageMemoryRequirements::default().create_info(&image);
++    let mut answer = vk::MemoryRequirements2::default();
++    // SAFETY: the caller's contract; Vulkan 1.3 provides `vkGetDeviceImageMemoryRequirements`.
++    unsafe { device.get_device_image_memory_requirements(&question, &mut answer) };
++    answer.memory_requirements.memory_type_bits
++}
++
++/// The device-local memory type texture placement blocks (`crate::places::Places`) use:
++/// `private` whenever `image_bits` accepts it (the single-group case, sharing `Pool`'s Private
++/// blocks unchanged), else the first `DEVICE_LOCAL` memory type accepted by `image_bits`, falling
++/// back to `private` if none matches.
++pub(crate) fn choose_image_private(
++    memory: &vk::PhysicalDeviceMemoryProperties,
++    private: u32,
++    image_bits: u32,
++) -> u32 {
++    if private < u32::BITS && image_bits & (1 << private) != 0 {
++        return private;
++    }
++    (0u32..)
++        .zip(memory.memory_types_as_slice())
++        .find(|(index, kind)| {
++            image_bits & (1 << index) != 0 && kind.property_flags.contains(PRIVATE_MEMORY)
++        })
++        .map_or(private, |(index, _)| index)
++}
++
+ /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
+ /// Shared storage's the first of them that is host-coherent too where one is, or a
+ /// [`Missing::MemoryType`] for each that has none.
+@@ -2525,3 +2584,47 @@ pub(crate) fn vulkan_name(member: &str) -> String {
+     }
+     name
+ }
++
++#[cfg(test)]
++mod image_private_tests {
++    use super::*;
++
++    fn props(flags: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
++        let mut p = vk::PhysicalDeviceMemoryProperties::default();
++        p.memory_type_count = flags.len() as u32;
++        for (i, &f) in flags.iter().enumerate() {
++            p.memory_types[i] = vk::MemoryType::default().property_flags(f).heap_index(0);
++        }
++        p
++    }
++
++    #[test]
++    fn keeps_buffer_private_when_images_accept_it() {
++        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
++        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
++        let mp = props(&[dl, dl | hv]);
++        assert_eq!(choose_image_private(&mp, 0, 0b11), 0);
++        assert_eq!(choose_image_private(&mp, 1, 0b10), 1);
++    }
++
++    #[test]
++    fn picks_image_device_local_sibling_on_disjoint_slc_groups() {
++        let coh = vk::MemoryPropertyFlags::DEVICE_LOCAL
++            | vk::MemoryPropertyFlags::HOST_VISIBLE
++            | vk::MemoryPropertyFlags::HOST_COHERENT;
++        let cached = vk::MemoryPropertyFlags::DEVICE_LOCAL
++            | vk::MemoryPropertyFlags::HOST_VISIBLE
++            | vk::MemoryPropertyFlags::HOST_CACHED;
++        let lazy =
++            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED;
++        // Mirrors Mali-G2-Ultra-NX MC16: FLOOR_BUFFER_USAGE -> 0x4100 (private = type 8),
++        // optimal images -> 0x1040 (types 6 and 12).
++        let mp = props(&[
++            coh, cached, lazy, coh, coh, coh, coh, coh, coh, cached, cached, cached, cached, cached,
++            cached,
++        ]);
++        assert_eq!(choose_image_private(&mp, 8, 0x1040), 6);
++        assert_eq!(choose_image_private(&mp, 8, 0x4100), 8);
++        assert_eq!(choose_image_private(&mp, 8, 0), 8);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2db26524ca 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -379,6 +379,11 @@ impl AllocationId {
+     pub fn get(self) -> u64 {
+         self.0
+     }
++
++    #[cfg(test)]
++    pub(crate) fn for_test(id: u64) -> AllocationId {
++        AllocationId(id)
++    }
+ }
+ 
+ /// Nearest Metal counterpart: the memory of a placement `MTLHeap`, which the consumer places
+@@ -1330,6 +1335,13 @@ pub(crate) enum Loose {
+         memory: vk::DeviceMemory,
+         _hold: Option<Arc<Block>>,
+     },
++    /// An empty image-private texture placement block of `bytes` (`crate::places::Places`),
++    /// allocated directly on `Core::image_private` when optimal images and buffers use disjoint
++    /// device-local memory types.
++    TextureBlock {
++        memory: vk::DeviceMemory,
++        bytes: u64,
++    },
+     /// An idle preprocess region of `bytes`, its buffer and memory (`crate::indirect::Region`).
+     Preprocess {
+         buffer: vk::Buffer,
+@@ -1353,6 +1365,7 @@ impl Loose {
+         match self {
+             Loose::Texture { bytes, .. }
+             | Loose::SurfaceImport { bytes, .. }
++            | Loose::TextureBlock { bytes, .. }
+             | Loose::Preprocess { bytes, .. }
+             | Loose::RingBlock { bytes, .. } => *bytes,
+             // Its pages are the dma-buf import's, counted there.
+@@ -3882,8 +3895,9 @@ pub(crate) unsafe fn allocate_spilling(
+         // The device tests' gate between the failure and the pass, where they set one.
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         meet(&core.pool.failed);
++        let places_freed = core.places.drop_idle(core);
+         free_idle_inline(core);
+-        if core.pool.await_frees(done) {
++        if places_freed || core.pool.await_frees(done) {
+             core.counters.count(Metric::AllocationRetries);
+             result = call(info, false);
+             if result.is_ok() {
+@@ -4743,6 +4757,56 @@ fn bound(_: &Core, _: &Memory) -> bool {
+     true
+ }
+ 
++/// Allocates an image-only texture placement block of `len` bytes on `memory_type`
++/// (`Core::image_private`), without a `VkBuffer`, for devices whose optimal images and
++/// `FLOOR_BUFFER_USAGE` buffers live in disjoint device-local memory types (`crate::places`).
++///
++/// # Safety
++///
++/// `memory_type` is a valid `DEVICE_LOCAL` memory type index of `core`'s physical device, and the
++/// caller holds neither `core.pool` nor `core.places` locks.
++pub(crate) unsafe fn allocate_image_block(
++    core: &Core,
++    len: u64,
++    memory_type: u32,
++) -> Result<(BlockId, AllocationId, vk::DeviceMemory), Error> {
++    let info = vk::MemoryAllocateInfo::default()
++        .allocation_size(len)
++        .memory_type_index(memory_type);
++    // Restrict `bits` to `memory_type` alone so image blocks never spill out of `image_private`:
++    // on OOM, `Places::place` falls back cleanly to dedicated image allocation (`Site::Texture`).
++    // SAFETY: the caller's contract.
++    let (memory, _) = unsafe {
++        allocate_spilling(
++            core,
++            MemoryClass::Private,
++            1 << memory_type,
++            &info,
++            len,
++            Some(Site::TextureBlock),
++        )
++    }?;
++    let (id, allocation) = core.pool.own_numbers();
++    core.counters.count(Metric::BlocksMade);
++    core.counters.allocated(len);
++    core.counters.made_private(len);
++    core.counters.rise_by(Gauge::PrivateAllocationBytes, len);
++    Ok((id, allocation, memory))
++}
++
++/// Frees an image-only texture placement block allocated by [`allocate_image_block`] immediately on
++/// the current thread (used during OOM reclamation and teardown).
++///
++/// # Safety
++///
++/// Nothing on the GPU or host references `memory` any longer.
++pub(crate) unsafe fn free_image_block(core: &Core, memory: vk::DeviceMemory, bytes: u64) {
++    // SAFETY: the caller's contract.
++    unsafe { free(&core.device, memory) };
++    core.counters.fall(Gauge::Blocks);
++    core.counters.fall_by(Gauge::PrivateAllocationBytes, bytes);
++}
++
+ /// Frees memory of its own another thread's object held ([`Loose`]): the buffer, then the memory,
+ /// then its gauges fall. On the block-maker thread, the free is in its form of every free
+ /// ([`free`]), and the submissions made during it are counted.
+@@ -4783,6 +4847,12 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
+             // references them.
+             drop(_hold);
+         }
++        Loose::TextureBlock { memory, bytes } => {
++            // SAFETY: the caller's.
++            unsafe { free(&core.device, memory) };
++            counters.fall(Gauge::Blocks);
++            counters.fall_by(Gauge::PrivateAllocationBytes, bytes);
++        }
+         Loose::Preprocess {
+             buffer,
+             memory,
+@@ -4883,6 +4953,9 @@ pub(crate) fn free_all(core: &mut Core) {
+         core.counters.fall(Gauge::ReleasesWaiting);
+         crate::reaper::free(core, object);
+     }
++    // Free any remaining image-only placement blocks (live or cached idle) before draining loose
++    // and pooled allocations.
++    core.places.free_all(core);
+     // Free `loose` before `owned` in a loop: freeing a host-memory `Loose::OverImport` drops its
+     // `_hold` reference to the backing host block, which pushes that block into `state.owned` for
+     // the next pass so `vkFreeMemory` of the re-import strictly precedes the host deallocator.
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..68815abc58ae1bc2407d6359b7b63c0646f471fe 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -22,19 +22,132 @@
+ use crate::counters::{Gauge, Site};
+ use crate::device::{lock, Core};
+ use crate::error::{Error, Limit};
+-use crate::memory::{BlockId, Memory, MemoryClass, SPARSE};
++use crate::memory::{self, AllocationId, BlockId, Loose, Memory, MemoryClass, SPARSE};
++use ash::vk;
+ use std::sync::Mutex;
+ 
+ /// The length of the blocks a set takes for places no longer than it.
+ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ 
++/// Standard block length for image-only placement blocks on devices whose optimal images and
++/// buffers use disjoint device-local memory types: 64 MiB allows multiple 11–24 MiB full-screen
++/// color/depth/RGBA16F render targets to share one reusable block without oversized-block churn.
++const IMAGE_BLOCK_LEN: u64 = 64 << 20;
++
++/// Granularity for oversized (`> IMAGE_BLOCK_LEN`) image-only placement blocks.
++const LONG_BLOCK_GRANULE: u64 = 4 << 20;
++
++/// Maximum extra slack allowed when reusing a slightly larger idle oversized block.
++const LONG_BLOCK_SLACK: u64 = 16 << 20;
++
++/// Upper bound on empty image-only placement blocks retained idle for immediate reuse on
++/// split-memory-type devices (512 MiB on high-RAM devices, scaled down to 1/16 of heap size on
++/// smaller devices in [`idle_image_budget`]). Excess blocks are evicted LRU asynchronously via
++/// `Loose::TextureBlock`, and all cached idle blocks are dropped immediately on OOM or teardown.
++const IDLE_IMAGE_BYTES_MAX: u64 = 512 << 20;
++const IDLE_IMAGE_BYTES_MIN: u64 = 64 << 20;
++
++/// Effective standard block length for image-only placement blocks, clamped by `max_block_len`.
++fn image_unit_len(max_block_len: u64) -> u64 {
++    IMAGE_BLOCK_LEN.min(max_block_len).max(BLOCK_LEN)
++}
++
++/// Effective idle cache budget for image-only placement blocks: 1/16 of the device's
++/// `DEVICE_LOCAL` memory, clamped to `[IDLE_IMAGE_BYTES_MIN, IDLE_IMAGE_BYTES_MAX]`.
++fn idle_image_budget(device_local_bytes: u64) -> u64 {
++    (device_local_bytes / 16).clamp(IDLE_IMAGE_BYTES_MIN, IDLE_IMAGE_BYTES_MAX)
++}
++
++/// Rounds a texture placement length for image-only blocks: `unit_len` for `len <= unit_len`,
++/// else rounded up to [`LONG_BLOCK_GRANULE`].
++fn image_block_len(len: u64, unit_len: u64) -> u64 {
++    if len <= unit_len {
++        unit_len
++    } else {
++        len.checked_next_multiple_of(LONG_BLOCK_GRANULE)
++            .unwrap_or(len)
++    }
++}
++
++/// Finds the best-fit idle image block index for a texture of `len` bytes: an exact `unit_len`
++/// block (most recently used) for `len <= unit_len`, or the smallest oversized block whose
++/// length covers `len` within [`LONG_BLOCK_SLACK`] of `image_block_len(len, unit_len)`.
++fn pick_idle_index(idle: &[ImageBlock], len: u64, unit_len: u64) -> Option<usize> {
++    if len <= unit_len {
++        return idle.iter().rposition(|b| b.len == unit_len);
++    }
++    let max_len = image_block_len(len, unit_len).saturating_add(LONG_BLOCK_SLACK);
++    idle.iter()
++        .enumerate()
++        .filter(|(_, b)| b.len >= len && b.len <= max_len)
++        .min_by_key(|(_, b)| b.len)
++        .map(|(i, _)| i)
++}
++
+ /// One set of blocks.
+ pub(crate) struct Places {
+-    blocks: Mutex<Vec<PlaceBlock>>,
++    state: Mutex<PlaceState>,
++}
++
++struct PlaceState {
++    blocks: Vec<PlaceBlock>,
++    idle: Vec<ImageBlock>,
++    idle_bytes: u64,
++}
++
++struct ImageBlock {
++    id: BlockId,
++    #[cfg_attr(not(all(test, any(m2v_gpu, m2v_cpu_icd))), allow(dead_code))]
++    allocation: AllocationId,
++    memory: vk::DeviceMemory,
++    len: u64,
++}
++
++enum PlaceBacking {
++    Pool(Memory),
++    Image(ImageBlock),
++}
++
++impl PlaceBacking {
++    fn id(&self) -> BlockId {
++        match self {
++            PlaceBacking::Pool(m) => m.id,
++            PlaceBacking::Image(b) => b.id,
++        }
++    }
++
++    fn device_memory(&self) -> vk::DeviceMemory {
++        match self {
++            PlaceBacking::Pool(m) => m.device_memory(),
++            PlaceBacking::Image(b) => b.memory,
++        }
++    }
++
++    fn base(&self) -> u64 {
++        match self {
++            PlaceBacking::Pool(m) => m.base(),
++            PlaceBacking::Image(_) => 0,
++        }
++    }
++
++    fn len(&self) -> u64 {
++        match self {
++            PlaceBacking::Pool(m) => m.len,
++            PlaceBacking::Image(b) => b.len,
++        }
++    }
++
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    fn allocation(&self) -> AllocationId {
++        match self {
++            PlaceBacking::Pool(m) => m.info().allocation,
++            PlaceBacking::Image(b) => b.allocation,
++        }
++    }
+ }
+ 
+ struct PlaceBlock {
+-    memory: Memory,
++    backing: PlaceBacking,
+     free: Ranges,
+     /// The places taken in it.
+     live: usize,
+@@ -47,7 +160,7 @@ impl PlaceBlock {
+     /// of its length
+     /// ([`Gauges::texture_block_sparse_bytes`](crate::Gauges::texture_block_sparse_bytes)).
+     fn sparse(&self) -> bool {
+-        self.live > 0 && self.placed < self.memory.len / SPARSE
++        self.live > 0 && self.placed < self.backing.len() / SPARSE
+     }
+ 
+     /// Takes or frees a place of `len` bytes (`taken`), moving the sparse gauges with it.
+@@ -70,11 +183,11 @@ impl PlaceBlock {
+         match (was, self.sparse()) {
+             (false, true) => {
+                 counters.rise(Gauge::TextureBlockSparseBlocks);
+-                counters.rise_by(Gauge::TextureBlockSparseBytes, self.memory.len);
++                counters.rise_by(Gauge::TextureBlockSparseBytes, self.backing.len());
+             }
+             (true, false) => {
+                 counters.fall(Gauge::TextureBlockSparseBlocks);
+-                counters.fall_by(Gauge::TextureBlockSparseBytes, self.memory.len);
++                counters.fall_by(Gauge::TextureBlockSparseBytes, self.backing.len());
+             }
+             _ => {}
+         }
+@@ -111,95 +224,235 @@ impl Place {
+ impl Places {
+     pub(crate) fn new() -> Places {
+         Places {
+-            blocks: Mutex::new(Vec::new()),
++            state: Mutex::new(PlaceState {
++                blocks: Vec::new(),
++                idle: Vec::new(),
++                idle_bytes: 0,
++            }),
+         }
+     }
+ 
+-    /// A place of `len` bytes at a multiple of `align`, a power of two, and its block: in a block
+-    /// of the block length, or, where `len` is longer, alone in the block taken for it. Where no
+-    /// block has room, a Private block is taken from the pool, without the lock: of the block
+-    /// length, or of `len` where that is longer.
++    /// A place of `len` bytes at a multiple of `align`, a power of two, and its backing
++    /// `(VkDeviceMemory, base)`: in a block of the block length, or, where `len` is longer, alone
++    /// in the block taken for it. Where no block has room, a block is taken from the pool (when
++    /// optimal images share `MemoryClass::Private`) or reused/allocated on `Core::image_private`
++    /// (when optimal images and buffers use disjoint device-local memory types), without holding
++    /// the lock across allocation.
+     ///
+-    /// Err: what [`Core::take_memory`] returns.
++    /// Err: what [`Core::take_memory`] or [`memory::allocate_image_block`] returns.
+     pub(crate) fn place(
+         &self,
+         core: &Core,
+         len: u64,
+         align: u64,
+-    ) -> Result<(Place, Memory), Error> {
+-        // A place no longer than the block length goes in a block of that length; a longer one
++    ) -> Result<(Place, vk::DeviceMemory, u64), Error> {
++        let split_image_type = core.image_private_memory_type();
++        let use_image_blocks = split_image_type != core.memory_type(MemoryClass::Private);
++        let unit_len = match use_image_blocks {
++            true => image_unit_len(core.max_block_len),
++            false => BLOCK_LEN,
++        };
++        // A place no longer than the unit length goes in a block of that length; a longer one
+         // only in an empty block, the one taken for it, whose bytes past it then stay free.
+-        let serves = |block: &PlaceBlock| match len <= BLOCK_LEN {
+-            true => block.memory.len == BLOCK_LEN,
++        let serves = |block: &PlaceBlock| match len <= unit_len {
++            true => block.backing.len() == unit_len,
+             false => block.live == 0,
+         };
+-        let mut blocks = lock(&self.blocks);
++        let mut state = lock(&self.state);
+         loop {
+-            for block in blocks.iter_mut().filter(|block| serves(block)) {
++            for block in state.blocks.iter_mut().filter(|block| serves(block)) {
+                 // The image's alignment holds in the allocation the block is a range of.
+-                if let Some(offset) = block.free.take_from(len, align, block.memory.base()) {
++                if let Some(offset) = block.free.take_from(len, align, block.backing.base()) {
+                     block.count(core, len, true);
+                     let place = Place {
+-                        block: block.memory.id,
++                        block: block.backing.id(),
+                         offset,
+                         len,
+                     };
+-                    return Ok((place, block.memory));
++                    return Ok((place, block.backing.device_memory(), block.backing.base()));
++                }
++            }
++            if use_image_blocks {
++                if let Some(idx) = pick_idle_index(&state.idle, len, unit_len) {
++                    let image_block = state.idle.remove(idx);
++                    let block_len = image_block.len;
++                    state.idle_bytes = state.idle_bytes.saturating_sub(block_len);
++                    core.counters.fall_by(Gauge::PrivateIdleBytes, block_len);
++                    core.counters
++                        .rise_by(Gauge::TextureBlockHeldBytes, block_len);
++                    state.blocks.push(PlaceBlock {
++                        backing: PlaceBacking::Image(image_block),
++                        free: Ranges::new(block_len),
++                        live: 0,
++                        placed: 0,
++                    });
++                    continue;
+                 }
+             }
+-            drop(blocks);
+-            let taken =
+-                core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+-            let memory = match taken {
+-                Ok(memory) => memory,
+-                // Its spill, which would hold no place, refused by the consumer's host-memory
+-                // limit: no place, as for a block that spilled.
+-                Err(Error::Limit(Limit::HostMemory { .. })) => {
++            drop(state);
++            let backing = if use_image_blocks {
++                let block_len = image_block_len(len, unit_len);
++                // SAFETY: `split_image_type` was chosen from `optimal_image_memory_bits` &
++                // `DEVICE_LOCAL` at device creation, and no pool/places lock is held here.
++                let (id, allocation, memory) =
++                    match unsafe { memory::allocate_image_block(core, block_len, split_image_type) }
++                    {
++                        Ok(made) => made,
++                        Err(Error::Limit(Limit::HostMemory { .. })) => {
++                            return Err(Error::out_of_device_memory());
++                        }
++                        Err(error) => return Err(error),
++                    };
++                PlaceBacking::Image(ImageBlock {
++                    id,
++                    allocation,
++                    memory,
++                    len: block_len,
++                })
++            } else {
++                let taken =
++                    core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
++                let memory = match taken {
++                    Ok(memory) => memory,
++                    // Its spill, which would hold no place, refused by the consumer's host-memory
++                    // limit: no place, as for a block that spilled.
++                    Err(Error::Limit(Limit::HostMemory { .. })) => {
++                        return Err(Error::out_of_device_memory());
++                    }
++                    Err(error) => return Err(error),
++                };
++                // A block that spilled out of device-local memory holds no place: textures then
++                // take memory of their own, and a Managed buffer's device copy a Private block of
++                // its own.
++                if memory.spilled() {
++                    core.pool.give_back(memory);
+                     return Err(Error::out_of_device_memory());
+                 }
+-                Err(error) => return Err(error),
++                PlaceBacking::Pool(memory)
+             };
+-            // A block that spilled out of device-local memory holds no place: textures then take
+-            // memory of their own, and a Managed buffer's device copy a Private block of its own.
+-            if memory.spilled() {
+-                core.pool.give_back(memory);
+-                return Err(Error::out_of_device_memory());
+-            }
+-            blocks = lock(&self.blocks);
++            let block_len = backing.len();
++            state = lock(&self.state);
+             core.counters
+-                .rise_by(Gauge::TextureBlockHeldBytes, memory.len);
+-            blocks.push(PlaceBlock {
+-                memory,
+-                free: Ranges::new(memory.len),
++                .rise_by(Gauge::TextureBlockHeldBytes, block_len);
++            state.blocks.push(PlaceBlock {
++                backing,
++                free: Ranges::new(block_len),
+                 live: 0,
+                 placed: 0,
+             });
+         }
+     }
+ 
+-    /// Frees `place`. Where its block empties, the block goes back to the pool.
++    /// Frees `place`. Where its block empties, a pool block goes back to the pool; an image-only
++    /// block is cached idle up to [`IDLE_IMAGE_BYTES`] (LRU), with evicted or oversized blocks
++    /// freed asynchronously via `Loose::TextureBlock`.
+     pub(crate) fn release(&self, core: &Core, place: Place) {
+-        let mut blocks = lock(&self.blocks);
+-        let Some(index) = (blocks.iter()).position(|block| block.memory.id == place.block) else {
++        let mut state = lock(&self.state);
++        let Some(index) = (state.blocks.iter()).position(|block| block.backing.id() == place.block)
++        else {
+             core.counters.fall_by(Gauge::TextureBlockBytes, place.len);
+             count_unit(core, place.len, false);
+             return;
+         };
+-        let block = &mut blocks[index];
++        let block = &mut state.blocks[index];
+         block.free.give(place.offset, place.len);
+         block.count(core, place.len, false);
+         if block.live == 0 {
+-            let emptied = blocks.remove(index);
+-            drop(blocks);
+-            (core.counters).fall_by(Gauge::TextureBlockHeldBytes, emptied.memory.len);
+-            core.pool.give_back(emptied.memory);
++            let emptied = state.blocks.remove(index);
++            let block_len = emptied.backing.len();
++            (core.counters).fall_by(Gauge::TextureBlockHeldBytes, block_len);
++            match emptied.backing {
++                PlaceBacking::Pool(memory) => {
++                    drop(state);
++                    core.pool.give_back(memory);
++                }
++                PlaceBacking::Image(image_block) => {
++                    let budget = idle_image_budget(core.image_private_heap_bytes);
++                    if block_len <= budget {
++                        state.idle_bytes = state.idle_bytes.saturating_add(block_len);
++                        core.counters.rise_by(Gauge::PrivateIdleBytes, block_len);
++                        state.idle.push(image_block);
++                        let mut evicted = Vec::new();
++                        while state.idle_bytes > budget && !state.idle.is_empty() {
++                            let old = state.idle.remove(0);
++                            state.idle_bytes = state.idle_bytes.saturating_sub(old.len);
++                            core.counters.fall_by(Gauge::PrivateIdleBytes, old.len);
++                            evicted.push(old);
++                        }
++                        drop(state);
++                        for old in evicted {
++                            // SAFETY: evicted idle blocks hold no live places and were retired
++                            // before entering `idle`.
++                            unsafe {
++                                core.pool.give_back_loose(Loose::TextureBlock {
++                                    memory: old.memory,
++                                    bytes: old.len,
++                                });
++                            }
++                        }
++                    } else {
++                        drop(state);
++                        // SAFETY: `block.live == 0`, so every texture placed in this block has
++                        // already retired and been destroyed before releasing its place.
++                        unsafe {
++                            core.pool.give_back_loose(Loose::TextureBlock {
++                                memory: image_block.memory,
++                                bytes: block_len,
++                            });
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    /// Frees any cached idle image-only blocks immediately (called during OOM reclamation).
++    /// Returns whether at least one block was freed.
++    pub(crate) fn drop_idle(&self, core: &Core) -> bool {
++        let idle: Vec<ImageBlock> = {
++            let mut state = lock(&self.state);
++            state.idle_bytes = 0;
++            std::mem::take(&mut state.idle)
++        };
++        if idle.is_empty() {
++            return false;
++        }
++        for block in idle {
++            core.counters.fall_by(Gauge::PrivateIdleBytes, block.len);
++            // SAFETY: idle blocks hold no live places and were only placed here after every
++            // texture in them retired and released its place.
++            unsafe { memory::free_image_block(core, block.memory, block.len) };
++        }
++        true
++    }
++
++    /// Frees every remaining image-only placement block (live or idle) during device teardown.
++    pub(crate) fn free_all(&self, core: &Core) {
++        let (blocks, idle) = {
++            let mut state = lock(&self.state);
++            state.idle_bytes = 0;
++            (
++                std::mem::take(&mut state.blocks),
++                std::mem::take(&mut state.idle),
++            )
++        };
++        for block in blocks {
++            if let PlaceBacking::Image(image_block) = block.backing {
++                // SAFETY: device teardown already waited idle and drained all command buffers.
++                unsafe { memory::free_image_block(core, image_block.memory, image_block.len) };
++            }
++        }
++        for block in idle {
++            core.counters.fall_by(Gauge::PrivateIdleBytes, block.len);
++            // SAFETY: as above.
++            unsafe { memory::free_image_block(core, block.memory, block.len) };
+         }
+     }
+ 
+     /// For the device tests: the blocks of the set.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn blocks(&self) -> usize {
+-        lock(&self.blocks).len()
++        lock(&self.state).blocks.len()
+     }
+ 
+     /// For the device tests: `place`'s memory, as its block's allocation and the place's offset
+@@ -207,11 +460,14 @@ impl Places {
+     /// same; `None` where its block is not in the set.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn memory_of(&self, place: Place) -> Option<(crate::AllocationId, u64)> {
+-        let blocks = lock(&self.blocks);
+-        let block = blocks.iter().find(|block| block.memory.id == place.block)?;
++        let state = lock(&self.state);
++        let block = state
++            .blocks
++            .iter()
++            .find(|block| block.backing.id() == place.block)?;
+         Some((
+-            block.memory.info().allocation,
+-            block.memory.base() + place.offset,
++            block.backing.allocation(),
++            block.backing.base() + place.offset,
+         ))
+     }
+ }
+@@ -289,3 +545,55 @@ impl Ranges {
+         &self.free
+     }
+ }
++
++#[cfg(test)]
++mod image_idle_tests {
++    use super::*;
++
++    fn fake_block(id: u64, len: u64) -> ImageBlock {
++        ImageBlock {
++            id: BlockId(id),
++            allocation: AllocationId::for_test(id),
++            memory: vk::DeviceMemory::null(),
++            len,
++        }
++    }
++
++    #[test]
++    fn image_block_len_buckets_oversized_blocks_to_4_mib() {
++        let unit = IMAGE_BLOCK_LEN;
++        assert_eq!(image_block_len(1, unit), unit);
++        assert_eq!(image_block_len(23_805_952, unit), unit);
++        assert_eq!(image_block_len(unit, unit), unit);
++        assert_eq!(image_block_len(unit + 1, unit), unit + (4 << 20));
++        assert_eq!(image_block_len(81_562_688, unit), 80 << 20);
++        assert_eq!(idle_image_budget(16 << 30), 512 << 20);
++        assert_eq!(idle_image_budget(4 << 30), 256 << 20);
++        assert_eq!(idle_image_budget(512 << 20), 64 << 20);
++    }
++
++    #[test]
++    fn pick_idle_index_prefers_exact_standard_and_best_fit_oversized() {
++        let unit = IMAGE_BLOCK_LEN;
++        let idle = vec![
++            fake_block(1, unit),
++            fake_block(2, 128 << 20),
++            fake_block(3, 80 << 20),
++            fake_block(4, unit),
++            fake_block(5, 88 << 20),
++        ];
++        // Standard <= 64 MiB picks most recent 64 MiB block.
++        assert_eq!(pick_idle_index(&idle, 4096, unit), Some(3));
++        assert_eq!(pick_idle_index(&idle, 23_805_952, unit), Some(3));
++        assert_eq!(pick_idle_index(&idle, unit, unit), Some(3));
++        // Oversized 77.8 MiB picks smallest fitting block (80 MiB, index 2).
++        assert_eq!(pick_idle_index(&idle, 81_562_688, unit), Some(2));
++        // Oversized 82 MiB skips 80 MiB and picks 88 MiB (index 4).
++        assert_eq!(pick_idle_index(&idle, 82 << 20, unit), Some(4));
++        // Oversized 65 MiB (bucket 68 MiB, slack +16 MiB = 84 MiB) will not take 128 MiB.
++        assert_eq!(
++            pick_idle_index(&[fake_block(2, 128 << 20)], 65 << 20, unit),
++            None
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 3fbbc48b469bfacdb102b6b3f2b2d9f7459f8a69..933723a8a98101fccd5b419b5a679e0f4a4f10b0 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6446,7 +6446,7 @@ impl Made {
+         // does not require an allocation of its own for it (preferring one is no reason): one of
+         // its own length where it is longer than a block.
+         let placed = dedicated.requires_dedicated_allocation == vk::FALSE
+-            && bits & (1 << core.memory_type(MemoryClass::Private)) != 0;
++            && bits & (1 << core.image_private_memory_type()) != 0;
+         // Where the device-local memory has no texture block left, memory of its own.
+         let pooled = match placed && matches!(bind, Bind::Pooled) {
+             true => match (core.places).place(core, requirements.size, requirements.alignment) {
+@@ -6524,12 +6524,8 @@ impl Made {
+             let fit = heap_fit(core, d, class, &requirements, dedicated)?;
+             let at = heap_place(heap, offset, fit, base, block_len)?;
+             (Backing::InBlock, memory, at)
+-        } else if let Some((place, block)) = pooled {
+-            (
+-                Backing::Placed(place),
+-                block.device_memory(),
+-                block.base() + place.offset,
+-            )
++        } else if let Some((place, memory, base)) = pooled {
++            (Backing::Placed(place), memory, base + place.offset)
+         } else {
+             // Vulkan gives every image of no external handle type a device-local type.
+             let local = bits & core.device_local;

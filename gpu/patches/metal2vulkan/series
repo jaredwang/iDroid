@@ -113,3 +113,6 @@ Forward-scalar-fragment-colors-from-known-struct-mem.patch
 A-heap-texture-that-needs-an-allocation-of-its-own-g.patch
 Textures-and-samplers-bound-at-program-scope-are-par.patch
 Zero-heap-textures-backed-by-their-own-allocations.patch
+Runtime-widen-non-coherent-host-pointer-imports-acro.patch
+Runtime-re-import-non-coherent-host-pages-for-explic.patch
+Runtime-pool-optimal-textures-in-image-compatible-de.patch

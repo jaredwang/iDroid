@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sat, 19 Dec 2026 23:16:35 +0800
+Subject: [PATCH] Runtime: widen non-coherent host-pointer imports across
+ identical SLC memory groups
+
+On multi-SLC-group Mali drivers (e.g. Mali-G2-Ultra-NX MC16 v1.r56p0 on
+XRing O3), the device exposes 7 memory groups on heap 0 (group 0 plus six
+vendor SLC groups) and routes FLOOR_BUFFER_USAGE to group 6 (types 8 and 14,
+0x4100), while vkGetMemoryHostPointerPropertiesEXT only reports group 0's
+non-coherent cached type (type 1, 0x2). Because 0x2 & 0x4100 == 0, every
+host-pointer import was refused with Limit::ImportType before vkAllocateMemory,
+forcing reims-vgpu onto its CPU-copied fallback.
+
+When non_coherent_host_import is active (aarch64 Android PIPT caches + ARM
+proprietary Mali/PanVK + active Shared Coherence) and offered & listed == 0,
+widen non-coherent HOST_VISIBLE bits in offered to memory types on the exact
+same heap_index with identical property_flags (never widening HOST_COHERENT
+types, whose flush/invalidate calls are driver no-ops on CPU-cached host
+pages). Existing vkAllocateMemory + vkBindBufferMemory + dynamic in-place
+vkMapMemory == host_pointer verification still guards every import.
+
+Verified on Mali-G2-Ultra-NX MC16 (v1.r56p0) with 4 MiB bidirectional
+cross-process memfd coherence stress tests (0 / 1,048,576 mismatches on
+type 14 with flush/invalidate).
+
+Upstream-Status: Pending
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/import.rs     |  65 ++++++++++-
+ .../metal2vulkan-runtime/src/tests/import.rs  | 102 +++++++++++++++++-
+ 2 files changed, 165 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..729f11894f379927ad1f1e94b231e572932a1042 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -99,6 +99,12 @@ pub(crate) struct Imports {
+     /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+     /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
+     pub(crate) non_coherent_host_import: bool,
++    /// For each memory type index, the bitmask of every memory type on the same heap with the
++    /// exact same `property_flags` (0 past the device's types). Used under
++    /// `non_coherent_host_import` on multi-SLC-group Mali drivers whose
++    /// `vkGetMemoryHostPointerPropertiesEXT` only reports group 0's cached type while buffers and
++    /// images list a sibling SLC group's identical-flags type.
++    pub(crate) same_property_types: [u32; vk::MAX_MEMORY_TYPES],
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+     pub(crate) dma_buf_types: DmaBufTypes,
+@@ -211,6 +217,7 @@ impl Imports {
+                 )
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
++        let same_property_types = same_property_types(memory.memory_types_as_slice());
+         #[cfg(unix)]
+         let dma_buf_types = DmaBufTypes::of(memory.memory_types_as_slice());
+         Imports {
+@@ -223,6 +230,7 @@ impl Imports {
+             host_visible,
+             host_cached,
+             non_coherent_host_import,
++            same_property_types,
+             #[cfg(unix)]
+             dma_buf_types,
+         }
+@@ -588,6 +596,53 @@ pub(crate) fn dma_buf_type(
+     (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
+ }
+ 
++/// For each memory type index in `types`, the bitmask of every memory type sharing the exact
++/// same `(heap_index, property_flags)` pair; 0 past `types.len()`.
++pub(crate) fn same_property_types(types: &[vk::MemoryType]) -> [u32; vk::MAX_MEMORY_TYPES] {
++    std::array::from_fn(|index| {
++        types.get(index).map_or(0, |kind| {
++            (0u32..)
++                .zip(types)
++                .filter(|(_, other)| {
++                    other.heap_index == kind.heap_index
++                        && other.property_flags == kind.property_flags
++                })
++                .fold(0, |bits, (other, _)| bits | (1 << other))
++        })
++    })
++}
++
++/// Widens non-coherent `HOST_VISIBLE` bits in `offered` to their identical-`(heap_index,
++/// property_flags)` siblings when `offered & listed == 0` and `allow_non_coherent` holds.
++///
++/// Some ARM Mali SoCs expose multiple System Level Cache (SLC) memory groups as distinct memory
++/// type indices on the same heap with identical `property_flags`, routing different buffer/image
++/// usages to different groups while `vkGetMemoryHostPointerPropertiesEXT` only reports group 0's
++/// non-coherent cached type. `HOST_COHERENT` types are never widened: importing cached host pages
++/// into a `HOST_COHERENT` type causes the driver to elide cache maintenance and leaves stale data.
++pub(crate) fn widen_non_coherent_offered(
++    offered: u32,
++    listed: u32,
++    coherent: u32,
++    host_visible: u32,
++    allow_non_coherent: bool,
++    same_property_types: &[u32; vk::MAX_MEMORY_TYPES],
++) -> u32 {
++    if !allow_non_coherent || (offered & listed) != 0 {
++        return offered;
++    }
++    let mut non_coherent = offered & host_visible & !coherent;
++    let mut widened = offered;
++    while non_coherent != 0 {
++        let index = non_coherent.trailing_zeros() as usize;
++        non_coherent &= non_coherent - 1;
++        if let Some(&siblings) = same_property_types.get(index) {
++            widened |= siblings & host_visible & !coherent;
++        }
++    }
++    widened
++}
++
+ /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
+ /// requirements `listed` and that is one of the `coherent` types.
+ pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32> {
+@@ -1065,11 +1120,19 @@ impl Device {
+         .map_err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT"))?;
+         let needs = memory::import_requirements(core, len, handle.vk());
+         let offered = properties.memory_type_bits;
+-        let (index, vk_mapped) = host_type_for(
++        let effective_offered = widen_non_coherent_offered(
+             offered,
+             needs.memory_type_bits,
+             core.imports.coherent,
+             core.imports.host_visible,
++            core.imports.non_coherent_host_import,
++            &core.imports.same_property_types,
++        );
++        let (index, vk_mapped) = host_type_for(
++            effective_offered,
++            needs.memory_type_bits,
++            core.imports.coherent,
++            core.imports.host_visible,
+             core.imports.host_cached,
+             core.imports.non_coherent_host_import,
+         )
+diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
+index c41822beeeed7f203eb090a9ec8db7e2042def6b..e98bf374385779d2dba0bd3c905f178c9e8a7473 100644
+--- a/crates/metal2vulkan-runtime/src/tests/import.rs
++++ b/crates/metal2vulkan-runtime/src/tests/import.rs
+@@ -13,7 +13,7 @@
+ //! coherence, alone and several behind one buffer, with nothing imported, while host memory of
+ //! the same length takes the host-memory rule's answer.
+ 
+-use crate::import::{host_type, host_type_for};
++use crate::import::{host_type, host_type_for, same_property_types, widen_non_coherent_offered};
+ #[cfg(unix)]
+ use crate::{ImportHandle, Limit};
+ 
+@@ -347,6 +347,106 @@ fn host_memory_falls_back_to_non_coherent_when_coherence_is_active() {
+     );
+ }
+ 
++/// On multi-SLC-group Mali drivers (e.g. Mali-G2-Ultra-NX MC16 v1.r56p0 on XRing O3), group 0
++/// holds types 0/1/2 and six vendor SLC groups repeat coherent (3..8), cached (9..14) and lazy
++/// (15..20) on heap 0 (plus protected type 21 on heap 1). `vkGetMemoryHostPointerPropertiesEXT`
++/// reports only group 0's cached bit (0x00000002, type 1) while `FLOOR_BUFFER_USAGE` lists group 6
++/// (0x00004100, types 8 and 14). Under `allow_non_coherent`, widening `offered` across identical
++/// `(heap_index, property_flags)` siblings recovers type 14 without ever adding `HOST_COHERENT`
++/// types, without crossing heaps, and without changing behavior when `allow_non_coherent` is false
++/// or when `offered & listed` is already non-zero.
++#[test]
++fn non_coherent_host_import_widens_across_identical_slc_siblings_only() {
++    use ash::vk::MemoryPropertyFlags as F;
++    let coh = F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT;
++    let cached = F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_CACHED;
++    let lazy = F::DEVICE_LOCAL | F::LAZILY_ALLOCATED;
++    let prot = F::DEVICE_LOCAL | F::PROTECTED;
++    let mk = |flags, heap| {
++        ash::vk::MemoryType::default()
++            .property_flags(flags)
++            .heap_index(heap)
++    };
++    let types = [
++        mk(coh, 0),    // 0
++        mk(cached, 0), // 1
++        mk(lazy, 0),   // 2
++        mk(coh, 0),    // 3
++        mk(coh, 0),    // 4
++        mk(coh, 0),    // 5
++        mk(coh, 0),    // 6
++        mk(coh, 0),    // 7
++        mk(coh, 0),    // 8
++        mk(cached, 0), // 9
++        mk(cached, 0), // 10
++        mk(cached, 0), // 11
++        mk(cached, 0), // 12
++        mk(cached, 0), // 13
++        mk(cached, 0), // 14
++        mk(lazy, 0),   // 15
++        mk(lazy, 0),   // 16
++        mk(lazy, 0),   // 17
++        mk(lazy, 0),   // 18
++        mk(lazy, 0),   // 19
++        mk(lazy, 0),   // 20
++        mk(prot, 1),   // 21
++    ];
++    let siblings = same_property_types(&types);
++    let coherent = 0x0000_01f9u32;
++    let host_visible = 0x0000_7ffbu32;
++    let host_cached = 0x0000_7e02u32;
++    assert_eq!(siblings[1], host_cached);
++    assert_eq!(siblings[14], host_cached);
++    assert_eq!(siblings[0], coherent);
++
++    let offered = 0x0000_0002u32; // type 1
++    let listed = 0x0000_4100u32; // types 8 (coherent) and 14 (cached)
++
++    // Gated off: no widening, import refused.
++    let kept = widen_non_coherent_offered(offered, listed, coherent, host_visible, false, &siblings);
++    assert_eq!(kept, offered);
++    assert_eq!(
++        host_type_for(kept, listed, coherent, host_visible, host_cached, false),
++        None
++    );
++
++    // Gated on: widens type 1 -> all cached siblings on heap 0 (never coherent types), picks 14.
++    let widened =
++        widen_non_coherent_offered(offered, listed, coherent, host_visible, true, &siblings);
++    assert_eq!(widened, host_cached);
++    assert_eq!(widened & coherent, 0);
++    assert_eq!(
++        host_type_for(widened, listed, coherent, host_visible, host_cached, true),
++        Some((14, true))
++    );
++
++    // If `listed` only contains a HOST_COHERENT sibling (type 8), never selects it.
++    assert_eq!(
++        host_type_for(widened, 1 << 8, coherent, host_visible, host_cached, true),
++        None
++    );
++
++    // If `offered` only had a HOST_COHERENT type (type 0), widening must NOT widen it.
++    let coh_only =
++        widen_non_coherent_offered(1 << 0, listed, coherent, host_visible, true, &siblings);
++    assert_eq!(coh_only, 1 << 0);
++
++    // If `offered & listed` is already non-zero, returns `offered` unchanged.
++    assert_eq!(
++        widen_non_coherent_offered(offered, 0b11, coherent, host_visible, true, &siblings),
++        offered
++    );
++
++    // Sibling on a different heap with identical flags must NEVER be joined.
++    let split_heaps = [mk(cached, 0), mk(cached, 1)];
++    let split_siblings = same_property_types(&split_heaps);
++    assert_eq!(split_siblings[0], 0b01);
++    assert_eq!(
++        widen_non_coherent_offered(0b01, 0b10, 0, 0b11, true, &split_siblings),
++        0b01
++    );
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
+     use crate::memory::Release;
