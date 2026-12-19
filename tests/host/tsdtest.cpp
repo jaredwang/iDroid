@@ -25,6 +25,7 @@ const uint64_t stub = base + span - std::max<uint64_t>(vm::kPage, getpagesize())
 static bool room, used;
 
 namespace idroid {
+char g_exe_path[1024];
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
 void fatal(const char*, ...) { std::abort(); }

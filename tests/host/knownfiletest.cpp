@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include "../../kernel/loader.cpp"
 
+namespace idroid {
+char g_exe_path[1024];
+}
+
 using namespace idroid::loader;
 
 static void protect_table(int prot) {

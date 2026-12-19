@@ -37,6 +37,10 @@
 #include "trap.h"
 #include "vm.h"
 
+namespace idroid {
+extern char g_exe_path[1024];
+}
+
 namespace idroid::loader {
 
 SharedCache g_cache;
@@ -62,6 +66,7 @@ struct WrMap {
 
 char g_cache_dir[256];
 char g_cache_main_name[64] = "dyld_shared_cache_arm64e";
+bool g_corecrypto_rewritten = false;
 
 // The cache's executable mappings, and the regions next to them that hold PACGA stubs
 // (reserve_pacga_regions). Inherited across fork and kept across exec with the cache.
@@ -814,6 +819,50 @@ void hide_disk_overridden_cache_dylib(const char* guest_path) {
   }
 }
 
+// Plain equivalent of an ARMv9.5 FEAT_PAuth_LR / FEAT_CPA / TPRO / MTE-IRG instruction,
+// or 0 where insn needs no rewrite. Matches tools/fwprep/cache.go:plainPauth.
+uint32_t rewrite_pauth_lr_word(uint32_t insn) {
+  if ((insn & 0xFFFFDBFFu) == 0xDAC183FEu ||  // PAC{I,NBI}{A,B}SPPC
+      (insn & 0xFFFFCBFFu) == 0xDAC18BFEu ||  // {PAC,AUT}I{A,B}171615
+      (insn & 0xFFFFF81Fu) == 0xDAC1901Eu ||  // AUTI{A,B}SPPCR Xm
+      (insn & 0xFFC0001Fu) == 0xF380001Fu ||  // AUTI{A,B}SPPC #imm
+      (insn & 0xFFF80000u) == 0xD5900000u) {  // Apple TPRO tchangeb/tchangef
+    return 0xD503201Fu;  // nop
+  }
+  if ((insn & 0xFFC0001Fu) == 0x5500001Fu ||  // RET{AA,AB}SPPC #imm
+      (insn & 0xFFFFFBE0u) == 0xD65F0BE0u) {  // RET{AA,AB}SPPCR Xm
+    return 0xD65F03C0u;  // ret
+  }
+  if ((insn & 0xFFE0E000u) == 0x9A002000u ||  // ADDPT (FEAT_CPA)
+      (insn & 0xFFE0E000u) == 0xDA002000u) {  // SUBPT (FEAT_CPA)
+    const bool is_sub = (insn >> 30) & 1u;
+    const uint32_t rm = (insn >> 16) & 31u, imm3 = (insn >> 10) & 7u;
+    const uint32_t rn = (insn >> 5) & 31u, rd = insn & 31u;
+    if (rn != 31u && rd != 31u)
+      return (is_sub ? 0xCB000000u : 0x8B000000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+    if (imm3 <= 4u)
+      return (is_sub ? 0xCB206000u : 0x8B206000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
+    return 0;
+  }
+  if ((insn & 0xFFE00000u) == 0x9B600000u) {  // MADDPT/MSUBPT (FEAT_CPA)
+    return insn & ~0x00600000u;
+  }
+  if ((insn & 0xFFE0FC00u) == 0x9AC01000u) {  // MTE IRG Xd, Xn, Xm
+    const uint32_t rn = (insn >> 5) & 31u, rd = insn & 31u;
+    return 0x91000000u | (rn << 5) | rd;  // add xd|sp, xn|sp, #0
+  }
+  return 0;
+}
+
+// Keep libcorecrypto.dylib's __TEXT verbatim in launchd (which forks cc_fips_test
+// and shares read-only cache pages) and in cc_fips_test itself, which verifies
+// libcorecrypto.dylib's FIPS_POST HMAC over its __TEXT at boot.
+bool needs_clean_corecrypto() {
+  const std::string_view exe(g_exe_path);
+  return exe == "/sbin/launchd" || exe == "/usr/libexec/cc_fips_test" ||
+         exe.ends_with("/cc_fips_test");
+}
+
 // The code of corecrypto, which checks it against a digest as iOS boots (FIPS_POST, whose
 // failure is launchd's panic).
 void leave_corecrypto_alone() {
@@ -836,6 +885,70 @@ void leave_corecrypto_alone() {
       }
       at += rd<uint32_t>(c + 4);
     }
+  }
+}
+
+// For non-FIPS processes on arm64e_x1 caches, rewrite libcorecrypto.dylib's pure
+// instruction sections in private CoW pages and lift the CSSC slab exclusion so
+// TLS/ECDSA/RSA no longer trap SIGILL thousands of times per verification.
+void rewrite_corecrypto_pauth_lr() {
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(g_cache.base + 0x1c0), sizeof images);
+  if (images[1] == 0 || images[1] > 20000) return;
+  for (uint32_t i = 0; i < images[1]; ++i) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(g_cache.base + images[0] + i * sizeof info), sizeof info);
+    if (strcmp(reinterpret_cast<const char*>(g_cache.base + info.path_offset),
+               "/usr/lib/system/libcorecrypto.dylib") != 0)
+      continue;
+    const auto* mh = reinterpret_cast<const uint8_t*>(info.address);
+    if (rd<uint32_t>(mh) != 0xFEEDFACFu) return;
+    const uint32_t ncmds = rd<uint32_t>(mh + 16), size = rd<uint32_t>(mh + 20);
+    uint64_t total_hits = 0;
+    uint32_t buf[vm::kPage / 4];
+    for (uint32_t at = 0, k = 0; k < ncmds && at + 72 <= size; ++k) {
+      const uint8_t* c = mh + 32 + at;
+      const uint32_t cmd = rd<uint32_t>(c), cmdsize = rd<uint32_t>(c + 4);
+      if (cmdsize < 8 || at + cmdsize > size) break;
+      if (cmd == 0x19 && cmdsize >= 72 && strncmp(reinterpret_cast<const char*>(c + 8), "__TEXT", 16) == 0) {
+        const uint32_t nsects = rd<uint32_t>(c + 64);
+        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80 <= cmdsize; ++s) {
+          const uint8_t* sect = c + 72 + s * 80;
+          const uint64_t saddr = rd<uint64_t>(sect + 32);
+          const uint64_t ssize = rd<uint64_t>(sect + 40);
+          const uint32_t sflags = rd<uint32_t>(sect + 64);
+          if ((sflags & (0x80000000u | 0x00000400u)) == 0) continue;
+          for (uint64_t cur = saddr, end = saddr + (ssize & ~3ull); cur < end;) {
+            const uint64_t page_end = vm::round_down(cur) + vm::kPage;
+            const uint64_t chunk_end = std::min(end, page_end);
+            const size_t nbytes = static_cast<size_t>(chunk_end - cur);
+            const size_t nwords = nbytes / 4;
+            memcpy(buf, reinterpret_cast<const void*>(cur), nbytes);
+            uint64_t page_hits = 0;
+            for (size_t w = 0; w < nwords; ++w) {
+              if (uint32_t rep = rewrite_pauth_lr_word(buf[w])) {
+                buf[w] = rep;
+                ++page_hits;
+              }
+            }
+            if (page_hits && vm::write_code(cur, buf, nbytes, true)) {
+              total_hits += page_hits;
+            }
+            cur = chunk_end;
+          }
+        }
+      }
+      at += cmdsize;
+    }
+    if (total_hits || isa_compat::wants_slabs()) {
+      if (isa_compat::wants_slabs()) isa_compat::leave_alone(0, 0);
+      g_corecrypto_rewritten = true;
+    }
+    if (total_hits) {
+      ILOG(kLoad, "corecrypto: rewrote %llu PAuth_LR/CPA insns for %s",
+           (unsigned long long)total_hits, g_exe_path);
+    }
+    return;
   }
 }
 
@@ -1044,6 +1157,7 @@ void map_shared_cache(const char* guest_dir) {
   g_ncode_maps = 0;
   g_cache_ready = false;
   g_cache_overflow = false;
+  g_corecrypto_rewritten = false;
   isa_compat::reset_slabs();
   g_nexec_maps = 0;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
@@ -1097,10 +1211,12 @@ void map_shared_cache(const char* guest_dir) {
   // The PACGA stubs' regions start right after each code mapping; isa_compat's slabs take
   // the first free room after them.
   reserve_pacga_regions();
+  const bool clean_cc = needs_clean_corecrypto();
   if (isa_compat::wants_slabs()) {
     reserve_isa_slabs();
-    leave_corecrypto_alone();
+    if (clean_cc) leave_corecrypto_alone();
   }
+  if (!clean_cc) rewrite_corecrypto_pauth_lr();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
     uint64_t dlen = vm::round_up(g_cache.dynamic_size);
@@ -1186,8 +1302,10 @@ bool is_pacga_branch(uint64_t site, uint32_t insn) {
 void reset_and_map_shared_cache(const char* guest_dir) {
   // One thread now: a lock another thread held at fork is no one's.
   g_pacga_lock.clear();
+  const bool clean_cc = needs_clean_corecrypto();
   if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
-      !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+      !vm::ro_cache_dirty() && !(clean_cc && g_corecrypto_rewritten) &&
+      strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     isa_compat::reset_exe_slabs();
     g_nknown = 0;
@@ -1206,6 +1324,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
       }
       close(fd);
     }
+    if (!clean_cc && !g_corecrypto_rewritten) rewrite_corecrypto_pauth_lr();
     ILOG(kLoad, "shared cache reused (%d ro ranges kept, %d wr maps from %d files)",
          g_nro_ranges, g_nwr_maps, g_nwr_files);
     return;
@@ -1273,37 +1392,8 @@ void rewrite_pauth_lr_sections(const uint8_t* seg_cmd, uint32_t seg_cmd_size, ui
     auto* w = reinterpret_cast<uint32_t*>(saddr);
     uint64_t n = ssize / 4;
     for (uint64_t i = 0; i < n; ++i) {
-      uint32_t insn = w[i];
-      if ((insn & 0xFFFFDBFFu) == 0xDAC183FEu ||  // PAC{I,NBI}{A,B}SPPC
-          (insn & 0xFFFFCBFFu) == 0xDAC18BFEu ||  // {PAC,AUT}I{A,B}171615
-          (insn & 0xFFFFF81Fu) == 0xDAC1901Eu ||  // AUTI{A,B}SPPCR Xm
-          (insn & 0xFFC0001Fu) == 0xF380001Fu) {  // AUTI{A,B}SPPC #imm
-        w[i] = 0xD503201Fu;  // nop
-        ++hits;
-      } else if ((insn & 0xFFC0001Fu) == 0x5500001Fu ||  // RET{AA,AB}SPPC #imm
-                 (insn & 0xFFFFFBE0u) == 0xD65F0BE0u) {  // RET{AA,AB}SPPCR Xm
-        w[i] = 0xD65F03C0u;  // ret
-        ++hits;
-      } else if ((insn & 0xFFE0E000u) == 0x9A002000u ||  // ADDPT (FEAT_CPA)
-                 (insn & 0xFFE0E000u) == 0xDA002000u) {  // SUBPT (FEAT_CPA)
-        bool is_sub = (insn >> 30) & 1u;
-        uint32_t rm = (insn >> 16) & 31u, imm3 = (insn >> 10) & 7u, rn = (insn >> 5) & 31u, rd = insn & 31u;
-        if (rn != 31u && rd != 31u) {
-          w[i] = (is_sub ? 0xCB000000u : 0x8B000000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
-          ++hits;
-        } else if (imm3 <= 4u) {
-          w[i] = (is_sub ? 0xCB206000u : 0x8B206000u) | (rm << 16) | (imm3 << 10) | (rn << 5) | rd;
-          ++hits;
-        }
-      } else if ((insn & 0xFFE00000u) == 0x9B600000u) {  // MADDPT/MSUBPT (FEAT_CPA)
-        w[i] = insn & ~0x00600000u;
-        ++hits;
-      } else if ((insn & 0xFFF80000u) == 0xD5900000u) {  // Apple TPRO tchangeb/tchangef
-        w[i] = 0xD503201Fu;  // nop
-        ++hits;
-      } else if ((insn & 0xFFE0FC00u) == 0x9AC01000u) {  // MTE IRG Xd, Xn, Xm
-        uint32_t rn = (insn >> 5) & 31u, rd = insn & 31u;
-        w[i] = 0x91000000u | (rn << 5) | rd;  // add xd|sp, xn|sp, #0
+      if (uint32_t rep = rewrite_pauth_lr_word(w[i])) {
+        w[i] = rep;
         ++hits;
       }
     }

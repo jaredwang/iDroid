@@ -17,6 +17,7 @@ static ssize_t pread(int fd, void* dst, size_t size, off_t offset) {
 #include "../../kernel/loader.cpp"
 
 static bool test_mac;
+char idroid::g_exe_path[1024];
 bool idroid::identity::mac() { return test_mac; }
 uint32_t idroid::g_log_mask;
 void idroid::logf(const char*, ...) {}
@@ -78,4 +79,32 @@ static void check_macho_header() {
   printf("Mach-O headers: 1 pread each for executable and dyld, short reads and fat32/64 selection ok\n");
 }
 
-int main() { check_macho_header(); }
+static void check_corecrypto_rewrite_helpers() {
+  using namespace idroid::loader;
+  // FEAT_PAuth_LR / FEAT_CPA / TPRO / IRG instructions map to plain ARM64 equivalents.
+  assert(rewrite_pauth_lr_word(0xDAC183FEu) == 0xD503201Fu);  // PACIASPPC -> NOP
+  assert(rewrite_pauth_lr_word(0xF380001Fu) == 0xD503201Fu);  // AUTIASPPC #imm -> NOP
+  assert(rewrite_pauth_lr_word(0x5500001Fu) == 0xD65F03C0u);  // RETAASPPC #imm -> RET
+  assert(rewrite_pauth_lr_word(0xD65F0BE0u) == 0xD65F03C0u);  // RETAASPPCR x0 -> RET
+  assert(rewrite_pauth_lr_word(0x9A022020u) == 0x8B020020u);  // ADDPT x0, x1, x2 -> ADD x0, x1, x2
+  assert(rewrite_pauth_lr_word(0xDA022020u) == 0xCB020020u);  // SUBPT x0, x1, x2 -> SUB x0, x1, x2
+  assert(rewrite_pauth_lr_word(0x9B620020u) == 0x9B020020u);  // MADDPT -> MADD
+  assert(rewrite_pauth_lr_word(0xD503201Fu) == 0u);           // NOP untouched
+  assert(rewrite_pauth_lr_word(0xD65F03C0u) == 0u);           // RET untouched
+
+  // Only launchd and cc_fips_test must keep libcorecrypto.dylib verbatim for FIPS_POST.
+  strcpy(idroid::g_exe_path, "/sbin/launchd");
+  assert(needs_clean_corecrypto());
+  strcpy(idroid::g_exe_path, "/usr/libexec/cc_fips_test");
+  assert(needs_clean_corecrypto());
+  strcpy(idroid::g_exe_path, "/usr/libexec/trustd");
+  assert(!needs_clean_corecrypto());
+  strcpy(idroid::g_exe_path, "/Applications/MobileSafari.app/MobileSafari");
+  assert(!needs_clean_corecrypto());
+  idroid::g_exe_path[0] = '\0';
+}
+
+int main() {
+  check_macho_header();
+  check_corecrypto_rewrite_helpers();
+}
