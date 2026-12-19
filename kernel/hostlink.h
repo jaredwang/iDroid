@@ -30,15 +30,17 @@
 //     not the phone's main panel (a foldable's inner one); u32 0, u32 0. Sent before the
 //     power message when it changes, never by a server with one panel;
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation, 6 barometer, 7 proximity, 8 ambient light), u32
+//     4 device motion, 5 orientation, 6 ambient light, 7 barometer, 8 proximity), u32
 //     microseconds between the samples iOS wants of it, 0: none (sensor off), u32 0. A sensor
-//     that reports on change (proximity, ambient light) is on at any rate but 0. Sent when it changes and, for the sensors that are on, to
+//     that reports on change (ambient light, proximity) is on at any rate but 0. Sent when it changes and, for the sensors that are on, to
 //     a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
 //     width * height * 4 bytes of RGBA8888 (sent when the cursor pixels change);
 //   a hardware cursor position: u32 'IDCP', u32 (x_i16 | y_i16 << 16),
 //     u32 (w_u16 | h_u16 << 16), u32 ((visible ? 0x80000000 : 0) | panel_w | (panel_h << 16))
-//     in framebuffer pixels (sent immediately without the CPU scanout frame rate cap).
+//     in framebuffer pixels (sent immediately without the CPU scanout frame rate cap);
+//   a display colour matrix: u32 'IDCX', u32 sequence, two zero words, then nine
+//     row-major f32 coefficients acting on linear RGB. Sent to opted-in clients.
 // Client to server, 20 bytes each but 'IDDM', 'IDKB', 'IDMD', 'IDMR', 'IDGD', 'IDGT' and 'IDGP':
 //   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //     f32 y (0..1 across the panel, origin top left);
@@ -81,9 +83,8 @@
 //     about the axis seen from its end), microtesla. Orientation: x is which way up the phone
 //     is held, as UIDeviceOrientation numbers it (1 portrait, 2 upside down, 3 landscape with
 //     the top to the left, 4 to the right, 5 face up, 6 face down), sent when it changes.
-//     Barometer: x the air's pressure in kilopascals. Proximity: x 1 while something is near
-//     the screen, 0 when nothing is, sent when it changes. Ambient light: x the illuminance in
-//     lux, y the light's correlated colour temperature in kelvin (0: not known);
+//     Ambient light: CIE X, Y, Z with Y in lux. Barometer: x the air's pressure in kilopascals.
+//     Proximity: x 1 while something is near the screen, 0 when nothing is, sent when it changes;
 //   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
@@ -97,14 +98,16 @@
 //     motion; 0: discrete jump);
 //   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
 //     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
-//     do not receive cursor packets.
+//     do not receive cursor packets;
+//   display colour opt-in: u32 'IDCO', u32 enable (1: send 'IDCX', 0: omit), then zeros.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
 //
 // The speaker ends at a second socket: --audio-socket, and on TCP the port after the
 // panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes
 // for the built-in speaker to /dev/idroid-audio: 16 bytes that say what the samples are
-// (u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample), then interleaved PCM,
+// (u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample), then interleaved PCM
+// (16 = signed integer, 32 = IEEE float, both little endian),
 // one write per IO cycle while there is sound. The process that opens the device
 // (audiomxd) serves the socket: a client gets the 16 bytes, then the samples as they are
 // played. One that does not keep up loses whole cycles, never part of one.
@@ -145,10 +148,11 @@ extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, 
 extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
-// The motion sensors, by their number in 'IDSR' and 'IDSN'.
+// The host's sensors, by their number in 'IDSR' and 'IDSN'. The ambient light sensor's samples
+// are the light's CIE XYZ, Y in lux.
 enum Sensor : int {
   kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5,
-  kBarometer = 6, kProximity = 7, kAmbientLight = 8
+  kAmbientLight = 6, kBarometer = 7, kProximity = 8
 };
 inline constexpr int kSensors = 8;
 
@@ -307,6 +311,9 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // that takes those too reads it.
 void changed(bool shown_by_host = false);
 void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba);
+// The display's colour matrix (IOMobileFramebufferSetMatrix: Night Shift, True Tone), row-major,
+// out = m · in on linear RGB. Clients that opt in get the latest, and it again on connecting.
+void color_matrix(const float m[9]);
 void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, uint32_t panel_h,
                 bool visible);
 

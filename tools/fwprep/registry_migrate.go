@@ -145,6 +145,8 @@ func migrateRegistry(dir string) error {
 				replace = gamepadService
 			case name == vStr("mouse"):
 				replace = mouseService
+			case name == vStr("als"):
+				replace = lightService
 			default:
 				continue
 			}
@@ -158,7 +160,9 @@ func migrateRegistry(dir string) error {
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
-		for _, n := range append(motionServices(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{})) {
+		want := append(motionServices(&ids{}), environmentServices(&ids{})...)
+		want = append(want, ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{}))
+		for _, n := range want {
 			if !names[vStr(n.name)] {
 				n.id = next.take()
 				services = append(services, nodeValue(n))

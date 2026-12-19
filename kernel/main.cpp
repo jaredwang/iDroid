@@ -17,6 +17,8 @@
 #include "aks.h"
 #include "avc.h"
 #include "battery.h"
+#include "bluetooth.h"
+#include "bluetooth_audio.h"
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "device_id.h"
@@ -56,7 +58,8 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--bluetooth-socket PATH] "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
@@ -145,6 +148,11 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
+    else if (!strcmp(argv[i], "--dynamic-island") && i + 1 < argc) {
+      const char* how = argv[++i];
+      if (strcmp(how, "always") && strcmp(how, "activities")) usage();
+      iokit::g_dynamic_island = true;
+    }
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
       const char* path = argv[++i];
@@ -163,6 +171,7 @@ int main(int argc, char** argv) {
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
       }
     }
+    else if (!strcmp(argv[i], "--bluetooth-socket") && i + 1 < argc) bluetooth::socket_path = argv[++i];
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
@@ -239,6 +248,15 @@ int main(int argc, char** argv) {
   threads::qos_nice_init();
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (bluetooth::socket_path) {
+    // Keep the idle VM fallback for other roots or a developer's own transport.
+    const auto& model = identity::get();
+    if (!bluetooth::supported(model.machine, model.os_build, bluetooth::socket_path))
+      bluetooth::socket_path = nullptr;
+    for (int j = 0; j < proc::g_nguest_env; ++j)
+      if (!strncmp(proc::g_guest_env[j], "BT_HCI_TRANSPORT=", sizeof("BT_HCI_TRANSPORT=") - 1))
+        bluetooth::socket_path = nullptr;
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
@@ -274,11 +292,15 @@ int main(int argc, char** argv) {
     // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
     // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
     // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
-    // dropped when the display differs from the last boot's, recorded beside the root.
+    // dropped when the display, or whether it has a Dynamic Island (--dynamic-island, the
+    // device tree's shape of it), differs from the last boot's, recorded beside the root. The
+    // display is the one IOKit describes: --panel's where it is given.
     const auto& phone = identity::get();
+    const unsigned width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
+    const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
-             identity::display_scale());
+    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
+             iokit::g_dynamic_island ? " island" : "");
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');
@@ -318,6 +340,7 @@ int main(int argc, char** argv) {
   cpu_topo::init();
   shm::init();
   sandbox::init();
+  if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache

@@ -34,9 +34,10 @@ import android.view.WindowManager;
  * sensor's range) and the light falling on it (lux).
  */
 final class MotionSensors implements SensorEventListener {
-    static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4, ORIENTATION = 5;
-    static final int BAROMETER = 6, PROXIMITY = 7, AMBIENT_LIGHT = 8;
-    private static final int LAST = AMBIENT_LIGHT;
+    static final int ACCELEROMETER = 1, GYRO = 2, MAGNETOMETER = 3, DEVICE_MOTION = 4,
+            ORIENTATION = PanelOutbox.ORIENTATION, AMBIENT_LIGHT = PanelOutbox.AMBIENT_LIGHT,
+            BAROMETER = 7, PROXIMITY = PanelOutbox.PROXIMITY;
+    private static final int LAST = PROXIMITY;
     // 200 Hz: faster needs HIGH_SAMPLING_RATE_SENSORS (Android 12), and iOS asks 100 at most.
     private static final int FASTEST_US = 5000;
     private static final float G = SensorManager.GRAVITY_EARTH;
@@ -46,6 +47,7 @@ final class MotionSensors implements SensorEventListener {
     private final DisplayManager displayManager;
     private final PanelLink link;
     private final Sensor[] sensors = new Sensor[LAST + 1];
+    private final AmbientLight light;
     private final int[] micros = new int[LAST + 1];  // what each is on at; 0: off
     private final HandlerThread thread = new HandlerThread("motion-sensors");
     private final Handler handler;
@@ -63,13 +65,13 @@ final class MotionSensors implements SensorEventListener {
         sensors[MAGNETOMETER] = first(Sensor.TYPE_MAGNETIC_FIELD_UNCALIBRATED, Sensor.TYPE_MAGNETIC_FIELD);
         sensors[BAROMETER] = manager.getDefaultSensor(Sensor.TYPE_PRESSURE);
         sensors[PROXIMITY] = manager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
-        sensors[AMBIENT_LIGHT] = manager.getDefaultSensor(Sensor.TYPE_LIGHT);
         rotation = manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         rate = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         userAcceleration = manager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
         gravity = sensors[ACCELEROMETER];
         thread.start();
         handler = new Handler(thread.getLooper());
+        light = new AmbientLight(manager, link, handler);
         displayListener = new DisplayManager.DisplayListener() {
             @Override public void onDisplayAdded(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
             @Override public void onDisplayRemoved(int id) { cachedPortraitRotation = readPortraitSensorRotation(); }
@@ -86,6 +88,10 @@ final class MotionSensors implements SensorEventListener {
 
     /** iOS wants a sample of `sensor` every `us` microseconds; 0: none. */
     synchronized void rate(int sensor, int us) {
+        if (sensor == AMBIENT_LIGHT) {
+            light.rate(us);
+            return;
+        }
         if (sensor < 1 || sensor > LAST || micros[sensor] == us) return;
         if (us != 0) refreshDisplayRotation();
         if (sensor == DEVICE_MOTION) {
@@ -122,7 +128,7 @@ final class MotionSensors implements SensorEventListener {
             if (sensors[sensor] == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(environment, sensors[sensor]);
             micros[sensor] = us;
-            // Proximity and light report on change: their rate is only a ceiling.
+            // Proximity reports on change: its rate is only a ceiling.
             if (us != 0) manager.registerListener(environment, sensors[sensor], Math.max(us, FASTEST_US), handler);
         } else {
             if (sensors[sensor] == null) return;
@@ -143,6 +149,7 @@ final class MotionSensors implements SensorEventListener {
         manager.unregisterListener(motion);
         manager.unregisterListener(orientation);
         manager.unregisterListener(environment);
+        light.off();
         handler.removeCallbacks(pulseFollowup);
         java.util.Arrays.fill(micros, 0);
         flatOrientation = 0;
@@ -222,7 +229,6 @@ final class MotionSensors implements SensorEventListener {
             if (s == sensors[BAROMETER]) link.sensor(nanos, BAROMETER, e.values[0] / 10f, 0, 0);
             else if (s == sensors[PROXIMITY])
                 link.sensor(nanos, PROXIMITY, near(e.values[0], s.getMaximumRange()) ? 1 : 0, 0, 0);
-            else if (s == sensors[AMBIENT_LIGHT]) link.sensor(nanos, AMBIENT_LIGHT, e.values[0], 0, 0);
         }
 
         @Override

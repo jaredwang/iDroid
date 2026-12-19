@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/blacktop/lzfse-cgo"
+	"golang.org/x/sys/unix"
 )
 
 // The IOKit registry ikernel serves (System/Library/Caches/idroid/registry.bin): the
@@ -483,7 +484,7 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
 		services = append(services, environmentServices(id)...)
-		services = append(services, ringerService(id), keyboardService(id), gamepadService(id), mouseService(id))
+		services = append(services, ringerService(id), keyboardService(id), gamepadService(id), mouseService(id), lightService(id))
 	}
 
 	services = append(services, batteryService(id))
@@ -769,13 +770,18 @@ func motionServices(id *ids) []*regNode {
 
 // The AOP's environment sensors, fed by the host's: the barometer and the proximity sensor
 // with the usage pairs the DeviceTree gives them (device-usage-page, device-usage of
-// aop/iop-aop-nub/pressure and prox), and the ambient light sensor (als, whose node gives
-// none) as Apple's vendor page's ambient light sensor, usage 4. The kernel answers their
-// ReportInterval with the host's sensor (kernel/iokit.cpp).
+// aop/iop-aop-nub/pressure and prox). The kernel answers their ReportInterval with the
+// host's sensor (kernel/iokit.cpp).
 func environmentServices(id *ids) []*regNode {
 	return []*regNode{hidService(id, "pressure", "Pressure", 0x14, 0x31, nil),
-		hidService(id, "prox", "Proximity", 0xFF00, 0x08, nil),
-		hidService(id, "als", "Ambient Light", 0xFF00, 0x04, nil)}
+		hidService(id, "prox", "Proximity", 0xFF00, 0x08, nil)}
+}
+
+// The ambient light sensor, on the AOP's page and usage (0xFF00, 4), fed by the host's light
+// sensor. CoreBrightness takes it for a colour sensor by its ALSSensorType (8, 9 or 11): its
+// events then carry the light's XYZ (Y in lux), which True Tone adapts the white point to.
+func lightService(id *ids) *regNode {
+	return hidService(id, "als", "ALS", 0xFF00, 0x04, vDict{{"ALSSensorType", vNum(9)}})
 }
 
 // The ring/silent switch: a telephony device whose Ringer key (0x2E) is down at ring. At start
@@ -951,7 +957,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "13-marketing-table\n" // 13, then the backlight's marketing table (iPhone19,4)
+const registryVersion = "14-marketing-table\n" // 14 (ALS colour sensor), plus the backlight's marketing table (iPhone19,4)
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -962,7 +968,7 @@ const watchRegistryVersion = "3.2\n"
 const macRegistryVersion = "mac-5\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-4\n"
+const padRegistryVersion = "pad-5\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -1017,7 +1023,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
@@ -1072,6 +1078,10 @@ func writeFileAtomic(path string, data []byte) error {
 }
 
 func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
+	return writeFileAtomicWithXattrs(path, data, mode, nil)
+}
+
+func writeFileAtomicWithXattrs(path string, data []byte, mode os.FileMode, xattrs map[string][]byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
@@ -1080,6 +1090,13 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
+	}
+	for name, val := range xattrs {
+		if err := unix.Fsetxattr(int(tmp.Fd()), name, val, 0); err != nil &&
+			err != unix.ENOTSUP && err != unix.EOPNOTSUPP && err != unix.ENOSYS {
+			tmp.Close()
+			return err
+		}
 	}
 	_, writeErr := tmp.Write(data)
 	var syncErr error

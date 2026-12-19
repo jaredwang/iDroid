@@ -127,6 +127,8 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
 | `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
+| `--bluetooth-socket PATH` | [Bluetooth discovery, pairing and GATT](architecture.md#bluetooth-discovery-pairing-and-gatt) on iPhone14,7 (24B156). The panel supplies its private socket on Android 12+ with BLE. Use the iOS Bluetooth switch. A command-line kernel needs a separate socket server. |
+| `--dynamic-island activities\|always` | iPhone only: iOS shows its own Dynamic Island (Live Activities, compact and expanded) where the iPhone 14 has its notch. Its idle pill is black from the display's gain map, which the framebuffer does not carry: with `activities` the island shows only while a Live Activity runs; `always` also draws the idle pill via SpringBoard's `SBAlwaysRenderSystemApertureFillOnGPU` in `/private/var/Managed Preferences/mobile/com.apple.springboard.plist`, managed by `fwprep` (`fwprep job -island-fill yes\|no` in the app and `scripts/boot-gpu.sh`, `fwprep data -island-fill yes\|no\|keep` via `scripts/boot.sh` and `scripts/run.sh`; direct `ikernel` callers run `fwprep job -island-fill yes\|no` before booting) while preserving `SBDontLockEver` and any other keys (boots without `always` remove only that key). The device tree's `product` node gets an `island-notch-location` (MobileGestalt's `DeviceSupportsDynamicIsland`) and the `artwork-device-subtype` and `display-corner-radius` of the island iPhone whose screen in points is nearest the panel's (`kernel/gen/island_phones.inc`, generated from Xcode's simulator device types by `tools/gen_island_phones.py` for the firmware's iOS), from which UIKit takes the screen's shape. A firmware made for an island iPhone has its island without the option, its shape fitted the same way. Settings → Display → Dynamic Island (Off, With Live Activities, Always) passes it. Takes effect at boot; turning it on or off drops MobileGestalt's cache |
 | `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone and macOS guests. Off by default. |
 | `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guests, including supported macOS Aerial movies. Off by default. |
 | `--vp9-decoder`, `--av1-decoder` | Experimental [macOS video playback](../spikes/avplayer/README.md#macos-video-playback) through Android hardware. Off by default. Each decoder flag can be used independently. |
@@ -155,7 +157,8 @@ tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
 Use `scripts/panel.sh` when targeting a second device via `ANDROID_SERIAL` on a separate
 local port (`PANEL_PORT`, default `27142`).
 
-**Audio link (port `27043`):** streams 16-bit stereo 48 kHz PCM from `/dev/idroid-audio`
+**Audio link (port `27043`):** streams stereo 48 kHz PCM (Float32 on iPhone, signed 16-bit on
+iPad and Mac) from `/dev/idroid-audio`
 whenever iOS plays sound, on the port after the panel link's (the app's system: on
 `files/audio.sock`, and on TCP with `--panel-port` as above):
 
@@ -175,8 +178,6 @@ and the sparse APFS image at `/dev/disk0s1` formatted by the firmware's `newfs_a
 
 By default `fwprep data` disables the lock screen via SpringBoard's `SBDontLockEver` managed
 preference. Set `IDROID_LOCKSCREEN=1` in the environment to keep the lock screen enabled.
-In both modes `SBDisallowGlassTime` keeps the clock readable in Notification Centre and on
-the lock screen by using SpringBoard's plain digits.
 
 ### Shared cache patches (`tools/fwprep/cache.go`)
 

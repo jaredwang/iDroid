@@ -24,6 +24,12 @@ final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
+    /**
+     * In the "panel" preferences: how the phone boots with iOS's Dynamic Island, "off" (the
+     * iPhone 14's notch), "activities" (the island, shown with Live Activities) or "always"
+     * (also its idle pill): --dynamic-island's mode.
+     */
+    static final String DYNAMIC_ISLAND = "dynamic_island_mode";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
     private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
@@ -149,6 +155,11 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        // Let iOS own its Bluetooth switch even before Android grants radio access.
+        if (device == Device.PHONE && !safe && BluetoothLink.supported(c)) {
+            cmd.add("--bluetooth-socket");
+            cmd.add(BluetoothLink.path(c).getPath());
+        }
         if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
@@ -178,13 +189,21 @@ final class Kernel {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
         } else if (device == Device.MAC) {
-            int[] geom = Device.macPanelGeometry(c);
-            macPanelSpec = MacDesktop.panelSpec(geom);
+            // fwprep job (in GuestFiles.install) writes the macOS display override from
+            // mac-panel, so record the effective geometry, including any valid --panel
+            // override in ikernel.args, before guestPrep runs.
+            macPanelSpec = effectiveMacPanelSpec(c, extra);
+            saveMacPanelSpec(c, macPanelSpec);
         }
+        String islandOverride = device == Device.PHONE ? BootStats.dynamicIslandOverride(extra) : null;
+        String islandMode = device == Device.PHONE
+                ? BootStats.resolveDynamicIslandMode(panelPrefs.getString(DYNAMIC_ISLAND, "off"), extra)
+                : "off";
+        boolean islandFill = "always".equals(islandMode);
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
         Runnable guestPrep = () -> {
-            GuestFiles.install(c, root, camera, sileoSetting);
+            GuestFiles.install(c, root, camera, sileoSetting, islandFill);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
@@ -241,6 +260,10 @@ final class Kernel {
             if (display != null && !extra.contains("--phone-display")) {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
+            }
+            if (!"off".equals(islandMode) && islandOverride == null) {
+                cmd.add("--dynamic-island");
+                cmd.add(islandMode);
             }
         }
         if (cpuDisplay) {
@@ -501,6 +524,7 @@ final class Kernel {
             switchTo(c, d);
         }
         File home = d.home(c), trash = trash(c);
+        GuestFiles.cancelAppCryptexBackfill(new File(home, "root"));
         trash.mkdirs();
         boolean moved = true;
         for (String name : new String[] {"root", "root.new", "firmware", "pending-shares", "mac-apps.new"}) {
@@ -526,12 +550,14 @@ final class Kernel {
     /** Whether ikernel.args leaves the app's own panel socket enabled. */
     private static boolean panelEnabled(java.util.List<String> extra, String expected) {
         String socket = expected;
-        for (int i = 0; i + 1 < extra.size(); ) {
+        for (int i = 0; i < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if (BootStats.optionWidth(option) == 1) continue;
-            String value = extra.get(i++);
-            if ("--panel-socket".equals(option)) socket = value;
+            int width = BootStats.optionWidth(option);
+            if (width == 1) continue;
+            if (i + width - 1 > extra.size()) break;
+            if (width == 2 && "--panel-socket".equals(option)) socket = extra.get(i);
+            i += width - 1;
         }
         return expected.equals(socket);
     }
@@ -571,6 +597,20 @@ final class Kernel {
         if (Device.current(c) != Device.MAC || !hasFirmware(c)) return;
         switchTo(c, Device.MAC);
         boot(c);
+    }
+
+    /**
+     * The macOS panel specification the next boot will actually use: the desktop's
+     * geometry after any valid --panel in ikernel.args. Shared with SettingsActivity so
+     * the restart prompt compares against the geometry Kernel records.
+     */
+    static String effectiveMacPanelSpec(Context c) {
+        java.util.List<String> extra = lines(new File(Device.MAC.home(c), "ikernel.args"));
+        return effectiveMacPanelSpec(c, BootStats.withoutPhonePackageFlags(extra));
+    }
+
+    private static String effectiveMacPanelSpec(Context c, java.util.List<String> extra) {
+        return BootStats.resolvePanelSpec(MacDesktop.panelSpec(Device.macPanelGeometry(c)), extra);
     }
 
     /** Returns the active macOS panel spec if this process booted macOS and it is still alive. */
@@ -889,16 +929,18 @@ final class Kernel {
      */
     static String resolveBootSerial(String defaultSerial, String savedSerial, java.util.List<String> extra) {
         String effective = savedSerial != null ? savedSerial : defaultSerial;
-        for (int i = 0; i < extra.size(); i++) {
-            String arg = extra.get(i);
+        for (int i = 0; i < extra.size(); ) {
+            String arg = extra.get(i++);
             if (!arg.startsWith("-")) break;
-            if ("--serial".equals(arg) && i + 1 < extra.size()) {
-                String v = extra.get(++i);
+            int width = BootStats.optionWidth(arg);
+            if (width == 1) continue;
+            if (i + width - 1 > extra.size()) break;
+            if (width == 2 && "--serial".equals(arg)) {
+                String v = extra.get(i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (BootStats.optionWidth(arg) != 1 && i + 1 < extra.size()) {
-                i++;  // skip this option's value
             }
+            i += width - 1;
         }
         return effective;
     }

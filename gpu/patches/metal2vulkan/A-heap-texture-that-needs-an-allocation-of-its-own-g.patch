@@ -14,7 +14,7 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  1 file changed, 21 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..49afb2b7fb5c6a719bd0351e3f030e057046bdb8 100644
+index bffb1de1803195357c9261feab154eafbb2378a3..c0cbc9689d768c2aa16dd6db0e13d899b43e6607 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1765,9 +1765,8 @@ impl Device {
@@ -47,7 +47,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..49afb2b7fb5c6a719bd0351e3f030e05
          if block.memory.own.is_some() {
              return Err(Error::Unsupported(Gap::HeapTexture {
                  pixel_format: descriptor.pixel_format,
-@@ -6087,11 +6097,17 @@ fn heap_fit(
+@@ -6080,11 +6090,17 @@ fn heap_fit(
              pixel_format: d.pixel_format,
          }));
      }

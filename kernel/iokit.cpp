@@ -35,10 +35,12 @@
 #include "aks.h"
 #include "acm.h"
 #include "battery.h"
+#include "bluetooth.h"
 #include "commpage.h"
 #include "device_id.h"
 #include "frame_pace.h"
 #include "frame_phase.h"
+#include "gen/island_phones.inc"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iokit_package.h"
@@ -68,6 +70,7 @@ int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
 bool g_frame_pace = true;
 bool g_adaptive_phase = false;
+bool g_dynamic_island = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;  // each built-in panel's power (Panel), shared by every process
@@ -176,22 +179,15 @@ struct Value {
 
   const Value* get(const char* key) const;
 
-  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
-  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
-  // height as doubles).
+  // IOKit tags a double with 63 and a float with 31. Both carry a double payload.
   bool is_float() const { return bits == 63 || bits == 31; }
 
   // The number's value as a double.
   double real() const {
-    if (bits == 63) {
+    if (is_float()) {
       double d;
       memcpy(&d, &num, 8);
       return d;
-    }
-    if (bits == 31) {
-      float f;
-      memcpy(&f, &num, 4);
-      return f;
     }
     return static_cast<double>(static_cast<int64_t>(num));
   }
@@ -802,14 +798,36 @@ void add_virtual_services() {
     publish(std::move(disk));
   }
 
-  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
-  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
+  if (bluetooth::socket_path) {
+    // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
+    // tiann/iDroid#1684. The firmware selects its own radio image.
+    auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
+      Node n;
+      n.name = n.cls = cls;
+      n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
+      if (base) n.chain.insert(n.chain.begin() + 1, base);
+      n.props.dict.emplace_back("IOClass", str(cls));
+      publish(std::move(n));
+      return g_nodes.back();
+    };
+    Value chip, ids;
+    chip.t = Value::kNumber;
+    chip.num = 0x4387;
+    ids.t = Value::kDict;
+    ids.dict = {{"C", chip}, {"s", str("C2")}, {"P", str("Koa")}, {"V", str("USI")}};
+    service("AppleOLYHAL").props.dict.emplace_back("HWIdentifiers", std::move(ids));
+    service("AppleBluetoothModule");
+    service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
+  }
+
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   auto flag = [](bool b) {
     Value v;
     v.t = Value::kBool;
@@ -1187,6 +1205,18 @@ void sync_display_timing() {
       tval.b = true;
       set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", tval);
       set_prop(n.props, "IOMFBRGBSupportsCursorOnSCLregionKey", tval);
+      // WindowServer's display source limits (update_display_limits, reading
+      // IOMFBMaxSrcPixels): without this dictionary it caps scaled source surfaces at
+      // 1920x1200, so display overrides could not add modes larger than that. The flat
+      // budget is a 5120x4096 source raster, matching a Mac's IOMobileFramebufferShim.
+      Value src;
+      src.t = Value::kDict;
+      set_prop(src, "MaxSrcBufferWidth", make_num(16384, 32));
+      set_prop(src, "MaxSrcBufferHeight", make_num(16384, 32));
+      set_prop(src, "MaxSrcRectWidth", make_num(5120, 32));
+      set_prop(src, "MaxSrcRectTotal", make_num(5120ull * 4096, 32));
+      set_prop(src, "IOMFBMaxCompressedSizeInBytes", make_num(0, 32));
+      set_prop(n.props, "IOMFBMaxSrcPixels", std::move(src));
     }
   }
 }
@@ -1408,6 +1438,54 @@ void load() {
         }
       }
     }
+  }
+  // MobileGestalt's DeviceSupportsDynamicIsland is /product's island-notch-location being
+  // nonzero. A firmware made for an island iPhone says so itself, and keeps its island whatever
+  // --dynamic-island says: its screen has no notch to fall back to.
+  Node* product = nullptr;
+  for (auto& n : g_nodes)
+    if (n.name == "product") product = &n;
+  bool native_island = false;
+  if (product)
+    if (const Value* v = product->props.get("island-notch-location"))
+      native_island = v->s.find_first_not_of('\0') != std::string::npos;
+  bool dual_panel = false;
+  for (const auto& n : g_nodes) {
+    if (n.name == "display1") {
+      dual_panel = true;
+      break;
+    }
+    if (const Value* v = n.props.get("iDroidPanel"); v && v->t == Value::kNumber && v->num > 0) {
+      dual_panel = true;
+      break;
+    }
+  }
+  if (product && identity::phone() && !dual_panel && (g_dynamic_island || native_island)) {
+    // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
+    // around it, the corners) follows /product's artwork-device-subtype and
+    // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
+    // phone (kernel/gen/island_phones.inc) whose screen in points is nearest the panel's.
+    const unsigned scale = identity::display_scale();
+    const int w = static_cast<int>(kPanelWidth / scale), h = static_cast<int>(kPanelHeight / scale);
+    auto distance = [w, h](const gen::IslandPhone& m) {
+      const int dw = static_cast<int>(m.width) - w, dh = static_cast<int>(m.height) - h;
+      return dw * dw + dh * dh;
+    };
+    const gen::IslandPhone* model = &gen::kIslandPhones[0];
+    for (const auto& m : gen::kIslandPhones)
+      if (distance(m) < distance(*model)) model = &m;
+    auto u32 = [](uint32_t v) {
+      Value d;
+      d.t = Value::kData;
+      d.s.assign(reinterpret_cast<const char*>(&v), 4);
+      return d;
+    };
+    if (!native_island) set_prop(product->props, "island-notch-location", u32(1));
+    set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
+    // The radius in pixels, then the scale it is at.
+    Value corner = u32(model->corner * scale);
+    corner.s += u32(scale).s;
+    set_prop(product->props, "display-corner-radius", std::move(corner));
   }
   sync_display_timing();
   configure_platform();
@@ -3149,8 +3227,8 @@ constexpr uint32_t kUsageDeviceMotion = 0x05, kUsagePose = 0x1D;
 constexpr uint32_t kUsageDeviceOrientation = 0x8A, kUsageHinge = 0xE4;
 // The AOP's environment sensors. Barometer and proximity as the DeviceTree describes them
 // (device-usage-page and device-usage of pressure and prox under the AOP: page 0x14 usage
-// 0x31, Apple's vendor page usage 8); the ambient light sensors (als, als2a, als2b) carry no
-// usage there and are Apple's vendor page usage 4, its ambient light sensor.
+// 0x31, Apple's vendor page usage 8); the ambient light sensor (tools/fwprep/registry.go
+// lightService), on Apple's vendor page usage 4.
 constexpr uint32_t kUsagePageBarometer = 0x14, kUsageBarometer = 0x31;
 constexpr uint32_t kUsageProximity = 0x08, kUsageAmbientLight = 0x04;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
@@ -4168,41 +4246,47 @@ void proximity_from_host(HidService& d, bool near, uint64_t time_ns) {
   hid_enqueue(d, &q, sizeof q);
 }
 
-// The light falling on the screen: an ambient light sensor event (type 12). The integer
-// level and raw channels, whether the display's brightness changed, a colour space and its
-// three components, then the illuminance in lux and the colour temperature as doubles (laid
-// out as IOKit's IOHIDEventCreateAmbientLightSensorEvent makes it, its fields 0-11 written
-// one at a time: tests/guest/hidenv.c).
-struct HidAmbientLightEventData {
+struct HidAmbientLightEventData {  // IOHIDAmbientLightSensorEventData, 80 bytes (iOS 27.2.1's IOKit)
   uint32_t size, type, options;
   uint8_t depth, reserved[3];
-  uint32_t level, channel[4];
-  uint8_t brightness_changed, color_space, reserved2[2];
+  uint32_t level;  // lux
+  uint32_t channel[4];
+  uint8_t brightness_changed, color_space, pad[2];  // color_space 1: the components are XYZ
   double color[3], illuminance, color_temperature;
-} __attribute__((packed));
+};
 static_assert(sizeof(HidAmbientLightEventData) == 80);
-static_assert(offsetof(HidAmbientLightEventData, color) == 40);
 
-void ambient_light_from_host(HidService& d, double lux, double kelvin, uint64_t time_ns) {
+// A sample of the ambient light: its CIE XYZ, Y in lux. CoreBrightness takes the components as
+// the light's XYZ when the event's colour space is 1 (and divides them by π for luminance),
+// works out the chromaticity from them, and True Tone follows it.
+void ambient_light_from_host(HidService& d, double x, double y, double z, uint64_t time_ns) {
   struct {
     HidEventHeader h;
     HidAmbientLightEventData e;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 12;  // kIOHIDEventTypeAmbientLightSensor
-  q.e.options = 1;  // absolute, as IOKit makes every one of these
-  if (lux < 0) lux = 0;
-  q.e.level = static_cast<uint32_t>(std::min(lux, 4.0e9));
-  q.e.channel[0] = q.e.level;
-  q.e.illuminance = lux;
-  q.e.color_temperature = kelvin > 0 ? kelvin : 0;
+  q.e.options = kHidOptAbsolute;
+  q.e.level = y < 0 ? 0 : y > 1e6 ? 1000000u : static_cast<uint32_t>(y);
+  q.e.color_space = 1;
+  q.e.color[0] = x;
+  q.e.color[1] = y;
+  q.e.color[2] = z;
+  q.e.illuminance = y;
+  // McCamy's approximation, from the chromaticity.
+  const double sum = x + y + z;
+  if (sum > 0) {
+    const double n = (x / sum - 0.3320) / (0.1858 - y / sum);
+    q.e.color_temperature = ((449 * n + 3525) * n + 6823.3) * n + 5520.33;
+  }
   hid_enqueue(d, &q, sizeof q);
 }
 
-// The host's motion sensors: their services' usages and the events they report.
+// The host's sensors: their services' usages and the events they report.
 struct MotionSensor {
   hostlink::Sensor sensor;
   uint32_t page, usage, event_type;
@@ -4213,9 +4297,9 @@ constexpr MotionSensor kMotionSensors[] = {
     {hostlink::kMagnetometer, kUsagePageAppleVendor, kUsageCompass, 21},
     {hostlink::kDeviceMotion, kUsagePageAppleVendorMotion, kUsageDeviceMotion, 1},
     {hostlink::kOrientation, kUsagePageSensor, kUsageDeviceOrientation, 10},
+    {hostlink::kAmbientLight, kUsagePageAppleVendor, kUsageAmbientLight, 12},
     {hostlink::kBarometer, kUsagePageBarometer, kUsageBarometer, 31},
-    {hostlink::kProximity, kUsagePageAppleVendor, kUsageProximity, 14},
-    {hostlink::kAmbientLight, kUsagePageAppleVendor, kUsageAmbientLight, 12}};
+    {hostlink::kProximity, kUsagePageAppleVendor, kUsageProximity, 14}};
 
 const MotionSensor* motion_sensor_of(uint32_t page, uint32_t usage) {
   for (const auto& m : kMotionSensors)
@@ -4308,7 +4392,7 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
     return;
   }
   const MotionSensor* m = motion_sensor_of(node);
-  if (m && m->sensor >= hostlink::kBarometer) ILOG(kMissing, "sensor %d properties %s", m->sensor, describe(v).c_str());
+  if (m && m->sensor >= hostlink::kAmbientLight) ILOG(kMissing, "sensor %d properties %s", m->sensor, describe(v).c_str());
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
   if (!m) return;
@@ -4998,9 +5082,12 @@ void input_from_host(const hostlink::Input& in) {
       }
       HidService* d = hid_service_for(m.page, m.usage);
       if (!d) return;
+      if (m.sensor == hostlink::kAmbientLight) {
+        ambient_light_from_host(*d, in.x, in.y, in.z, in.time_ns);
+        return;
+      }
       if (m.sensor == hostlink::kBarometer) return pressure_from_host(*d, in.x, in.time_ns);
       if (m.sensor == hostlink::kProximity) return proximity_from_host(*d, in.x != 0.f, in.time_ns);
-      if (m.sensor == hostlink::kAmbientLight) return ambient_light_from_host(*d, in.x, in.y, in.time_ns);
       const double k = m.sensor == hostlink::kGyro ? 180 / M_PI : 1;
       motion_from_host(*d, m.event_type, in.x * k, in.y * k, in.z * k, in.time_ns);
     }
@@ -5824,14 +5911,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
       auto method_reply = [&](const void* data, uint32_t size, std::span<const uint64_t> values) {
-        // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
-        // in-band result, the scalars and the OOL size once, after the method sized its reply.
-        const size_t padded = (size_t{size} + 3) & ~size_t{3};
-        out.payload.reserve(4 + padded + 4 + 8 * scalar_out + 8);
-        out.inband(data, size);
-        out.u32(scalar_out);
-        if (scalar_out) out.append(values.data(), 8 * scalar_out);
-        out.u64(ool_written);
+        out.method_output(data, size, values.data(), scalar_out, ool_written);
       };
       if (event_port) {
         scalar_out = std::min(scalar_out, gpulink::kScalars);
@@ -6091,6 +6171,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             swaps_blank();
             if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, panel.width, panel.height, false);
           }
+        } else if (selector == 55 && scalars.size() == 1 && scalars[0] == 9 && inband.size() == 72) {
+          // IOMobileFramebufferSetMatrix(9, m): the matrix CoreBrightness ramps for Night Shift
+          // and True Tone, nine S31.32 values, row-major, on linear RGB. The host applies it.
+          float m[9];
+          for (int i = 0; i < 9; ++i) {
+            int64_t v;
+            memcpy(&v, inband.data() + 8 * i, 8);
+            m[i] = static_cast<float>(static_cast<double>(v) / 4294967296.0);
+          }
+          hostlink::color_matrix(m);
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
           oscal[0] = which == 0 ? 1 : 0;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
