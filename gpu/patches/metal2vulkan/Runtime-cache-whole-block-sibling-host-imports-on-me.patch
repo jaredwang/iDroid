@@ -1,0 +1,1143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 00:32:33 +0800
+Subject: [PATCH] Runtime: cache whole-block sibling host imports on
+ memory::Block
+
+On multi-SLC-group Mali GPUs where FLOOR_BUFFER_USAGE host-pointer
+imports use non-coherent type 14 and explicit DRM_FORMAT_MOD_LINEAR
+images require identical-property sibling type 12, creating individual
+Explicit::InBlock linear textures previously invoked vkAllocateMemory
+(HOST_ALLOCATION_EXT, type 12) and queued Loose::OverImport /
+vkFreeMemory per texture. Repeatedly creating linear textures over the
+same ~20 host-imported blocks during app launch and Return-to-Home
+triggered dozens of redundant allocation/free calls.
+
+Add a per-block SiblingCache on memory::Block and cap whole-block
+caching at 64 MiB (MAX_BLOCK_SIBLING_IMPORT_BYTES). When an
+Explicit::InBlock linear image over a host-memory block (<= 64 MiB,
+page-aligned length, alignment-valid offset) needs a sibling non-coherent
+SLC type, lazily allocate and cache one whole-block [0, block.len)
+VkDeviceMemory per (Block, sibling_type) under the block's mutex,
+respecting Gauge::OverImports and over_import_max, and bind images to it
+with Backing::InBlock at base + at. Larger (> 64 MiB) host mappings fall
+back cleanly to the existing per-texture page-aligned sub-range
+Backing::OverImport path.
+
+Preserve strict destruction and teardown ordering:
+- Image::drop retains an Arc<memory::Block> in Free::Texture.hold for
+  imported Backing::InBlock images as well as Backing::OverImport, and
+  reaper::free_backing drops hold only after vkDestroyImage finishes.
+- Block::drop drains cached sibling VkDeviceMemory handles into
+  OwnedReturn so free_own / free_all frees every sibling import (falling
+  Gauge::Blocks and Gauge::OverImports) strictly before freeing
+  memory.memory and running the host deallocator release.
+- Shared::drop releases queued Arc<Block> holds after all runtime
+  threads are joined so pending frees cannot keep Arc<Core> alive past
+  teardown while Core::drop still destroys images, frees loose
+  over-imports, and frees owned blocks in strict order.
+
+Upstream-Status: Pending
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |   6 +
+ crates/metal2vulkan-runtime/src/memory.rs     | 243 +++++++++++++--
+ crates/metal2vulkan-runtime/src/reaper.rs     |  30 +-
+ .../src/tests/host_in_place.rs                | 111 +++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 288 +++++++++++++++---
+ 6 files changed, 608 insertions(+), 71 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index ee97d83431b651dc1d06d133605c531c48e019df..c759918bddfe972e787c672d0c58ed6068502d1f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2651,6 +2651,12 @@ impl Drop for Shared {
+             if let Some(indirect) = &core.indirect {
+                 indirect.clear(core);
+             }
++            // Break any `Arc<Block>` -> `Arc<Core>` cycles carried by queued texture/over-import
++            // frees; all threads are joined, so dropping those holds only enqueues blocks into
++            // `pool.state.owned` for `Core::drop` to free after `wait_idle`, image destruction,
++            // and loose over-import frees.
++            core.reaper.release_holds();
++            core.pool.release_holds();
+         };
+         if matches!(role(&self.core), Role::Complete | Role::Submit) {
+             // A handler or listener dropped the last handle: the reaper tears down, once the
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 9e12e39ed1a9b06aa1f15e04416aed2db26524ca..beecf87ee5c49496f337ff97c353c1ff321f506f 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -704,6 +704,49 @@ impl Mapping {
+ /// memory is freed.
+ pub(crate) type Release = Box<dyn FnOnce() + Send>;
+ 
++/// Cached whole-block `HOST_ALLOCATION_EXT` sibling re-imports on a host-memory [`Block`],
++/// keyed by Vulkan memory type index. Lazily populated on first explicit `DRM_FORMAT_MOD_LINEAR`
++/// texture needing a sibling memory type so multiple textures over the same block share a single
++/// `vkAllocateMemory` / `vkFreeMemory` pair.
++#[derive(Default)]
++pub(crate) struct SiblingCache {
++    entries: Mutex<Vec<(u32, vk::DeviceMemory)>>,
++}
++
++impl SiblingCache {
++    /// Whether `memory_type` already has a cached whole-block sibling import.
++    pub(crate) fn has(&self, memory_type: u32) -> bool {
++        lock(&self.entries)
++            .iter()
++            .any(|&(ty, _)| ty == memory_type)
++    }
++
++    /// Returns the cached `VkDeviceMemory` for `memory_type`, or runs `allocate` while holding the
++    /// cache lock so concurrent texture creations over the same block share one allocation.
++    pub(crate) fn get_or_try_init<E>(
++        &self,
++        memory_type: u32,
++        allocate: impl FnOnce() -> Result<vk::DeviceMemory, E>,
++    ) -> Result<vk::DeviceMemory, E> {
++        let mut entries = lock(&self.entries);
++        if let Some(&(_, memory)) = entries.iter().find(|&&(ty, _)| ty == memory_type) {
++            return Ok(memory);
++        }
++        let memory = allocate()?;
++        entries.push((memory_type, memory));
++        Ok(memory)
++    }
++
++    /// Drains all cached sibling `VkDeviceMemory` handles on block drop.
++    fn drain(&mut self) -> Vec<vk::DeviceMemory> {
++        (self.entries.get_mut())
++            .unwrap_or_else(PoisonError::into_inner)
++            .drain(..)
++            .map(|(_, memory)| memory)
++            .collect()
++    }
++}
++
+ /// A block that has been handed out. The consumer's hold on it, each buffer of it, and each
+ /// command buffer and upload that uses it until it retires are one reference each; the last one
+ /// dropped gives it back to the pool, or, for an import, to the block-maker thread to free.
+@@ -713,6 +756,9 @@ pub(crate) struct Block {
+     /// An import's release, which runs once its memory is freed: behind a lock, as the block is
+     /// shared between threads and the release is only `Send`.
+     release: Mutex<Option<Release>>,
++    /// Cached whole-block `HOST_ALLOCATION_EXT` sibling re-imports for explicit
++    /// `DRM_FORMAT_MOD_LINEAR` images over a host-memory import block; empty for all other blocks.
++    sibling_imports: SiblingCache,
+     /// The block whose allocation this block's buffer is bound in ([`surface_view`]): given back
+     /// after this one, so the block-maker thread destroys the buffer before it frees the memory.
+     _under: Option<Arc<Block>>,
+@@ -760,6 +806,7 @@ impl Block {
+             memory,
+             core,
+             release: Mutex::new(None),
++            sibling_imports: SiblingCache::default(),
+             _under: None,
+             _chunks: Vec::new(),
+             aliases: None,
+@@ -794,6 +841,7 @@ impl Block {
+             memory,
+             core,
+             release: Mutex::new(release),
++            sibling_imports: SiblingCache::default(),
+             _under: None,
+             _chunks: Vec::new(),
+             addressed: None,
+@@ -821,6 +869,7 @@ impl Block {
+             memory,
+             core,
+             release: Mutex::new(None),
++            sibling_imports: SiblingCache::default(),
+             _under: Some(under),
+             _chunks: Vec::new(),
+             addressed: None,
+@@ -832,6 +881,22 @@ impl Block {
+             padded_planes: Default::default(),
+         }
+     }
++
++    /// Whether this block already caches a whole-block sibling import for `memory_type`.
++    pub(crate) fn has_sibling_import(&self, memory_type: u32) -> bool {
++        self.sibling_imports.has(memory_type)
++    }
++
++    /// Returns this block's cached whole-block sibling `VkDeviceMemory` for `memory_type`, or
++    /// invokes `allocate` while holding the block's sibling-import lock so concurrent texture
++    /// creations over the same block share a single allocation.
++    pub(crate) fn sibling_import_or_try_init<E>(
++        &self,
++        memory_type: u32,
++        allocate: impl FnOnce() -> Result<vk::DeviceMemory, E>,
++    ) -> Result<vk::DeviceMemory, E> {
++        self.sibling_imports.get_or_try_init(memory_type, allocate)
++    }
+ }
+ 
+ /// Notes an imported or exported block's allocation of its own, or an exported surface's buffer,
+@@ -854,12 +919,14 @@ fn note(core: &Core, memory: &Memory) {
+ 
+ impl Drop for Block {
+     fn drop(&mut self) {
++        let siblings = self.sibling_imports.drain();
+         if self.memory.own.is_some() {
+             let release = (self.release.get_mut())
+                 .unwrap_or_else(PoisonError::into_inner)
+                 .take();
+-            self.core.pool.give_back_own(self.memory, release);
++            self.core.pool.give_back_own(self.memory, siblings, release);
+         } else {
++            debug_assert!(siblings.is_empty());
+             self.core.pool.give_back(self.memory);
+         }
+     }
+@@ -1374,12 +1441,21 @@ impl Loose {
+     }
+ }
+ 
++/// An imported or exported block queued for the block-maker thread to free, along with any cached
++/// whole-block sibling `HOST_ALLOCATION_EXT` imports that must be freed strictly before
++/// `memory.memory` and `release`.
++struct OwnedReturn {
++    memory: Memory,
++    siblings: Vec<vk::DeviceMemory>,
++    release: Option<Release>,
++}
++
+ struct State {
+     /// Per class, its allocations in the order they were made.
+     allocations: [Vec<Allocation>; 2],
+-    /// Imported and exported blocks given back, with the imports' releases, for the block-maker
+-    /// thread to free, each with its [`Wait`].
+-    owned: VecDeque<((Memory, Option<Release>), Wait)>,
++    /// Imported and exported blocks given back, with any cached sibling imports and the imports'
++    /// releases, for the block-maker thread to free, each with its [`Wait`].
++    owned: VecDeque<(OwnedReturn, Wait)>,
+     /// Memory of its own other threads' objects held, given back for the block-maker thread to
+     /// free.
+     loose: VecDeque<Loose>,
+@@ -2723,19 +2799,59 @@ impl Pool {
+         }
+     }
+ 
+-    /// Takes back an imported or exported block, for the block-maker thread to free, and then to
+-    /// run an import's release. It counts as a release waiting until it is freed.
+-    pub(crate) fn give_back_own(&self, memory: Memory, release: Option<Release>) {
++    /// Takes back an imported or exported block, along with any cached whole-block sibling
++    /// imports, for the block-maker thread to free, and then to run an import's release. It counts
++    /// as a release waiting until it is freed.
++    pub(crate) fn give_back_own(
++        &self,
++        memory: Memory,
++        siblings: Vec<vk::DeviceMemory>,
++        release: Option<Release>,
++    ) {
+         // Noted under the lock, as a release's ([`release`](Self::release)).
+         let mut state = self.lock();
+         let wait = self.noted();
+         // Counted under the lock, before the block-maker thread can take it.
+         self.counters.rise(Gauge::ReleasesWaiting);
+         self.counters.rise_by(Gauge::UnfreedBytes, memory.len);
+-        state.owned.push_back(((memory, release), wait));
++        state.owned.push_back((
++            OwnedReturn {
++                memory,
++                siblings,
++                release,
++            },
++            wait,
++        ));
+         self.wake(&mut state);
+     }
+ 
++    /// At teardown, after the block-maker thread is joined: drops any `Arc<Block>` holds carried
++    /// by queued `held` textures or `loose` over-imports so they do not keep `Arc<Core>` alive
++    /// past `Shared::drop`. Because the block-maker thread is already stopped, dropping a block
++    /// here only queues it into `state.owned`, which [`free_all`] frees strictly after destroying
++    /// `held` images and freeing `loose` over-imports.
++    pub(crate) fn release_holds(&self) {
++        let mut holds = Vec::new();
++        {
++            let mut state = self.lock();
++            for ((object, _), _) in &mut state.held {
++                if let Free::Texture { hold, .. } = object {
++                    if let Some(block) = hold.take() {
++                        holds.push(block);
++                    }
++                }
++            }
++            for loose in &mut state.loose {
++                if let Loose::OverImport { _hold, .. } = loose {
++                    if let Some(block) = _hold.take() {
++                        holds.push(block);
++                    }
++                }
++            }
++        }
++        drop(holds);
++    }
++
+     /// Takes back memory of its own that another thread's object held, for the block-maker
+     /// thread to free ([`Loose`]). It counts as a release waiting until it is freed.
+     ///
+@@ -3295,8 +3411,8 @@ pub(crate) fn run(core: Arc<Core>) {
+                 OWNED,
+                 &mut held,
+                 |_, _| false,
+-                |(memory, _)| {
+-                    let done = bound(&core, memory);
++                |own| {
++                    let done = bound(&core, &own.memory);
+                     binding = !done;
+                     done
+                 },
+@@ -3305,17 +3421,17 @@ pub(crate) fn run(core: Arc<Core>) {
+                 core.counters.count(Metric::SparseBindReads);
+                 bind_since.get_or_insert_with(crate::host_time);
+             }
+-            if let Some(((memory, release), free)) = own {
++            if let Some((own, free)) = own {
+                 drop(state);
+                 if let Some(since) = bind_since.take() {
+                     (core.counters).bind_pending(crate::host_time().saturating_sub(since));
+                 }
+-                free_own(&core, &memory, release);
++                free_own(&core, &own.memory, &own.siblings, own.release);
+                 if let Some(free) = free {
+                     free.ended();
+                 }
+                 core.counters.fall(Gauge::ReleasesWaiting);
+-                core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
++                core.counters.fall_by(Gauge::UnfreedBytes, own.memory.len);
+                 state = pool.lock();
+                 break 'given true;
+             }
+@@ -4398,6 +4514,7 @@ pub(crate) fn sparse_block(
+         memory,
+         core: Arc::clone(core),
+         release: Mutex::new(None),
++        sibling_imports: SiblingCache::default(),
+         _under: None,
+         _chunks: chunks,
+         addressed: None,
+@@ -4675,12 +4792,18 @@ pub(crate) unsafe fn surface_view(
+     Ok(Block::over(memory, Arc::clone(core), Arc::clone(under)))
+ }
+ 
+-/// Frees an imported or exported block given back: its buffer, then its memory, then runs an
+-/// import's release, as the bytes are the consumer's alone again; of a surface's buffer on the
+-/// opaque handle's allocation, the buffer alone; of an import over several dma-bufs, the sparse
+-/// buffer alone, its bind complete ([`bound`]), and of each of its chunks, the memory alone, the
+-/// last one's release after it. The submissions made during the `vkFreeMemory` are counted.
+-fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
++/// Frees an imported or exported block given back: its buffer, then any cached whole-block
++/// sibling host-memory imports, then its memory, then runs an import's release, as the bytes are
++/// the consumer's alone again; of a surface's buffer on the opaque handle's allocation, the buffer
++/// alone; of an import over several dma-bufs, the sparse buffer alone, its bind complete
++/// ([`bound`]), and of each of its chunks, the memory alone, the last one's release after it. The
++/// submissions made during the `vkFreeMemory` are counted.
++fn free_own(
++    core: &Core,
++    memory: &Memory,
++    siblings: &[vk::DeviceMemory],
++    release: Option<Release>,
++) {
+     (core.spans).freed(memory.buffer, core.pool.in_flight(), None);
+     match memory.own {
+         // An import over several dma-bufs' buffer: its bind, the one use of it no command buffer
+@@ -4703,6 +4826,15 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
+         // uses it holds it until it retires), and no buffer of it is left.
+         _ => unsafe { core.device.destroy_buffer(memory.buffer, None) },
+     }
++    // Free cached whole-block sibling host-memory imports strictly before freeing `memory.memory`
++    // and running the host deallocator `release`.
++    for &sibling in siblings {
++        // SAFETY: every image bound to a cached sibling import held this block alive until
++        // `vkDestroyImage` returned, and no GPU work uses this block any longer.
++        unsafe { free(&core.device, sibling) };
++        core.counters.fall(Gauge::Blocks);
++        core.counters.fall(Gauge::OverImports);
++    }
+     // A surface's buffer on the opaque handle's allocation frees no memory: the block under it,
+     // given back after it, does.
+     if matches!(memory.own, Some(Own::Surface { import: false, .. })) {
+@@ -4960,7 +5092,7 @@ pub(crate) fn free_all(core: &mut Core) {
+     // `_hold` reference to the backing host block, which pushes that block into `state.owned` for
+     // the next pass so `vkFreeMemory` of the re-import strictly precedes the host deallocator.
+     loop {
+-        let (loose, owned): (Vec<Loose>, Vec<(Memory, Option<Release>)>) = {
++        let (loose, owned): (Vec<Loose>, Vec<OwnedReturn>) = {
+             let state = (core.pool.state.get_mut()).unwrap_or_else(PoisonError::into_inner);
+             (
+                 state.loose.drain(..).collect(),
+@@ -4977,10 +5109,10 @@ pub(crate) fn free_all(core: &mut Core) {
+             core.counters.fall(Gauge::ReleasesWaiting);
+             core.counters.fall_by(Gauge::UnfreedBytes, bytes);
+         }
+-        for (memory, release) in owned {
+-            free_own(core, &memory, release);
++        for own in owned {
++            free_own(core, &own.memory, &own.siblings, own.release);
+             core.counters.fall(Gauge::ReleasesWaiting);
+-            core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
++            core.counters.fall_by(Gauge::UnfreedBytes, own.memory.len);
+         }
+     }
+     {
+@@ -5396,3 +5528,68 @@ mod retirement_recheck {
+         changed_pressure_selection(true);
+     }
+ }
++
++#[cfg(test)]
++mod sibling_cache_tests {
++    use super::*;
++    use ash::vk::Handle;
++    use std::sync::Barrier;
++
++    #[test]
++    fn sibling_cache_deduplicates_allocations_across_threads_and_drains_cleanly() {
++        let mut cache = SiblingCache::default();
++        let calls = AtomicUsize::new(0);
++        let mem12 = vk::DeviceMemory::from_raw(0x1200);
++        let mem13 = vk::DeviceMemory::from_raw(0x1300);
++
++        assert!(!cache.has(12));
++        // A failed allocation caches nothing so a later call can retry and succeed.
++        let err: Result<vk::DeviceMemory, &str> = cache.get_or_try_init(12, || {
++            calls.fetch_add(1, Ordering::SeqCst);
++            Err("limit")
++        });
++        assert_eq!(err, Err("limit"));
++        assert!(!cache.has(12));
++
++        // Concurrent threads requesting the same sibling type execute the allocator exactly once.
++        let barrier = Barrier::new(4);
++        let handles: Vec<vk::DeviceMemory> = std::thread::scope(|scope| {
++            let jobs: Vec<_> = (0..4)
++                .map(|_| {
++                    scope.spawn(|| {
++                        barrier.wait();
++                        cache
++                            .get_or_try_init(12, || {
++                                calls.fetch_add(1, Ordering::SeqCst);
++                                Ok::<_, ()>(mem12)
++                            })
++                            .expect("cached sibling")
++                    })
++                })
++                .collect();
++            jobs.into_iter()
++                .map(|j| j.join().expect("worker"))
++                .collect()
++        });
++        assert_eq!(handles, vec![mem12; 4]);
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++        assert!(cache.has(12));
++        assert!(!cache.has(13));
++
++        // A distinct sibling type caches independently.
++        let got13 = cache
++            .get_or_try_init(13, || {
++                calls.fetch_add(1, Ordering::SeqCst);
++                Ok::<_, ()>(mem13)
++            })
++            .expect("second sibling");
++        assert_eq!(got13, mem13);
++        assert_eq!(calls.load(Ordering::SeqCst), 3);
++
++        // Draining on block drop returns all cached handles in insertion order and empties cache.
++        assert_eq!(cache.drain(), vec![mem12, mem13]);
++        assert!(!cache.has(12));
++        assert!(!cache.has(13));
++        assert!(cache.drain().is_empty());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 882a93adfb519c2c9dcda9543f2067116e8c6ed9..369d2e077c8597249b4e8f3f260123d0a8ca44cf 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -77,8 +77,10 @@ pub(crate) enum Free {
+         views: [Option<vk::ImageView>; 2],
+         image: vk::Image,
+         backing: Backing,
+-        /// Keeps the backing host-memory block alive until a `Backing::OverImport` re-import has
+-        /// been freed on the block-maker thread.
++        /// Keeps the backing imported block alive until `vkDestroyImage` finishes (and for
++        /// `Backing::OverImport`, until its re-import is freed on the block-maker thread) so
++        /// `Block::drop` / `free_own` cannot free cached sibling memory or run the host
++        /// deallocator prematurely.
+         hold: Option<Arc<crate::memory::Block>>,
+     },
+     /// A dropped texture view's image views; the textures gauge falls with them.
+@@ -192,6 +194,23 @@ impl Reaper {
+         self.changed.notify_one();
+     }
+ 
++    /// At teardown, after the reaper thread is joined: drops any `Arc<Block>` holds carried by
++    /// queued `Free::Texture` jobs so they do not keep `Arc<Core>` alive past `Shared::drop`.
++    /// Because the block-maker thread is already stopped, dropping a block here only queues it in
++    /// `Pool`'s `owned` list, which `Core::drop` frees strictly after `Reaper::drain` destroys the
++    /// images.
++    pub(crate) fn release_holds(&self) {
++        let mut holds = Vec::new();
++        for job in &mut lock(&self.state).jobs {
++            if let Job::Free(Free::Texture { hold, .. }) = job {
++                if let Some(block) = hold.take() {
++                    holds.push(block);
++                }
++            }
++        }
++        drop(holds);
++    }
++
+     /// At the core's drop, the reaper having ended: frees what is left. No teardown is left: one
+     /// holds blocks, and so the core.
+     pub(crate) fn drain(&self, core: &Core) {
+@@ -245,7 +264,12 @@ pub(crate) unsafe fn free_backing(
+             };
+         }
+         Backing::Placed(place) => core.places.release(core, place),
+-        Backing::InBlock | Backing::Drawable => {}
++        Backing::InBlock | Backing::Drawable => {
++            // Drop any held backing imported block only after `vkDestroyImage` has returned so
++            // `Block::drop` / `free_own` cannot free cached sibling `VkDeviceMemory` or run its
++            // host deallocator while this image is still bound to it.
++            drop(hold);
++        }
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/host_in_place.rs b/crates/metal2vulkan-runtime/src/tests/host_in_place.rs
+index 9df38c082a3ce521fd0756ef744cf3c1bf77a55b..2fe1d6011232d05d19afa37c0c30bd90003ac9d5 100644
+--- a/crates/metal2vulkan-runtime/src/tests/host_in_place.rs
++++ b/crates/metal2vulkan-runtime/src/tests/host_in_place.rs
+@@ -1416,4 +1416,115 @@ mod on_device {
+             free(mapping);
+         });
+     }
++
++    /// Multiple linear textures over the same host-imported block (`<= 64 MiB`) share at most one
++    /// cached whole-block sibling import (`Gauges::over_imports` rises by at most 1 on the first
++    /// texture and by 0 on subsequent textures). Dropping those textures while the block stays
++    /// alive retains any cached sibling import, and dropping the block frees it (`over_imports`
++    /// returns to baseline) before running the host deallocator.
++    #[test]
++    fn each_device_reuses_cached_sibling_import_across_textures_and_orders_teardown() {
++        each_device(Label::HostSiblingCache, |name, _, device| {
++            let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
++                println!("host_sibling_cache: {name}: imports no host memory; skipped");
++                return;
++            };
++            let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let pitch = ROW.next_multiple_of(answer);
++            let slice_len = (pitch * u64::from(HEIGHT)).next_multiple_of(answer.max(64));
++            let count = 4usize;
++            let len = (slice_len * count as u64).next_multiple_of(alignment);
++            let (pointer, mapping) = host_memory(len, alignment);
++            let counters = device.counters();
++            let baseline_over_imports = counters.gauges().over_imports;
++            let released = std::sync::Arc::new(AtomicBool::new(false));
++            let over_imports_at_release = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
++            let release: Option<Box<dyn FnOnce() + Send>> = Some(Box::new({
++                let counters = counters.clone();
++                let released = std::sync::Arc::clone(&released);
++                let over_imports_at_release = std::sync::Arc::clone(&over_imports_at_release);
++                move || {
++                    over_imports_at_release
++                        .store(counters.gauges().over_imports, Ordering::SeqCst);
++                    released.store(true, Ordering::SeqCst);
++                }
++            }));
++            // SAFETY: `pointer` covers `len` writable host bytes until after `released` is set.
++            let (import, _) = unsafe { device.import_host_memory(pointer, len, release) }
++                .unwrap_or_else(|error| panic!("{name}: an import: {error}"));
++            let buffer = (device.new_buffer(import.id, 0, len, None)).expect("a buffer");
++            let first = IndexClass::Texture.range().start;
++            (device.grant_indices(IndexClass::Texture, first, count as u32)).expect("a grant");
++            let out_len = ROW * u64::from(HEIGHT);
++            let out_block = (device.take_block(MemoryClass::Shared, out_len))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let out = (device.new_buffer(out_block.id, 0, out_len, None)).expect("a buffer");
++            let queue = device.new_command_queue(4).expect("a queue");
++
++            let mut d =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
++            d.usage = TextureUsage::SHADER_READ;
++
++            let mut textures = Vec::with_capacity(count);
++            let mut after_first = baseline_over_imports;
++            for i in 0..count {
++                let offset = slice_len * i as u64;
++                // SAFETY: `offset` lies inside the imported host allocation.
++                let slice_ptr = unsafe { pointer.add(offset as usize) };
++                for row in 0..u64::from(HEIGHT) {
++                    write_row(slice_ptr, pitch, row, 0x20 + (i as u8 * 8) + row as u8);
++                }
++                let texture = (buffer.new_texture(&d, Some(first + i as u32), offset, pitch))
++                    .unwrap_or_else(|error| panic!("{name}: texture {i}: {error}"));
++                if i == 0 {
++                    after_first = counters.gauges().over_imports;
++                    assert!(
++                        after_first <= baseline_over_imports + 1,
++                        "{name}: first texture allocates at most one cached sibling import \
++                         (baseline {baseline_over_imports}, after first {after_first})"
++                    );
++                } else {
++                    assert_eq!(
++                        counters.gauges().over_imports,
++                        after_first,
++                        "{name}: texture {i} over the same block must reuse the cached sibling import"
++                    );
++                }
++                let got = read(name, &queue, &texture, &out);
++                assert!(
++                    got == texels(slice_ptr, pitch),
++                    "{name}: texture {i} reads exact host bytes"
++                );
++                textures.push(texture);
++            }
++
++            // Dropping all textures while the block lives must keep any cached sibling import alive
++            // and must not trigger the host deallocator.
++            drop(textures);
++            wait_until(&device, "texture frees", || {
++                counters.gauges().releases_waiting == 0
++            });
++            assert_eq!(
++                counters.gauges().over_imports,
++                after_first,
++                "{name}: cached sibling import stays alive while the block lives"
++            );
++            assert!(
++                !released.load(Ordering::SeqCst),
++                "{name}: host deallocator must not run while the block lives"
++            );
++
++            // Dropping the block frees any cached sibling import strictly before running the
++            // host deallocator.
++            drop((queue, out, out_block, buffer, import));
++            wait_until(&device, "the release", || released.load(Ordering::SeqCst));
++            assert_eq!(
++                over_imports_at_release.load(Ordering::SeqCst),
++                baseline_over_imports,
++                "{name}: cached sibling import must be freed before host deallocator runs"
++            );
++            free(mapping);
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 7566298dccd6a18f99e7f34f7a85aec6331f4943..62e95de60f78dd354c5e35964b98054c9e18c3bd 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -563,6 +563,7 @@ labels! {
+     HostLimitSpill = "host_limit_spill",
+     HostMake = "host_make",
+     HostShortBuffer = "host_short_buffer",
++    HostSiblingCache = "host_sibling_cache",
+     IcbCaches = "icb_caches",
+     IcbEmptiesNoIndices = "icb_empties_no_indices",
+     IcbEmptiesNoInstances = "icb_empties_no_instances",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 933723a8a98101fccd5b419b5a679e0f4a4f10b0..29e28d16059d83c32364b162a46e19ca8de2f0c0 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1494,6 +1494,11 @@ impl Drop for Image {
+             (Backing::OverImport(_), Some(Under::Buffer { _buffer })) => {
+                 Some(Arc::clone(_buffer.held().0))
+             }
++            (Backing::InBlock, Some(Under::Buffer { _buffer }))
++                if _buffer.held().0.memory.imported() =>
++            {
++                Some(Arc::clone(_buffer.held().0))
++            }
+             _ => None,
+         };
+         let free = match self.shadow {
+@@ -5138,7 +5143,7 @@ unsafe fn make(
+     d: &TextureDescriptor,
+     shape: &Shape,
+     plan: &Plan,
+-    bind: Bind,
++    bind: Bind<'_>,
+ ) -> Result<Objects, Unmade> {
+     let mut made = Made::default();
+     // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+@@ -5183,7 +5188,7 @@ fn second_plane(
+     d: &TextureDescriptor,
+     shape: &Shape,
+     plan: &Plan,
+-    bind: Bind,
++    bind: Bind<'_>,
+     zeroed: bool,
+ ) -> Result<Arc<Image>, Error> {
+     let format = plan.format;
+@@ -5249,10 +5254,10 @@ fn linear_input_usage(usage: vk::ImageUsageFlags, inputs: bool) -> vk::ImageUsag
+ 
+ /// Retry a linear image without optional attachment usages before copying. A resolve-only
+ /// attachment can use a separate image (`Resolving`), leaving the original sampled in place.
+-fn fit_linear<T>(
++fn fit_linear<'a, T>(
+     plan: &mut Plan,
+-    mut bind: Bind,
+-    mut attempt: impl FnMut(&Plan, Bind) -> Result<T, Unmade>,
++    mut bind: Bind<'a>,
++    mut attempt: impl FnMut(&Plan, Bind<'a>) -> Result<T, Unmade>,
+ ) -> Result<T, Unmade> {
+     let mut made = attempt(plan, bind);
+     if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
+@@ -5307,7 +5312,7 @@ unsafe fn unfit(
+     image: vk::Image,
+     requirements: &vk::MemoryRequirements,
+     own: bool,
+-    bind: Bind,
++    bind: Bind<'_>,
+ ) -> Option<OverCause> {
+     let Bind::InPlace {
+         base,
+@@ -5360,10 +5365,13 @@ unsafe fn in_place_fit(
+     d: &TextureDescriptor,
+     shape: &Shape,
+     plan: &Plan,
+-    bind: Bind,
++    bind: Bind<'_>,
+ ) -> Result<(), Unmade> {
+     let Bind::InPlace {
+-        handle, explicit, ..
++        handle,
++        explicit,
++        host_block,
++        ..
+     } = bind
+     else {
+         return Ok(());
+@@ -5401,8 +5409,16 @@ unsafe fn in_place_fit(
+             // SAFETY: nothing else holds the image, which is bound to nothing.
+             unsafe { device.destroy_image(image, None) };
+             return match plan {
+-                Ok(None) => Ok(()),
+-                Ok(Some(_)) => {
++                Ok(ExplicitInBlockPlan::Direct) => Ok(()),
++                Ok(ExplicitInBlockPlan::BlockCached { sibling, .. })
++                    if host_block.is_some_and(|block| block.has_sibling_import(sibling)) =>
++                {
++                    Ok(())
++                }
++                Ok(
++                    ExplicitInBlockPlan::BlockCached { .. }
++                    | ExplicitInBlockPlan::SubRange { .. },
++                ) => {
+                     let max = u64::from(over_import_max(core));
+                     let counters = &core.counters;
+                     if counters.live(Gauge::OverImports) >= over_import_bound(core)
+@@ -5457,7 +5473,7 @@ fn unfit_explicit_in_block(
+     laid: &vk::SubresourceLayout,
+     requirements: &vk::MemoryRequirements,
+     own: bool,
+-    bind: Bind,
++    bind: Bind<'_>,
+ ) -> Option<OverCause> {
+     let Bind::InPlace {
+         base,
+@@ -5535,21 +5551,95 @@ fn host_sub_import_range(
+     Some((import_start, import_end - import_start, offset - import_start))
+ }
+ 
++/// Maximum length of a host-imported block for which we cache one whole-block `[0, block_len)`
++/// sibling `HOST_ALLOCATION_EXT` import on `memory::Block` (64 MiB). Larger host mappings fall
++/// back cleanly to per-texture page-aligned sub-range re-imports (`Backing::OverImport`).
++const MAX_BLOCK_SIBLING_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
++
++/// How an explicit `DRM_FORMAT_MOD_LINEAR` image over a host-memory import binds its memory.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum ExplicitInBlockPlan {
++    /// Bind directly into the block's existing `VkDeviceMemory` at `base + at`.
++    Direct,
++    /// Bind at `bind_offset` (`base + at`) into a whole-block `[0, block_len)` sibling
++    /// `HOST_ALLOCATION_EXT` import cached on `memory::Block` under `sibling`.
++    BlockCached { sibling: u32, bind_offset: u64 },
++    /// Fall back to a per-texture page-aligned sub-range `HOST_ALLOCATION_EXT` import
++    /// (`Backing::OverImport`), e.g. when `block_len > MAX_BLOCK_SIBLING_IMPORT_BYTES`.
++    SubRange {
++        sibling: u32,
++        import_start: u64,
++        import_len: u64,
++        bind_offset: u64,
++    },
++}
++
++/// Chooses between a whole-block cached sibling import ([`ExplicitInBlockPlan::BlockCached`]) and
++/// a per-texture page-aligned sub-range re-import ([`ExplicitInBlockPlan::SubRange`]) for an
++/// explicit `DRM_FORMAT_MOD_LINEAR` image requiring sibling memory type `sibling` over a
++/// host-memory block of `block_len` bytes, at `offset` (`base + at`) with `size` and `alignment`
++/// requirements.
++fn choose_host_sibling_plan(
++    sibling: u32,
++    base: u64,
++    offset: u64,
++    size: u64,
++    alignment: u64,
++    block_len: u64,
++    page_align: u64,
++) -> Result<ExplicitInBlockPlan, OverCause> {
++    if size == 0 || page_align == 0 || !page_align.is_power_of_two() {
++        return Err(OverCause::ImageMemory);
++    }
++    let align = alignment.max(1);
++    let end = offset.checked_add(size).ok_or(OverCause::ImageMemory)?;
++    if end > block_len {
++        return Err(OverCause::ImageMemory);
++    }
++    if base == 0
++        && block_len <= MAX_BLOCK_SIBLING_IMPORT_BYTES
++        && block_len.is_multiple_of(page_align)
++        && offset.is_multiple_of(align)
++    {
++        return Ok(ExplicitInBlockPlan::BlockCached {
++            sibling,
++            bind_offset: offset,
++        });
++    }
++    let Some((import_start, import_len, bind_offset)) =
++        host_sub_import_range(offset, size, block_len, page_align)
++    else {
++        return Err(OverCause::ImageMemory);
++    };
++    if !bind_offset.is_multiple_of(align) {
++        return Err(OverCause::Alignment);
++    }
++    Ok(ExplicitInBlockPlan::SubRange {
++        sibling,
++        import_start,
++        import_len,
++        bind_offset,
++    })
++}
++
+ /// Binding plan for an explicit `DRM_FORMAT_MOD_LINEAR` image over a host-memory import:
+-/// - `Ok(None)` when the image binds directly into the block's own `VkDeviceMemory` at `base + at`.
+-/// - `Ok(Some((sibling_type, import_start, import_len, bind_offset)))` when the image requires a
+-///   sibling non-coherent SLC memory type and can bind to a `HOST_ALLOCATION_EXT` re-import of the
+-///   page-aligned sub-range covering `[base + at, base + at + requirements.size)`.
++/// - [`ExplicitInBlockPlan::Direct`] when the image binds directly into the block's own
++///   `VkDeviceMemory` at `base + at`.
++/// - [`ExplicitInBlockPlan::BlockCached`] when the image requires a sibling non-coherent SLC
++///   memory type and the block fits within [`MAX_BLOCK_SIBLING_IMPORT_BYTES`] so one whole-block
++///   sibling import is cached on `memory::Block`.
++/// - [`ExplicitInBlockPlan::SubRange`] when a larger block falls back to a per-texture
++///   page-aligned sub-range `HOST_ALLOCATION_EXT` re-import (`Backing::OverImport`).
+ /// - `Err(cause)` when the image does not fit in place.
+ fn explicit_in_block_plan(
+     core: &Core,
+     laid: &vk::SubresourceLayout,
+     requirements: &vk::MemoryRequirements,
+     own: bool,
+-    bind: Bind,
+-) -> Result<Option<(u32, u64, u64, u64)>, OverCause> {
++    bind: Bind<'_>,
++) -> Result<ExplicitInBlockPlan, OverCause> {
+     match unfit_explicit_in_block(laid, requirements, own, bind) {
+-        None => return Ok(None),
++        None => return Ok(ExplicitInBlockPlan::Direct),
+         Some(OverCause::ImageMemory) => {}
+         Some(cause) => return Err(cause),
+     }
+@@ -5586,15 +5676,16 @@ fn explicit_in_block_plan(
+     let Some(&(_, page_align)) = core.imports.host.as_ref() else {
+         return Err(OverCause::ImageMemory);
+     };
+-    let Some((import_start, import_len, bind_offset)) =
+-        host_sub_import_range(base + at, requirements.size, block_len, page_align)
+-    else {
+-        return Err(OverCause::ImageMemory);
+-    };
+-    if !bind_offset.is_multiple_of(requirements.alignment.max(1)) {
+-        return Err(OverCause::Alignment);
+-    }
+-    Ok(Some((sibling, import_start, import_len, bind_offset)))
++    let offset = base.checked_add(at).ok_or(OverCause::ImageMemory)?;
++    choose_host_sibling_plan(
++        sibling,
++        base,
++        offset,
++        requirements.size,
++        requirements.alignment,
++        block_len,
++        page_align,
++    )
+ }
+ 
+ /// Re-imports `[import_start, import_start + import_len)` of a non-coherent host-memory block's
+@@ -5653,7 +5744,7 @@ unsafe fn explicit_host_import(
+ /// dedicated dma-buf re-import bound at 0, or at `0` for an in-block image bound at `base + at`,
+ /// its rows `bytes_per_row` apart; the driver reads no size
+ /// (`VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267`).
+-fn explicit_planes(bind: Bind) -> Option<[vk::SubresourceLayout; 1]> {
++fn explicit_planes(bind: Bind<'_>) -> Option<[vk::SubresourceLayout; 1]> {
+     let Bind::InPlace {
+         explicit,
+         base,
+@@ -5707,7 +5798,7 @@ fn explicit_info<'a>(
+ fn explicit_past_reach(
+     laid: &vk::SubresourceLayout,
+     requirements: &vk::MemoryRequirements,
+-    bind: Bind,
++    bind: Bind<'_>,
+ ) -> bool {
+     let Bind::InPlace { reach, .. } = bind else {
+         return false;
+@@ -5766,7 +5857,7 @@ fn over_import_bound(core: &Core) -> u64 {
+ unsafe fn explicit_image(
+     core: &Core,
+     info: &vk::ImageCreateInfo,
+-    bind: Bind,
++    bind: Bind<'_>,
+ ) -> Result<(vk::Image, vk::SubresourceLayout), Unmade> {
+     let unfit = |cause| Err(Unmade::Unfit(OverCause::PlaneLayout(cause)));
+     let asked = explicit_planes(bind);
+@@ -5860,7 +5951,7 @@ unsafe fn explicit_fit(
+     d: &TextureDescriptor,
+     shape: &Shape,
+     plan: &Plan,
+-    bind: Bind,
++    bind: Bind<'_>,
+     fd: i32,
+ ) -> Result<(), Unmade> {
+     let Bind::InPlace { block_len, .. } = bind else {
+@@ -6076,8 +6167,8 @@ unsafe fn over_allocate(
+ }
+ 
+ /// A texture over a buffer in place, as [`over_bind`] lays it.
+-struct OverBind {
+-    bind: Bind,
++struct OverBind<'a> {
++    bind: Bind<'a>,
+     /// Over an import (a dma-buf's one import, or host memory's), the import's buffer and the
+     /// image's offset in it: the range its move home keeps.
+     acquired: Option<(vk::Buffer, u64)>,
+@@ -6091,18 +6182,23 @@ struct OverBind {
+ /// in place in the memory `laid` names ([`check_over`]): its linear image's [`Bind::InPlace`] in
+ /// the bytes shaders reach, a Managed buffer's device copy where it has one, in the memory type
+ /// of their memory, or the import's type and for its handle over a dma-buf's import.
+-fn over_bind(
++fn over_bind<'a>(
+     core: &Core,
+     d: &TextureDescriptor,
+     usage: TextureUsage,
+     plan: &Plan,
+-    buffer: &Buffer,
++    buffer: &'a Buffer,
+     (offset, bytes_per_row): (u64, u64),
+     laid: Option<Laid>,
+-) -> OverBind {
+-    let (memory, class, at) = match buffer.held() {
+-        (_, Some(copy)) => (copy.memory(), MemoryClass::Private, copy.offset()),
+-        (block, None) => (&block.memory, block.memory.class, buffer.offset()),
++) -> OverBind<'a> {
++    let (block_ref, memory, class, at) = match buffer.held() {
++        (_, Some(copy)) => (None, copy.memory(), MemoryClass::Private, copy.offset()),
++        (block, None) => (
++            Some(block.as_ref()),
++            &block.memory,
++            block.memory.class,
++            buffer.offset(),
++        ),
+     };
+     let (memory_type, handle, acquired) = match laid {
+         Some(laid @ (Laid::DmaBuf { memory_type, .. } | Laid::HostMemory { memory_type, .. })) => {
+@@ -6125,6 +6221,7 @@ fn over_bind(
+     let host = matches!(laid, Some(Laid::HostMemory { .. }))
+         .then(|| memory.mapping.map(Mapping::get))
+         .flatten();
++    let host_block = host.and(block_ref);
+     OverBind {
+         bind: Bind::InPlace {
+             memory: memory.device_memory(),
+@@ -6139,6 +6236,7 @@ fn over_bind(
+             restore_limit,
+             explicit,
+             host,
++            host_block,
+         },
+         acquired,
+         span,
+@@ -6199,7 +6297,7 @@ enum Explicit {
+ 
+ /// Where [`make`] binds the image.
+ #[derive(Clone, Copy)]
+-enum Bind {
++enum Bind<'a> {
+     /// A place in a texture block, or memory of its own.
+     Pooled,
+     /// A linear image, made preinitialized (made undefined for the import `handle`, where the
+@@ -6220,6 +6318,7 @@ enum Bind {
+         restore_limit: Option<u64>,
+         explicit: Explicit,
+         host: Option<std::ptr::NonNull<u8>>,
++        host_block: Option<&'a Block>,
+     },
+     /// `offset` in `heap`, whose block of `block_len` bytes and of the memory class `class` lies
+     /// at `base` in the allocation `memory`.
+@@ -6374,7 +6473,7 @@ impl Made {
+         d: &TextureDescriptor,
+         shape: &Shape,
+         plan: &Plan,
+-        bind: Bind,
++        bind: Bind<'_>,
+     ) -> Result<Objects, Unmade> {
+         let device = &core.device;
+         let mut list = plan.format_list();
+@@ -6475,8 +6574,10 @@ impl Made {
+             explicit: Explicit::InBlock,
+             memory,
+             base,
++            block_len,
+             at,
+             host,
++            host_block,
+             ..
+         } = bind
+         {
+@@ -6484,11 +6585,34 @@ impl Made {
+             let plan = match laid.as_ref() {
+                 Some(laid) => explicit_in_block_plan(core, laid, &requirements, own, bind)
+                     .map_err(Unmade::Unfit)?,
+-                None => None,
++                None => ExplicitInBlockPlan::Direct,
+             };
+             match plan {
+-                None => (Backing::InBlock, memory, base + at),
+-                Some((sibling, import_start, import_len, bind_offset)) => {
++                ExplicitInBlockPlan::Direct => (Backing::InBlock, memory, base + at),
++                ExplicitInBlockPlan::BlockCached {
++                    sibling,
++                    bind_offset,
++                } => {
++                    let (Some(host), Some(host_block)) = (host, host_block) else {
++                        return Err(Unmade::Unfit(OverCause::ImageMemory));
++                    };
++                    // SAFETY: `block_len <= MAX_BLOCK_SIBLING_IMPORT_BYTES`, `host` and
++                    // `block_len` are multiples of `minImportedHostPointerAlignment`, and
++                    // `host_block` owns the cached `VkDeviceMemory` until `free_own` frees it
++                    // strictly before freeing the block's main memory and running its host
++                    // deallocator (`Free::Texture` holds `host_block` until `vkDestroyImage`
++                    // completes).
++                    let reimported = host_block.sibling_import_or_try_init(sibling, || unsafe {
++                        explicit_host_import(core, host, 0, block_len, sibling)
++                    })?;
++                    (Backing::InBlock, reimported, bind_offset)
++                }
++                ExplicitInBlockPlan::SubRange {
++                    sibling,
++                    import_start,
++                    import_len,
++                    bind_offset,
++                } => {
+                     let Some(host) = host else {
+                         return Err(Unmade::Unfit(OverCause::ImageMemory));
+                     };
+@@ -11449,7 +11573,7 @@ mod explicit_in_block_tests {
+         block_len: u64,
+         reach: Option<u64>,
+         restore_limit: Option<u64>,
+-    ) -> Bind {
++    ) -> Bind<'static> {
+         Bind::InPlace {
+             memory: vk::DeviceMemory::null(),
+             base: 0,
+@@ -11462,6 +11586,7 @@ mod explicit_in_block_tests {
+             restore_limit,
+             explicit: Explicit::InBlock,
+             host: None,
++            host_block: None,
+         }
+     }
+ 
+@@ -11483,6 +11608,7 @@ mod explicit_in_block_tests {
+             restore_limit: None,
+             explicit: Explicit::DmaBuf(3),
+             host: None,
++            host_block: None,
+         };
+         let [plane] = explicit_planes(dma_buf).expect("dma-buf explicit plane");
+         assert_eq!(
+@@ -11662,4 +11788,76 @@ mod explicit_in_block_tests {
+         // Unaligned block_len where rounding end up to page_align exceeds block_len: rejected.
+         assert_eq!(host_sub_import_range(0, 100, 2000, 4096), None);
+     }
++
++    #[test]
++    fn choose_host_sibling_plan_caches_blocks_up_to_cap_and_falls_back_above() {
++        let page = 4096;
++        // Normal IOSurface block (<= 64 MiB): whole-block cached sibling import at offset 0.
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0, 11_455_448, 64, 11_456_512, page),
++            Ok(ExplicitInBlockPlan::BlockCached {
++                sibling: 12,
++                bind_offset: 0,
++            })
++        );
++        // Sub-allocated texture inside a normal block at a non-page-aligned 64B offset:
++        // still reuses the block's single whole-block sibling import at `bind_offset = 0x10040`.
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0x10040, 16_384, 64, 0x20_0000, page),
++            Ok(ExplicitInBlockPlan::BlockCached {
++                sibling: 12,
++                bind_offset: 0x10040,
++            })
++        );
++        // Exact 64 MiB cap: uses whole-block caching.
++        assert_eq!(
++            choose_host_sibling_plan(
++                12,
++                0,
++                0x2000,
++                65_536,
++                64,
++                MAX_BLOCK_SIBLING_IMPORT_BYTES,
++                page
++            ),
++            Ok(ExplicitInBlockPlan::BlockCached {
++                sibling: 12,
++                bind_offset: 0x2000,
++            })
++        );
++        // Above 64 MiB cap: falls back cleanly to per-texture page-aligned sub-range re-import.
++        let huge = MAX_BLOCK_SIBLING_IMPORT_BYTES + page;
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0x10040, 16_384, 64, huge, page),
++            Ok(ExplicitInBlockPlan::SubRange {
++                sibling: 12,
++                import_start: 0x10000,
++                import_len: 0x5000,
++                bind_offset: 0x40,
++            })
++        );
++        // Misaligned offset fails with Alignment even below cap.
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0x10020, 16_384, 64, 0x20_0000, page),
++            Err(OverCause::Alignment)
++        );
++        // Out of bounds, zero size, or non-power-of-two page_align fail with ImageMemory.
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0x1000, 0x2000, 64, 0x2000, page),
++            Err(OverCause::ImageMemory)
++        );
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0, 0, 64, 0x2000, page),
++            Err(OverCause::ImageMemory)
++        );
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0, 4096, 64, 0x2000, 3000),
++            Err(OverCause::ImageMemory)
++        );
++        // Unaligned block_len falls back to sub-range check and rejects when end rounds past block.
++        assert_eq!(
++            choose_host_sibling_plan(12, 0, 0, 100, 64, 2000, page),
++            Err(OverCause::ImageMemory)
++        );
++    }
+ }

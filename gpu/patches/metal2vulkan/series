@@ -116,3 +116,4 @@ Zero-heap-textures-backed-by-their-own-allocations.patch
 Runtime-widen-non-coherent-host-pointer-imports-acro.patch
 Runtime-re-import-non-coherent-host-pages-for-explic.patch
 Runtime-pool-optimal-textures-in-image-compatible-de.patch
+Runtime-cache-whole-block-sibling-host-imports-on-me.patch
