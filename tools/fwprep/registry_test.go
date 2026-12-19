@@ -767,3 +767,98 @@ func TestMigrateBacklightControl(t *testing.T) {
 		t.Errorf("driver ID %v", id)
 	}
 }
+
+func TestDropsUnemulatedExternalDisplay(t *testing.T) {
+	makeChild := func(name, devType string) *dtNode {
+		props := []dtProp{{name: "name", value: []byte(name + "\x00")}}
+		if devType != "" {
+			props = append(props, dtProp{name: "device_type", value: []byte(devType + "\x00")})
+		}
+		return &dtNode{props: props}
+	}
+	dt := &dtNode{
+		props: []dtProp{{name: "name", value: []byte("device-tree\x00")}},
+		children: []*dtNode{{
+			props: []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+			children: []*dtNode{
+				makeChild("disp0", "display-subsystem"),
+				makeChild("dispsec", "display-subsystem"),
+				makeChild("dispext0", "ext-display-subsystem"),
+				makeChild("dispext1", "ext-display-subsystem"),
+				makeChild("dart-dispext0", "dart"),
+			},
+		}},
+	}
+	reg := buildRegistry(dt, false)
+	var names []string
+	var shims int
+	var visit func(*regNode)
+	visit = func(n *regNode) {
+		names = append(names, n.name)
+		if n.class == "IOMobileFramebufferShim" {
+			shims++
+		}
+		for _, c := range n.children {
+			visit(c)
+		}
+	}
+	visit(reg)
+	if shims != 2 {
+		t.Fatalf("got %d IOMobileFramebufferShim services, want 2", shims)
+	}
+	for _, banned := range []string{"dispext0", "dispext1", "dart-dispext0"} {
+		if slices.Contains(names, banned) {
+			t.Errorf("buildRegistry kept unemulated %q", banned)
+		}
+	}
+
+	// Legacy migration from 14-marketing-table without a retained DeviceTree must also strip them.
+	dir := filepath.Join(t.TempDir(), registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Inject dispext0/dispext1/dart-dispext0 back into a serialized registry to simulate an older install.
+	var findArmIO func(*regNode) *regNode
+	findArmIO = func(n *regNode) *regNode {
+		if n.name == "arm-io" {
+			return n
+		}
+		for _, c := range n.children {
+			if r := findArmIO(c); r != nil {
+				return r
+			}
+		}
+		return nil
+	}
+	armio := findArmIO(reg)
+	if armio == nil {
+		t.Fatal("arm-io node missing")
+	}
+	armio.children = append(armio.children,
+		&regNode{name: "dispext0", class: "IOService", chain: base, planes: 2, id: 0x100009001,
+			props: vDict{{"device_type", vData([]byte("ext-display-subsystem\x00"))}}},
+		&regNode{name: "dispext1", class: "IOService", chain: base, planes: 2, id: 0x100009002,
+			props: vDict{{"device_type", vData([]byte("ext-display-subsystem\x00"))}}},
+		&regNode{name: "dart-dispext0", class: "IOService", chain: base, planes: 2, id: 0x100009003,
+			props: vDict{{"device_type", vData([]byte("dart\x00"))}}},
+	)
+	if err := writeRegistryAndStamp(dir, nodeValue(reg), "14-marketing-table\n"); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(dir))))
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("refreshRegistry migrate: made=%v, err=%v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != registryVersion {
+		t.Fatalf("migrated stamp = %q (%v), want %q", b, err, registryVersion)
+	}
+	migrated, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, banned := range []string{"dispext0", "dispext1", "dart-dispext0", "ext-display-subsystem"} {
+		if bytes.Contains(migrated, []byte(banned)) {
+			t.Errorf("migrated registry still contains %q", banned)
+		}
+	}
+}

@@ -536,6 +536,29 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// The smart cover (a case's magnets) is not emulated: with its node and no sensor,
 	// backboardd takes the cover for closed and suppresses touch.
 	drop(tree, "aop-smart-cover")
+	// No external display pipe is emulated: IOMobileFramebuffer counts every
+	// ext-display-subsystem node under arm-io and blocks its runloop for 30s
+	// waiting for a matching IOMobileFramebufferShim that never registers.
+	var dropExtDisplay func(n *regNode)
+	dropExtDisplay = func(n *regNode) {
+		kept := n.children[:0]
+		for _, c := range n.children {
+			if c.name == "dispext0" || c.name == "dart-dispext0" {
+				continue
+			}
+			if v, _ := c.props.get("device_type"); v != nil {
+				if b, ok := v.(vData); ok && cstr(b) == "ext-display-subsystem" {
+					continue
+				}
+			}
+			kept = append(kept, c)
+		}
+		n.children = kept
+		for _, c := range n.children {
+			dropExtDisplay(c)
+		}
+	}
+	dropExtDisplay(tree)
 	if !watch && find(tree, "dispsec") != nil {
 		t2 := hidService(id, "touchscreen2", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}, {"iDroidPanel", vNum(1)}})
 		touch = append(touch, t2)
@@ -957,7 +980,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "14-marketing-table\n" // 14 (ALS colour sensor), plus the backlight's marketing table (iPhone19,4)
+const registryVersion = "15-no-ext-display\n" // 15: drop unemulated ext-display-subsystem (dispext0) nodes
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -968,7 +991,7 @@ const watchRegistryVersion = "3.2\n"
 const macRegistryVersion = "mac-5\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-5\n"
+const padRegistryVersion = "pad-6\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -1023,7 +1046,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14-marketing-table\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

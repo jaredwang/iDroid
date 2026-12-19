@@ -172,6 +172,7 @@ func migrateRegistry(dir string) error {
 		platform.set("children", services)
 		singleFramebufferLayer(v)
 		addBacklightControl(v, next)
+		dropExternalDisplays(v)
 		return writeRegistryAndStamp(dir, v, registryVersion)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")
@@ -241,4 +242,34 @@ func addBacklightControl(v value, next *ids) {
 	for _, child := range children {
 		addBacklightControl(child, next)
 	}
+}
+
+// dropExternalDisplays removes unemulated external display pipes from an existing
+// serialized registry (matching buildRegistry).
+func dropExternalDisplays(v value) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	kept := children[:0]
+	for _, child := range children {
+		cn, _, cok := registryNodes(child)
+		if cok {
+			if name, _ := cn.get("name"); name == vStr("dispext0") || name == vStr("dart-dispext0") {
+				continue
+			}
+			if props, _ := cn.get("props"); props != nil {
+				if d, dok := props.(vDict); dok {
+					if dt, _ := d.get("device_type"); dt != nil {
+						if b, bok := dt.(vData); bok && cstr(b) == "ext-display-subsystem" {
+							continue
+						}
+					}
+				}
+			}
+		}
+		dropExternalDisplays(child)
+		kept = append(kept, child)
+	}
+	node.set("children", kept)
 }
