@@ -908,7 +908,9 @@ uint32_t default_host_ifindex() {
         }
       }
     }
-    if (best <= 1) {
+    static std::atomic<bool> proc_route_denied{false};
+    static std::atomic<bool> proc_route6_denied{false};
+    if (best <= 1 && !proc_route_denied.load(std::memory_order_relaxed)) {
       if (FILE* rf = fopen("/proc/net/route", "r")) {
         char line[256];
         (void)fgets(line, sizeof line, rf);
@@ -925,9 +927,11 @@ uint32_t default_host_ifindex() {
           }
         }
         fclose(rf);
+      } else if (errno == EACCES || errno == EPERM) {
+        proc_route_denied.store(true, std::memory_order_relaxed);
       }
     }
-    if (best <= 1) {
+    if (best <= 1 && !proc_route6_denied.load(std::memory_order_relaxed)) {
       if (FILE* rf6 = fopen("/proc/net/ipv6_route", "r")) {
         char line[256];
         while (fgets(line, sizeof line, rf6)) {
@@ -944,6 +948,8 @@ uint32_t default_host_ifindex() {
           }
         }
         fclose(rf6);
+      } else if (errno == EACCES || errno == EPERM) {
+        proc_route6_denied.store(true, std::memory_order_relaxed);
       }
     }
     if (best <= 1) {
@@ -4492,15 +4498,21 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
-        int type;
-        socklen_t length = sizeof type;
-        if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
-          e = d::err(ENETUNREACH);
+      // Network.framework QUIC fails and stalls across processes without NECP
+      // flow registrations (and over VPNs that drop UDP:443). Reject non-loopback
+      // UDP:443 connectx immediately so the TCP candidate wins at once.
+      if (!e && !loopback(dst.storage)) {
+        uint16_t dst_port = 0;
+        if (dst.storage.ss_family == AF_INET)
+          dst_port = reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port;
+        else if (dst.storage.ss_family == AF_INET6)
+          dst_port = reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port;
+        if (dst_port == htons(443)) {
+          int type;
+          socklen_t length = sizeof type;
+          if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
+            e = d::err(ENETUNREACH);
+        }
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);

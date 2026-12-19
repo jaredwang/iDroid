@@ -2439,6 +2439,54 @@ int main() {
         close(native_pair[1]);
       }
     }
+
+    // Verify B_connectx rejects non-loopback UDP:443 (QUIC) for all processes while
+    // leaving loopback UDP:443 unaffected.
+    {
+      struct Endpoints {
+        uint32_t srcif;
+        uint64_t src;
+        uint32_t src_len;
+        uint64_t dst;
+        uint32_t dst_len;
+      };
+      constexpr size_t kEp = kData;
+      constexpr size_t kDst = kData + 64;
+
+      trap::Sys u4 = call(B_socket, {2, SOCK_DGRAM, 0});
+      if (!u4.err) {
+        memset(gmem + kDst, 0, 16);
+        gmem[kDst] = 16;
+        gmem[kDst + 1] = 2;  // AF_INET
+        *P<uint16_t>(kDst + 2) = htons(443);
+        inet_pton(AF_INET, "198.51.100.1", gmem + kDst + 4);
+        *P<Endpoints>(kEp) = {0, 0, 0, G(kDst), 16};
+        trap::Sys r = call(B_connectx, {u4.v0, G(kEp), 0, 0, 0, 0, 0, 0});
+        check("connectx non-loopback IPv4 UDP:443 returns ENETUNREACH for any process",
+              r.err == darwin::err(ENETUNREACH));
+
+        // Loopback UDP:443 must not be rejected by the QUIC guard.
+        inet_pton(AF_INET, "127.0.0.1", gmem + kDst + 4);
+        trap::Sys rlo = call(B_connectx, {u4.v0, G(kEp), 0, 0, 0, 0, 0, 0});
+        check("connectx loopback IPv4 UDP:443 is not rejected with ENETUNREACH",
+              rlo.err != darwin::err(ENETUNREACH));
+        close(static_cast<int>(u4.v0));
+      }
+
+      trap::Sys u6 = call(B_socket, {30, SOCK_DGRAM, 0});
+      if (!u6.err) {
+        memset(gmem + kDst, 0, 28);
+        gmem[kDst] = 28;
+        gmem[kDst + 1] = 30;  // AF_INET6
+        *P<uint16_t>(kDst + 2) = htons(443);
+        inet_pton(AF_INET6, "2001:db8::1", gmem + kDst + 8);
+        *P<Endpoints>(kEp) = {0, 0, 0, G(kDst), 28};
+        trap::Sys r6 = call(B_connectx, {u6.v0, G(kEp), 0, 0, 0, 0, 0, 0});
+        check("connectx non-loopback IPv6 UDP:443 returns ENETUNREACH for any process",
+              r6.err == darwin::err(ENETUNREACH));
+        close(static_cast<int>(u6.v0));
+      }
+    }
   }
 
   if (failures) {
