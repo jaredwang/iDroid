@@ -124,3 +124,4 @@ Runtime-keep-small-and-event-announced-host-memory-t.patch
 Runtime-raise-queue-IN_FLIGHT-to-8-and-GROUP_RUN-to-.patch
 Runtime-recycle-retired-Bind-Pooled-VkImages-shadows.patch
 Runtime-sample-disjoint-prefix-mip-views-directly-wh.patch
+Runtime-elide-byte-identical-leading-copies-for-froz.patch

@@ -1,0 +1,1208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 20:02:14 +0800
+Subject: [PATCH] Runtime: elide byte-identical leading copies for frozen
+ host-mapped Shared textures
+
+Small (< 512 KiB) CoreAnimation/UIKit linear textures over host-memory
+imports live in writable MTLStorageModeShared region blocks and use
+Form::Copied to avoid Keep::Restore's synchronous queue drain. Without
+change detection, every submission using them blindly re-copied their
+texels (99.4% byte-identical in practice) and emitted a pair of full
+ALL_COMMANDS upload barriers plus non-coherent Shared flushes.
+
+Track host-mapped unannounced Form::Copied Shared textures (up to 2 MiB
+each, 32 MiB LRU shadow budget) in HostOvers. For submissions whose
+command buffers are all marked host_buffers_frozen and whose
+atom-widened span has no unsettled GPU writes (fenced against
+Done::settled() strictly after coherence::settle) or pending GPU
+zero-fills, compare the host texel rows against the last uploaded
+snapshot in readback::compare_and_snapshot_rows and elide
+vkCmdCopyBufferToImage on exact matches. Defer non-coherent Shared
+flushes for single-plane Form::Copied textures without unbound reads or
+writes to surviving leading copies (Flushes::copied) and in-segment
+copies (Recorded::reach).
+
+Unfrozen submissions, unseen block writers, overlapping GPU writes/self
+copy-backs/unbound writes, runtime host writes, and OOM/failed
+submissions invalidate snapshots and fall back unconditionally to
+standard Shared copy semantics.
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/buffer.rs    |   9 +-
+ crates/metal2vulkan-runtime/src/coherence.rs |  24 +-
+ crates/metal2vulkan-runtime/src/command.rs   |  12 +
+ crates/metal2vulkan-runtime/src/complete.rs  |  17 +-
+ crates/metal2vulkan-runtime/src/over.rs      | 575 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/readback.rs  |  82 +++
+ crates/metal2vulkan-runtime/src/submit.rs    |  89 ++-
+ crates/metal2vulkan-runtime/src/texture.rs   |  51 +-
+ 8 files changed, 846 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 65b7ef26d5868183ea0c7ac7fdb5ec0f636a86cf..f07f1c6c9509e993be81bc9be624efc4e90b2748 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -280,9 +280,16 @@ impl Device {
+                     };
+                     let nanos = crate::host_time() - started;
+                     (self.core().counters).timed(Part::ZeroWrite, length - from, nanos, false);
+-                    // A host write of an announced block's bytes (`crate::over::PrivateOvers`).
++                    // A host write of an announced block's bytes (`crate::over::PrivateOvers`),
++                    // or a host-mapped Shared block's bytes (`crate::over::HostOvers`).
+                     if block.copies_on_events() {
+                         (self.core().work).private_changed(block.memory.id, (offset + from, end));
++                    } else if block.memory.class == MemoryClass::Shared {
++                        (self.core().work).host_changed(
++                            self.core(),
++                            block.memory.id,
++                            (offset + from, end),
++                        );
+                     }
+                     if block.memory.len > MemoryClass::Shared.block_len() {
+                         let part = Part::LongTakeZeroWrite;
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index d910a9d4b12c0ebc717e55fda7ba45fafdfd2329..c8873d45db6c50c38c9f53c9dc4d60b41eddfb7c 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -231,6 +231,9 @@ pub(crate) struct Recorded {
+     pub(crate) atom: u64,
+     /// What its commands may write, as they name it.
+     pub(crate) writes: Writes,
++    /// Shared ranges read by in-segment over-copies (`crate::over::record`), merged into
++    /// `Ranges::reached` at commit.
++    pub(crate) reached: Writes,
+     /// The heaps' blocks it declares with `use_heap`, each once.
+     pub(crate) heaps: Vec<crate::memory::BlockId>,
+     /// What its commands reach, as its commit found it: each submission that carries a segment of
+@@ -245,6 +248,11 @@ impl Recorded {
+         self.writes.add(range);
+     }
+ 
++    /// An in-segment copy reads `range`; nothing for `None`.
++    pub(crate) fn reach(&mut self, range: Option<Range>) {
++        self.reached.add(range);
++    }
++
+     /// The command buffer declares the heap whose memory is block `heap`.
+     pub(crate) fn heap(&mut self, heap: crate::memory::BlockId) {
+         if !self.heaps.contains(&heap) {
+@@ -286,6 +294,7 @@ impl Ranges {
+         let mut reached: Vec<Range> = (kept.buffers.iter())
+             .filter_map(|buffer| buffer.shared_range(atom))
+             .collect();
++        reached.extend_from_slice(&recorded.reached.ranges);
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+             let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
+@@ -300,10 +309,18 @@ impl Ranges {
+         reached.extend(read_heaps);
+         for texture in kept.textures.iter() {
+             let range = texture.shared_range(atom);
+-            if writes_unbound && texture.copied_shared() {
+-                written.extend(range);
++            if texture.copied_shared() {
++                if writes_unbound {
++                    written.extend(range);
++                } else if reads_unbound || texture.plane_texture().is_some() {
++                    reached.extend(range);
++                }
++                // Otherwise, a Form::Copied texture's Shared buffer is read by the GPU only when
++                // a leading copy survives into `Batch::overs` (flushed via `Flushes::copied` in
++                // `WorkState::close`) or an in-segment copy executes (`Recorded::reach`).
++            } else {
++                reached.extend(range);
+             }
+-            reached.extend(range);
+         }
+         reached.extend_from_slice(&written);
+         if reached.is_empty() {
+@@ -348,6 +365,7 @@ impl Coherence {
+         Box::new(Recorded {
+             atom: self.atom,
+             writes: Writes::default(),
++            reached: Writes::default(),
+             heaps: Vec::new(),
+             reach: None,
+         })
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b524c68f52deb16e787779582beb63364c7464c5..96c93f71e94e8a28fb74cdc1564cc4f7f659b56a 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -550,6 +550,9 @@ pub(crate) struct Gpu {
+     pub(crate) unbound: Option<Unbound>,
+     /// Armed on commit to hold in-flight Shared GPU write counts until retirement.
+     pub(crate) shared_write_guard: Option<SharedWriteGuard>,
++    /// Propagated from [`Building::host_buffers_frozen`] on commit so the submit thread knows
++    /// whether this command buffer's host-visible Shared buffers were frozen before commit.
++    pub(crate) host_buffers_frozen: bool,
+ }
+ 
+ /// What makes a command buffer reach a resource past the objects it keeps ([`Gpu::kept`],
+@@ -735,6 +738,7 @@ impl CommandBuffer {
+                             invalid_resource: false,
+                             unbound: None,
+                             shared_write_guard: None,
++                            host_buffers_frozen: false,
+                         },
+                         handlers: Handlers {
+                             scheduled: Vec::new(),
+@@ -1155,8 +1159,10 @@ impl CommandBuffer {
+             presents,
+             mut written_shared_blocks,
+             writes_unbound,
++            host_buffers_frozen,
+             ..
+         } = *building;
++        gpu.host_buffers_frozen = host_buffers_frozen;
+         // A Shared heap block named with `use_heap` counts as written whole too.
+         for block in &gpu.blocks {
+             if block.memory.class == crate::memory::MemoryClass::Shared
+@@ -2915,6 +2921,11 @@ impl Building {
+         }
+         if !copies.into.is_empty() {
+             self.shadow_invalidate_all();
++            if let Some(held) = self.coherence() {
++                for copy in &copies.into {
++                    held.reach(copy.shared_range);
++                }
++            }
+         }
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+@@ -3367,6 +3378,7 @@ pub(crate) fn retire(
+         invalid_resource: _,
+         unbound: _,
+         shared_write_guard,
++        host_buffers_frozen: _,
+     } = gpu;
+     if let Some(trace) = trace {
+         trace.retire(core, trace_scheduled, gpu_times, retiring);
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 759a41419a16a426072d14ae55ac98a40bd18712..fd7a6cf8e10984ccc1185af160d79fd540ddd2f4 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -94,6 +94,9 @@ pub(crate) struct Done {
+     /// The highest progress value the completion thread has seen reached, or, at a loss, that
+     /// the lost device's idle wait covered.
+     completed: AtomicU64,
++    /// The highest progress value whose retirees have all finished `command::retire` (including
++    /// `coherence::Coherence::settle` host cache invalidation).
++    settled: AtomicU64,
+     /// For the device tests: the step of its round the completion thread last entered
+     /// ([`Done::enter`], [`Done::stall`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -358,6 +361,7 @@ impl Done {
+             #[cfg(any(target_os = "linux", target_os = "android"))]
+             sync_wait: std::sync::OnceLock::new(),
+             completed: AtomicU64::new(0),
++            settled: AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             step: Mutex::new("none yet".to_owned()),
+         })
+@@ -493,6 +497,12 @@ impl Done {
+         self.completed.load(Ordering::SeqCst)
+     }
+ 
++    /// The highest progress value whose retirees have all finished retirement and Shared host
++    /// cache invalidation (`coherence::Coherence::settle`).
++    pub(crate) fn settled(&self) -> u64 {
++        self.settled.load(Ordering::Acquire)
++    }
++
+     /// When the device's first loss came, against the completion thread's last completion before
+     /// it; None while the completion side has not learned of a loss
+     /// ([`Device::loss_timing`](crate::Device::loss_timing)).
+@@ -1201,9 +1211,10 @@ pub(crate) fn run(core: Arc<Core>) {
+         if newly_lost.is_some() || !retire.is_empty() || !fire.is_empty() {
+             state.waiting = Waiting::Not;
+             drop(state);
++            let settled_target = done.completed();
+             // A round that fired events or found the device lost wakes held work whatever it
+             // reached (`Work::completed`).
+-            let reached = (newly_lost.is_none() && fire.is_empty()).then(|| done.completed());
++            let reached = (newly_lost.is_none() && fire.is_empty()).then_some(settled_target);
+             if let Some(loss) = newly_lost {
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 done.enter(format!("the loss's fault report and work.lose ({loss:?})"));
+@@ -1338,6 +1349,10 @@ pub(crate) fn run(core: Arc<Core>) {
+                     spans.push(span);
+                 }
+             }
++            // All retirees up to `settled_target` have now finished `command::retire` and
++            // `coherence::Coherence::settle`; publish with Release so `HostOvers` can safely read
++            // host memory written by submissions `<= settled_target`.
++            done.settled.fetch_max(settled_target, Ordering::Release);
+             // The GPU's writes before the signals the listeners see are the host's first: the
+             // Shared memory the command buffers in flight may write is settled
+             // (`crate::coherence`).
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 3d3e835dc2dbfb12addb1b19880af7f8915bad10..067ccf9e2e1ff3617ac7940c4aa0102cdf19d836 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -65,6 +65,7 @@ use crate::texture::{Image, OverCopy, TextureInner, TextureObject};
+ use ash::vk;
+ use std::collections::{HashMap, HashSet};
+ use std::hash::BuildHasherDefault;
++use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, Weak};
+ 
+@@ -123,6 +124,16 @@ impl Written {
+         })
+     }
+ 
++    /// Whether a span written meets `span` when both are widened to `atom` (`nonCoherentAtomSize`).
++    fn meets_atom(&self, span: Span, atom: u64) -> bool {
++        (self.blocks.get(&span.block)).is_some_and(|spans| {
++            let target = widen_range((span.start, span.end), atom);
++            spans
++                .iter()
++                .any(|&written| meets(widen_range(written, atom), target))
++        })
++    }
++
+     fn extend(&mut self, other: &Written) {
+         for (block, spans) in &other.blocks {
+             self.blocks.entry(*block).or_default().extend(spans);
+@@ -821,6 +832,570 @@ impl PrivateOvers {
+     }
+ }
+ 
++/// Maximum single-texture texel byte count tracked by [`HostOvers`]: covers CoreAnimation/UIKit
++/// small linear textures while capping per-texture shadow memory.
++const HOST_OVER_MAX_TEXTURE_BYTES: usize = 2 * 1024 * 1024;
++
++/// Total shadow-buffer budget across all live [`HostOvers`] entries (LRU evicted above this cap).
++const HOST_OVER_BUDGET_BYTES: usize = 32 * 1024 * 1024;
++
++/// Per-texture snapshot metadata stored inside [`HostShadowCache`].
++struct HostShadowEntry {
++    memory: Span,
++    /// First byte of row 0 in the host mapping; valid while the caller holds the live texture
++    /// (which holds its buffer and backing block).
++    host_ptr: NonNull<u8>,
++    row_bytes: usize,
++    height: usize,
++    stride: usize,
++    /// Exact snapshot of the packed texel bytes (`row_bytes * height`) last uploaded to the
++    /// optimal image; `None` before the first upload, after any GPU write/invalidation, or after
++    /// budget eviction.
++    shadow: Option<Vec<u8>>,
++    /// Highest submission progress value that may have written `memory` (or this texture) on the
++    /// GPU. While `settled < gpu_write_progress`, host RAM may not yet reflect the GPU's write,
++    /// so `takes` copies unconditionally and never populates `shadow`.
++    gpu_write_progress: u64,
++    last_used: u64,
++}
++
++// SAFETY: `HostShadowEntry::host_ptr` points into a host-mapped Shared `Block` kept alive by the
++// live `TextureInner` upgraded in `HostOvers::takes` before any dereference, and `HostOvers` is
++// accessed exclusively under `WorkState`'s mutex.
++unsafe impl Send for HostShadowEntry {}
++
++/// Pure snapshot-and-invalidation cache used by [`HostOvers`].
++struct HostShadowCache {
++    entries: HashMap<u32, HostShadowEntry, BuildHasherDefault<AddressHasher>>,
++    shadow_bytes: usize,
++    budget_bytes: usize,
++    stamp: u64,
++}
++
++impl Default for HostShadowCache {
++    fn default() -> Self {
++        Self::with_budget(HOST_OVER_BUDGET_BYTES)
++    }
++}
++
++impl HostShadowCache {
++    fn with_budget(budget_bytes: usize) -> Self {
++        HostShadowCache {
++            entries: HashMap::default(),
++            shadow_bytes: 0,
++            budget_bytes,
++            stamp: 0,
++        }
++    }
++
++    fn remove(&mut self, id: u32) {
++        if let Some(old) = self.entries.remove(&id) {
++            if let Some(s) = old.shadow {
++                self.shadow_bytes = self.shadow_bytes.saturating_sub(s.len());
++            }
++        }
++    }
++
++    fn clear_shadow(&mut self, id: u32) {
++        if let Some(entry) = self.entries.get_mut(&id) {
++            if let Some(old) = entry.shadow.take() {
++                self.shadow_bytes = self.shadow_bytes.saturating_sub(old.len());
++            }
++        }
++    }
++
++    fn insert(
++        &mut self,
++        id: u32,
++        memory: Span,
++        host_ptr: NonNull<u8>,
++        row_bytes: usize,
++        height: usize,
++        stride: usize,
++    ) {
++        let Some(total) = row_bytes.checked_mul(height) else {
++            return;
++        };
++        if total == 0 || total > HOST_OVER_MAX_TEXTURE_BYTES || stride < row_bytes {
++            return;
++        }
++        self.remove(id);
++        self.entries.insert(
++            id,
++            HostShadowEntry {
++                memory,
++                host_ptr,
++                row_bytes,
++                height,
++                stride,
++                shadow: None,
++                gpu_write_progress: 0,
++                last_used: 0,
++            },
++        );
++    }
++
++    fn evict_for(&mut self, keep_id: u32, needed: usize) -> bool {
++        while self.shadow_bytes.saturating_add(needed) > self.budget_bytes {
++            let victim = self
++                .entries
++                .iter()
++                .filter(|(&id, e)| id != keep_id && e.shadow.is_some())
++                .min_by_key(|(_, e)| e.last_used)
++                .map(|(&id, _)| id);
++            let Some(victim) = victim else {
++                break;
++            };
++            self.clear_shadow(victim);
++        }
++        self.shadow_bytes.saturating_add(needed) <= self.budget_bytes
++    }
++
++    /// Evaluates whether a leading copy is required for texture `id`.
++    ///
++    /// # Safety
++    ///
++    /// The caller holds a live reference keeping `host_ptr` valid for
++    /// `(height - 1) * stride + row_bytes` readable bytes.
++    unsafe fn takes(
++        &mut self,
++        id: u32,
++        all_frozen: bool,
++        unseen: bool,
++        settled: u64,
++        pending_zeroed: &[(u64, BlockId, (u64, u64))],
++        atom: u64,
++    ) -> bool {
++        let Some(entry) = self.entries.get(&id) else {
++            return true;
++        };
++        let zeroed_pending = pending_zeroed.iter().any(|&(_, blk, (s, e))| {
++            span_meets_atom(
++                Span {
++                    block: blk,
++                    start: s,
++                    end: e,
++                },
++                entry.memory,
++                atom,
++            )
++        });
++        if !all_frozen || unseen || settled < entry.gpu_write_progress || zeroed_pending {
++            self.clear_shadow(id);
++            return true;
++        }
++        let total = entry.row_bytes * entry.height;
++        if entry.shadow.is_none() && !self.evict_for(id, total) {
++            return true;
++        }
++        self.stamp = self.stamp.wrapping_add(1);
++        let stamp = self.stamp;
++        let entry = self.entries.get_mut(&id).expect("just checked");
++        entry.last_used = stamp;
++        let had_shadow = entry.shadow.is_some();
++        // SAFETY: caller guarantees `host_ptr` is live and valid for the checked texel span, and
++        // `settled >= entry.gpu_write_progress` guarantees all prior overlapping GPU writes have
++        // completed `coherence::settle`.
++        let changed = unsafe {
++            crate::readback::compare_and_snapshot_rows(
++                entry.host_ptr.as_ptr(),
++                entry.row_bytes,
++                entry.height,
++                entry.stride,
++                &mut entry.shadow,
++            )
++        };
++        if !had_shadow && entry.shadow.is_some() {
++            self.shadow_bytes = self.shadow_bytes.saturating_add(total);
++        }
++        changed
++    }
++
++    fn wrote(&mut self, leans: &Leans, progress: u64, atom: u64) {
++        let mut freed = 0usize;
++        for entry in self.entries.values_mut() {
++            let changed = leans.untracked
++                || leans.unbound
++                || leans.wrote.meets_atom(entry.memory, atom)
++                || (leans.backed.iter()).any(|&(span, _)| span_meets_atom(span, entry.memory, atom));
++            if changed {
++                if let Some(old) = entry.shadow.take() {
++                    freed += old.len();
++                }
++                entry.gpu_write_progress = entry.gpu_write_progress.max(progress);
++            }
++        }
++        self.shadow_bytes = self.shadow_bytes.saturating_sub(freed);
++    }
++
++    fn wrote_ranges(&mut self, ranges: &[(BlockId, (u64, u64))], progress: u64, atom: u64) {
++        if ranges.is_empty() {
++            return;
++        }
++        let mut freed = 0usize;
++        for entry in self.entries.values_mut() {
++            let hit = ranges.iter().any(|&(block, (start, end))| {
++                span_meets_atom(Span { block, start, end }, entry.memory, atom)
++            });
++            if hit {
++                if let Some(old) = entry.shadow.take() {
++                    freed += old.len();
++                }
++                entry.gpu_write_progress = entry.gpu_write_progress.max(progress);
++            }
++        }
++        self.shadow_bytes = self.shadow_bytes.saturating_sub(freed);
++    }
++
++    fn invalidate_host(&mut self, block: BlockId, range: (u64, u64), atom: u64) {
++        let span = Span {
++            block,
++            start: range.0,
++            end: range.1,
++        };
++        let mut freed = 0usize;
++        for entry in self.entries.values_mut() {
++            if span_meets_atom(span, entry.memory, atom) {
++                if let Some(old) = entry.shadow.take() {
++                    freed += old.len();
++                }
++            }
++        }
++        self.shadow_bytes = self.shadow_bytes.saturating_sub(freed);
++    }
++
++    fn invalidate_all(&mut self) {
++        for entry in self.entries.values_mut() {
++            entry.shadow = None;
++        }
++        self.shadow_bytes = 0;
++    }
++}
++
++/// Content-checked leading-copy elision for host-mapped `Form::Copied` Shared textures
++/// (`OverCause::HostMemory` and other host-mapped unannounced Shared blocks) on frozen
++/// submissions (`CommandBuffer::set_host_buffers_frozen(true)`).
++///
++/// On each frozen submission that leans on a tracked texture's leading copy and has no unretired
++/// GPU write covering its atom-widened span, compares the host texel rows against the exact
++/// snapshot last uploaded to the optimal image (`crate::readback::compare_and_snapshot_rows`):
++/// byte-identical repeats skip `vkCmdCopyBufferToImage` (and its upload barriers / Shared flush),
++/// while any CPU change updates the snapshot and executes the upload. Unfrozen submissions and
++/// submissions overlapping unretired GPU writes always clear the snapshot and upload
++/// unconditionally.
++#[derive(Default)]
++pub(crate) struct HostOvers {
++    live: HashMap<u32, (Weak<TextureInner>, Weak<Block>), BuildHasherDefault<AddressHasher>>,
++    cache: HostShadowCache,
++}
++
++impl HostOvers {
++    fn sweep_dead(&mut self) {
++        let mut dead = Vec::new();
++        self.live.retain(|&id, (tex, _)| {
++            if tex.strong_count() > 0 {
++                true
++            } else {
++                dead.push(id);
++                false
++            }
++        });
++        for id in dead {
++            self.cache.remove(id);
++        }
++    }
++
++    /// Registers a host-mapped `Form::Copied` texture whose block does not announce host writes.
++    pub(crate) fn add(
++        &mut self,
++        texture: &Arc<TextureInner>,
++        copy: &OverCopy,
++        block: &Arc<Block>,
++        host_ptr: NonNull<u8>,
++    ) {
++        self.sweep_dead();
++        let row_bytes = (copy.kind.width as usize).saturating_mul(copy.unit.bytes as usize);
++        let height = copy.kind.height as usize;
++        let stride = copy.kind.bytes_per_row as usize;
++        let Some(total) = row_bytes.checked_mul(height) else {
++            return;
++        };
++        if total == 0 || total > HOST_OVER_MAX_TEXTURE_BYTES || stride < row_bytes {
++            return;
++        }
++        self.live
++            .insert(copy.texture, (Arc::downgrade(texture), Arc::downgrade(block)));
++        self.cache
++            .insert(copy.texture, copy.memory, host_ptr, row_bytes, height, stride);
++    }
++
++    /// Whether the submission takes `copy` (leading `vkCmdCopyBufferToImage`). Returns `false`
++    /// only when `all_frozen` holds, no GPU write overlapping `copy.memory` is unsettled, no
++    /// pending GPU zero-fill overlaps `copy.memory`, no unseen writer lives in the block, and the
++    /// host texel rows are byte-for-byte identical to the last uploaded snapshot.
++    pub(crate) fn takes(
++        &mut self,
++        copy: &OverCopy,
++        all_frozen: bool,
++        settled: u64,
++        pending_zeroed: &[(u64, BlockId, (u64, u64))],
++        atom: u64,
++    ) -> bool {
++        let Some((tex_weak, blk_weak)) = self.live.get(&copy.texture) else {
++            return true;
++        };
++        let Some(_tex) = tex_weak.upgrade() else {
++            self.live.remove(&copy.texture);
++            self.cache.remove(copy.texture);
++            return true;
++        };
++        let unseen = blk_weak
++            .upgrade()
++            .is_none_or(|b| b.unseen_writers.load(Relaxed));
++        if self
++            .cache
++            .entries
++            .get(&copy.texture)
++            .is_some_and(|e| e.shadow.is_none())
++            && self
++                .cache
++                .shadow_bytes
++                .saturating_add(copy.bytes as usize)
++                > self.cache.budget_bytes
++        {
++            self.sweep_dead();
++        }
++        // SAFETY: `_tex` keeps `TextureInner`, `BufferInner`, and the host-mapped `Block` alive
++        // through the comparison and snapshot.
++        unsafe {
++            self.cache
++                .takes(copy.texture, all_frozen, unseen, settled, pending_zeroed, atom)
++        }
++    }
++
++    /// A submission retiring at progress `progress` wrote `leans`: invalidate and fence every
++    /// tracked texture whose atom-widened span may have been written (including self copy-backs).
++    pub(crate) fn wrote(&mut self, leans: &Leans, progress: u64, atom: u64) {
++        self.sweep_dead();
++        self.cache.wrote(leans, progress, atom);
++    }
++
++    /// An upload retiring at progress `progress` ran GPU zero-fills over `ranges`.
++    pub(crate) fn wrote_ranges(&mut self, ranges: &[(BlockId, (u64, u64))], progress: u64, atom: u64) {
++        self.cache.wrote_ranges(ranges, progress, atom);
++    }
++
++    /// A host-side write made by the runtime (`replace_region`, CPU buffer zeroing) modified
++    /// `range` in `block`: clear overlapping snapshots immediately.
++    pub(crate) fn invalidate_host(&mut self, block: BlockId, range: (u64, u64), atom: u64) {
++        self.cache.invalidate_host(block, range, atom);
++    }
++
++    /// Clears every cached snapshot (used on submission failure or OOM withdrawal where a leading
++    /// copy whose snapshot was updated may never have executed on the GPU).
++    pub(crate) fn invalidate_all(&mut self) {
++        self.cache.invalidate_all();
++    }
++}
++
++/// Widens `range` outward to multiples of `atom` (`nonCoherentAtomSize`).
++fn widen_range((start, end): (u64, u64), atom: u64) -> (u64, u64) {
++    let align = atom.max(1);
++    let s = start - (start % align);
++    let e = end.checked_next_multiple_of(align).unwrap_or(u64::MAX);
++    (s, e)
++}
++
++/// Whether `a` and `b` meet after widening both outward to `atom`.
++fn span_meets_atom(a: Span, b: Span, atom: u64) -> bool {
++    a.block == b.block && meets(widen_range((a.start, a.end), atom), widen_range((b.start, b.end), atom))
++}
++
++#[cfg(test)]
++mod host_overs_tests {
++    use super::*;
++
++    fn span(block: u64, start: u64, end: u64) -> Span {
++        Span {
++            block: BlockId(block),
++            start,
++            end,
++        }
++    }
++
++    #[test]
++    fn first_copy_identical_repeat_and_mutation_strided() {
++        // 3 rows of 6 bytes, stride 16 (10 padding bytes per row).
++        let mut backing = vec![0xAAu8; 3 * 16];
++        let ptr = NonNull::new(backing.as_mut_ptr()).unwrap();
++        let mut cache = HostShadowCache::default();
++        cache.insert(1, span(1, 0, 48), ptr, 6, 3, 16);
++
++        // First use must upload and populate snapshot.
++        assert!(unsafe { cache.takes(1, true, false, 0, &[], 64) });
++        assert_eq!(cache.shadow_bytes, 18);
++        // Identical repeat is elided.
++        assert!(!unsafe { cache.takes(1, true, false, 0, &[], 64) });
++
++        // Mutating row padding (bytes 6..16 of each row) must NOT trigger re-upload.
++        backing[6] = 0xFF;
++        backing[16 + 15] = 0x11;
++        assert!(!unsafe { cache.takes(1, true, false, 0, &[], 64) });
++
++        // Mutating a real texel byte in row 2 triggers exactly one re-upload.
++        backing[2 * 16 + 5] = 0x42;
++        assert!(unsafe { cache.takes(1, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(1, true, false, 0, &[], 64) });
++    }
++
++    #[test]
++    fn packed_rows_first_elide_and_mutate() {
++        let mut backing = vec![0x10u8; 64];
++        let ptr = NonNull::new(backing.as_mut_ptr()).unwrap();
++        let mut cache = HostShadowCache::default();
++        cache.insert(7, span(2, 0, 64), ptr, 16, 4, 16);
++
++        assert!(unsafe { cache.takes(7, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(7, true, false, 0, &[], 64) });
++
++        backing[63] = 0x99;
++        assert!(unsafe { cache.takes(7, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(7, true, false, 0, &[], 64) });
++    }
++
++    #[test]
++    fn unfrozen_and_unseen_clear_shadow_and_force_copy() {
++        let mut backing = vec![0x22u8; 32];
++        let ptr = NonNull::new(backing.as_mut_ptr()).unwrap();
++        let mut cache = HostShadowCache::default();
++        cache.insert(3, span(1, 0, 32), ptr, 8, 4, 8);
++
++        assert!(unsafe { cache.takes(3, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(3, true, false, 0, &[], 64) });
++
++        // Unfrozen batch forces copy and drops cached shadow.
++        assert!(unsafe { cache.takes(3, false, false, 0, &[], 64) });
++        assert_eq!(cache.shadow_bytes, 0);
++
++        // Next frozen batch must re-snapshot once, then elide.
++        assert!(unsafe { cache.takes(3, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(3, true, false, 0, &[], 64) });
++
++        // Unseen writers in block force copy and drop cached shadow.
++        assert!(unsafe { cache.takes(3, true, true, 0, &[], 64) });
++        assert_eq!(cache.shadow_bytes, 0);
++    }
++
++    #[test]
++    fn gpu_write_atom_fencing_and_disjoint_preservation() {
++        let mut buf_a = vec![0x33u8; 64];
++        let mut buf_b = vec![0x44u8; 64];
++        let mut cache = HostShadowCache::default();
++        // Texture A at 0..64, Texture B at 256..320 in the same block (disjoint under atom=64).
++        cache.insert(10, span(5, 0, 64), NonNull::new(buf_a.as_mut_ptr()).unwrap(), 16, 4, 16);
++        cache.insert(11, span(5, 256, 320), NonNull::new(buf_b.as_mut_ptr()).unwrap(), 16, 4, 16);
++
++        assert!(unsafe { cache.takes(10, true, false, 0, &[], 64) });
++        assert!(unsafe { cache.takes(11, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(10, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(11, true, false, 0, &[], 64) });
++
++        // GPU write to 64..128 does NOT overlap 0..64 or 256..320 under atom=64.
++        let mut leans = Leans::default();
++        leans.wrote.insert(span(5, 64, 128));
++        cache.wrote(&leans, 10, 64);
++        assert!(!unsafe { cache.takes(10, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(11, true, false, 0, &[], 64) });
++
++        // Under atom=128, 64..128 shares atom 0..128 with Texture A (0..64), NOT Texture B!
++        cache.wrote(&leans, 12, 128);
++        // While settled < 12, A must copy AND must NOT populate shadow (host may be stale!).
++        assert!(unsafe { cache.takes(10, true, false, 11, &[], 128) });
++        assert!(cache.entries[&10].shadow.is_none());
++        // Disjoint B stays elided!
++        assert!(!unsafe { cache.takes(11, true, false, 11, &[], 128) });
++        // Once settled >= 12, A snapshots once and then elides again.
++        assert!(unsafe { cache.takes(10, true, false, 12, &[], 128) });
++        assert!(!unsafe { cache.takes(10, true, false, 12, &[], 128) });
++
++        // Self copy-back (`backed` with same texture id) also invalidates and fences.
++        let mut back_leans = Leans::default();
++        back_leans.backed.push((span(5, 256, 320), 11));
++        cache.wrote(&back_leans, 20, 64);
++        assert!(unsafe { cache.takes(11, true, false, 19, &[], 64) });
++        assert!(cache.entries[&11].shadow.is_none());
++        assert!(unsafe { cache.takes(11, true, false, 20, &[], 64) });
++        assert!(!unsafe { cache.takes(11, true, false, 20, &[], 64) });
++
++        // Unbound GPU write invalidates every texture until settled.
++        let mut unbound_leans = Leans::default();
++        unbound_leans.unbound = true;
++        cache.wrote(&unbound_leans, 30, 64);
++        assert!(unsafe { cache.takes(10, true, false, 29, &[], 64) });
++        assert!(unsafe { cache.takes(11, true, false, 29, &[], 64) });
++        assert!(unsafe { cache.takes(10, true, false, 30, &[], 64) });
++        assert!(!unsafe { cache.takes(10, true, false, 30, &[], 64) });
++    }
++
++    #[test]
++    fn pending_zero_fill_and_runtime_host_and_oom_invalidation() {
++        let mut buf = vec![0x55u8; 64];
++        let mut cache = HostShadowCache::default();
++        cache.insert(20, span(9, 128, 192), NonNull::new(buf.as_mut_ptr()).unwrap(), 16, 4, 16);
++
++        assert!(unsafe { cache.takes(20, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(20, true, false, 0, &[], 64) });
++
++        // Pending GPU zero-fill blocks elision and prevents populating shadow.
++        let pending = [(1, BlockId(9), (128, 192))];
++        assert!(unsafe { cache.takes(20, true, false, 0, &pending, 64) });
++        assert!(cache.entries[&20].shadow.is_none());
++
++        // Upload taking the zero-fill fences at progress 40.
++        cache.wrote_ranges(&[(BlockId(9), (128, 192))], 40, 64);
++        assert!(unsafe { cache.takes(20, true, false, 39, &[], 64) });
++        assert!(unsafe { cache.takes(20, true, false, 40, &[], 64) });
++        assert!(!unsafe { cache.takes(20, true, false, 40, &[], 64) });
++
++        // Runtime host write clears shadow immediately.
++        cache.invalidate_host(BlockId(9), (128, 144), 64);
++        assert!(unsafe { cache.takes(20, true, false, 40, &[], 64) });
++        assert!(!unsafe { cache.takes(20, true, false, 40, &[], 64) });
++
++        // OOM / submission failure clears all shadows.
++        cache.invalidate_all();
++        assert_eq!(cache.shadow_bytes, 0);
++        assert!(unsafe { cache.takes(20, true, false, 40, &[], 64) });
++    }
++
++    #[test]
++    fn lru_budget_evicts_oldest_shadow_cleanly() {
++        let mut a = vec![1u8; 32];
++        let mut b = vec![2u8; 32];
++        let mut c = vec![3u8; 32];
++        // Budget holds at most 2 textures (64 bytes).
++        let mut cache = HostShadowCache::with_budget(64);
++        cache.insert(1, span(1, 0, 32), NonNull::new(a.as_mut_ptr()).unwrap(), 8, 4, 8);
++        cache.insert(2, span(1, 64, 96), NonNull::new(b.as_mut_ptr()).unwrap(), 8, 4, 8);
++        cache.insert(3, span(1, 128, 160), NonNull::new(c.as_mut_ptr()).unwrap(), 8, 4, 8);
++
++        assert!(unsafe { cache.takes(1, true, false, 0, &[], 64) });
++        assert!(unsafe { cache.takes(2, true, false, 0, &[], 64) });
++        // Touch 1 again so 2 becomes the LRU victim.
++        assert!(!unsafe { cache.takes(1, true, false, 0, &[], 64) });
++        assert_eq!(cache.shadow_bytes, 64);
++
++        // Adding 3 evicts 2 (oldest) and keeps 1 and 3 within the 64-byte budget.
++        assert!(unsafe { cache.takes(3, true, false, 0, &[], 64) });
++        assert_eq!(cache.shadow_bytes, 64);
++        assert!(cache.entries[&1].shadow.is_some());
++        assert!(cache.entries[&2].shadow.is_none());
++        assert!(cache.entries[&3].shadow.is_some());
++        assert!(!unsafe { cache.takes(1, true, false, 0, &[], 64) });
++        assert!(!unsafe { cache.takes(3, true, false, 0, &[], 64) });
++    }
++}
++
+ impl Drop for ManagedOvers {
+     /// Its released entries go uncopied with it, with the buffer.
+     fn drop(&mut self) {
+diff --git a/crates/metal2vulkan-runtime/src/readback.rs b/crates/metal2vulkan-runtime/src/readback.rs
+index 00fcc1455d0f499d8825e3fac01927707b69a3d2..d31f95fd49909a73ee800a28e0a7be1fd3897d03 100644
+--- a/crates/metal2vulkan-runtime/src/readback.rs
++++ b/crates/metal2vulkan-runtime/src/readback.rs
+@@ -87,3 +87,85 @@ pub(crate) unsafe fn uniform_f32(ptr: *const u8) -> f32 {
+     let bytes = unsafe { std::ptr::read_unaligned(ptr.cast::<[u8; 4]>()) };
+     f32::from_le_bytes(bytes)
+ }
++
++/// Compares `height` texel rows (`row_bytes` bytes each, spaced `stride` bytes apart starting at
++/// `host_ptr`) of a frozen host-mapped Shared buffer against `shadow`, and snapshots the current
++/// rows into `shadow` whenever `shadow` is absent or any byte differs.
++///
++/// Returns `true` when `shadow` was initialized or updated (so the caller must emit the GPU
++/// `vkCmdCopyBufferToImage`), and `false` when `shadow` already held the exact same texel bytes.
++///
++/// Bound: the bytes read only decide whether this submission executes `vkCmdCopyBufferToImage`
++/// for this texture or elides a byte-identical re-copy; they never fail, stall, or end anything
++/// else, and never index host memory.
++///
++/// # Safety
++///
++/// `host_ptr` points to a live host-mapped Shared buffer with at least
++/// `(height - 1) * stride + row_bytes` readable bytes (`height > 0`, `row_bytes > 0`,
++/// `stride >= row_bytes`) and no unretired GPU writes overlapping those bytes.
++pub(crate) unsafe fn compare_and_snapshot_rows(
++    host_ptr: *const u8,
++    row_bytes: usize,
++    height: usize,
++    stride: usize,
++    shadow: &mut Option<Vec<u8>>,
++) -> bool {
++    let total = row_bytes * height;
++    if let Some(buf) = shadow.as_mut().filter(|buf| buf.len() == total) {
++        let same = if stride == row_bytes {
++            // SAFETY: by the caller, `total` bytes at `host_ptr` are readable.
++            let host = unsafe { std::slice::from_raw_parts(host_ptr, total) };
++            host == buf.as_slice()
++        } else {
++            let mut eq = true;
++            for y in 0..height {
++                // SAFETY: by the caller, each row lies within the mapped buffer.
++                let host_row = unsafe { std::slice::from_raw_parts(host_ptr.add(y * stride), row_bytes) };
++                let dst = y * row_bytes;
++                if host_row != &buf[dst..dst + row_bytes] {
++                    eq = false;
++                    break;
++                }
++            }
++            eq
++        };
++        if same {
++            return false;
++        }
++        if stride == row_bytes {
++            // SAFETY: by the caller, `host_ptr` and `buf` do not overlap and are valid for `total`.
++            unsafe { std::ptr::copy_nonoverlapping(host_ptr, buf.as_mut_ptr(), total) };
++        } else {
++            for y in 0..height {
++                // SAFETY: by the caller, each row is valid and non-overlapping with `buf`.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(
++                        host_ptr.add(y * stride),
++                        buf.as_mut_ptr().add(y * row_bytes),
++                        row_bytes,
++                    );
++                }
++            }
++        }
++        return true;
++    }
++    let mut buf = vec![0u8; total];
++    if stride == row_bytes {
++        // SAFETY: by the caller, `host_ptr` is valid for `total` bytes and does not overlap `buf`.
++        unsafe { std::ptr::copy_nonoverlapping(host_ptr, buf.as_mut_ptr(), total) };
++    } else {
++        for y in 0..height {
++            // SAFETY: by the caller, each row is valid and non-overlapping with `buf`.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    host_ptr.add(y * stride),
++                    buf.as_mut_ptr().add(y * row_bytes),
++                    row_bytes,
++                );
++            }
++        }
++    }
++    *shadow = Some(buf);
++    true
++}
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c718dbdde 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -84,7 +84,7 @@ use crate::fault::{self, Timed};
+ use crate::fill;
+ use crate::handed::{self, Hand, Handed, HandedList, Owed};
+ use crate::memory::{Block, BlockId, Due, Pass, QUIET_NANOS, Wake};
+-use crate::over::{self, Leans, PrivateOvers};
++use crate::over::{self, HostOvers, Leans, PrivateOvers};
+ use crate::queue::QueueInner;
+ use crate::record::{self, Reach, Recorder};
+ use crate::staging::{At, BAND_LEN, Oldest, REGION_LEN, REGIONS, Region, Stage};
+@@ -315,6 +315,13 @@ pub(crate) struct WorkState {
+     /// The textures over a buffer no host write reaches in an image of their own, and what each
+     /// owes its copy in.
+     private_overs: PrivateOvers,
++    /// Host-mapped `Form::Copied` Shared textures whose leading copies are content-checked on
++    /// frozen submissions ([`HostOvers`]).
++    host_overs: HostOvers,
++    /// Pending GPU zero-fills recorded into the upload for unannounced Shared blocks:
++    /// `(upload_number, block, (start, end))`, drained into `host_overs.wrote_ranges` when their
++    /// upload is taken.
++    host_zeroed: Vec<(u64, BlockId, (u64, u64))>,
+     /// For the device tests: the progress value of the last submission when the first loss came
+     /// ([`Work::stall`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -927,6 +934,9 @@ struct Batch {
+     /// The first failed call recording a command buffer of moves that leads a segment of it
+     /// (`crate::alias::stage`), which loses the device.
+     lost: Option<DeviceLoss>,
++    /// Whether every command buffer contributing a segment to this batch was marked
++    /// `host_buffers_frozen` (`CommandBuffer::set_host_buffers_frozen`).
++    all_frozen: bool,
+ }
+ 
+ /// What a batch flushes before it is submitted, where the Shared type is not host-coherent
+@@ -1088,6 +1098,8 @@ impl Work {
+                 loss: None,
+                 holds: 0,
+                 private_overs: PrivateOvers::default(),
++                host_overs: HostOvers::default(),
++                host_zeroed: Vec::new(),
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 lost_at: 0,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1149,6 +1161,30 @@ impl Work {
+         state.private_overs.owe(block, range, number);
+     }
+ 
++    /// Registers a host-mapped unannounced `Form::Copied` Shared texture for content-checked
++    /// leading-copy elision on frozen submissions ([`HostOvers`]).
++    pub(crate) fn host_over(
++        &self,
++        texture: &Arc<TextureInner>,
++        copy: &OverCopy,
++        block: &Arc<Block>,
++        host_ptr: std::ptr::NonNull<u8>,
++    ) {
++        self.lock().host_overs.add(texture, copy, block, host_ptr);
++    }
++
++    /// Invalidates cached [`HostOvers`] snapshots overlapping `range` of Shared `block` after a
++    /// runtime-initiated host write (`replace_region`, CPU buffer zeroing).
++    pub(crate) fn host_changed(&self, core: &Core, block: BlockId, range: (u64, u64)) {
++        let atom = core.coherence.as_ref().map_or(1, |c| c.atom);
++        self.lock().host_overs.invalidate_host(block, range, atom);
++    }
++
++    /// Clears all [`HostOvers`] snapshots after a submission failure or OOM withdrawal.
++    pub(crate) fn invalidate_host_overs(&self) {
++        self.lock().host_overs.invalidate_all();
++    }
++
+     pub(crate) fn lock(&self) -> MutexGuard<'_, WorkState> {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let began = crate::times::host_time();
+@@ -1969,6 +2005,10 @@ impl Work {
+         self.fill(core, held, buffer, base + offset, base + end)?;
+         if block.copies_on_events() {
+             self.private_changed(block.memory.id, (offset, end));
++        } else if block.memory.class == crate::MemoryClass::Shared {
++            let mut state = self.lock();
++            let number = state.next_seq + 1;
++            state.host_zeroed.push((number, block.memory.id, (offset, end)));
+         }
+         Ok(())
+     }
+@@ -2320,6 +2360,20 @@ impl WorkState {
+         if taken.is_empty() {
+             return taken;
+         }
++        if !self.host_zeroed.is_empty() {
++            let drain_all = self.sealed.is_empty() && self.upload.is_none();
++            let mut drained = Vec::new();
++            self.host_zeroed.retain(|&(number, block, range)| {
++                if drain_all || number <= through {
++                    drained.push((block, range));
++                    false
++                } else {
++                    true
++                }
++            });
++            let atom = core.coherence.as_ref().map_or(1, |c| c.atom);
++            self.host_overs.wrote_ranges(&drained, value, atom);
++        }
+         if self.sealed.is_empty() && self.upload.is_none() {
+             released.store(0, Ordering::Relaxed);
+         }
+@@ -2743,7 +2797,9 @@ impl WorkState {
+             handed: Vec::new(),
+             flushes: None,
+             lost: None,
++            all_frozen: true,
+         });
++        group.all_frozen &= pending.gpu.host_buffers_frozen;
+         if leads {
+             group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
+             group.starts.push(group.segments.len());
+@@ -2927,11 +2983,31 @@ impl WorkState {
+             }
+         }
+         // Over a block no host write reaches, a texture takes its copy in only where an event
+-        // changed its bytes, and the batch's writes change those they meet
+-        // (`crate::over::PrivateOvers`).
++        // changed its bytes (`PrivateOvers`). Over any other host-mapped Shared block, frozen
++        // submissions skip byte-identical leading copies (`HostOvers`). Any surviving leading copy
++        // flushes its non-coherent Shared range before submission.
+         let through = batch.leads.last().copied().unwrap_or(0);
++        let settled = core.done.settled();
++        let atom = core.coherence.as_ref().map_or(1, |c| c.atom);
++        let all_frozen = batch.all_frozen;
+         let private = &mut self.private_overs;
+-        (batch.overs).retain(|copy| !copy.on_events || private.takes(copy, through));
++        let host = &mut self.host_overs;
++        let zeroed = &self.host_zeroed;
++        (batch.overs).retain(|copy| {
++            if copy.on_events {
++                private.takes(copy, through)
++            } else {
++                host.takes(copy, all_frozen, settled, zeroed, atom)
++            }
++        });
++        if core.coherence.is_some() && !batch.overs.is_empty() {
++            let flushes = batch.flushes.get_or_insert_with(Box::default);
++            for copy in &batch.overs {
++                if let Some(range) = copy.shared_range {
++                    flushes.copied.push(range);
++                }
++            }
++        }
+         self.private_overs.wrote(&batch.leans);
+         // The copy-ins captured at or before the number of a command buffer that goes first in
+         // it, each ahead of the first such one, and the copies back owed to the textures over
+@@ -2995,6 +3071,7 @@ impl WorkState {
+             true => first - 1,
+             false => value,
+         };
++        self.host_overs.wrote(&batch.leans, value, atom);
+         fifo.in_flight.push_back((value, batch.run));
+         if batch.partial {
+             if let Some(Entry {
+@@ -3468,6 +3545,7 @@ impl Batch {
+             handed: Vec::new(),
+             flushes: None,
+             lost: None,
++            all_frozen: true,
+         }
+     }
+ }
+@@ -4129,6 +4207,9 @@ fn submit(
+         let _ = sync_used;
+         drop(queue);
+     }
++    if ok.is_err() || withdrew {
++        core.work.invalidate_host_overs();
++    }
+     // A command buffer withdrawn from the submission sent none of its commands, so its pair of
+     // timestamps wrote no query (`Pending::stamps_written`), at a loss too.
+     for (_, pending, _) in &mut finished {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 864172932136701c700f98c2d68f1b2e45ec49c6..c3d88f06324ed40aeb2cddeef008ee910d9398b8 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2993,10 +2993,25 @@ impl Device {
+             (buffer.over_entries()).add(texture.inner.id, image, copy, copy.range);
+         }
+         // Over a block whose writes are all known, the submissions keep what changes its bytes
+-        // (`crate::over::PrivateOvers`).
+-        if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.on_events) {
+-            core.work
+-                .private_over(&texture.inner, &copy, buffer.held().0);
++        // (`crate::over::PrivateOvers`). Over any other host-mapped Shared block (no Managed
++        // device copy), `HostOvers` tracks its snapshot so frozen submissions skip byte-identical
++        // leading copies.
++        if let Some((buffer, copy)) = texture.copied_over() {
++            let (block, device_copy) = buffer.held();
++            if copy.on_events {
++                core.work.private_over(&texture.inner, &copy, block);
++            } else if device_copy.is_none() {
++                if let Some(contents) = buffer.contents() {
++                    // SAFETY: `check_over` validated `copy.range.0..copy.range.1` lies inside
++                    // `buffer`, whose host mapping stays live while `texture` holds `buffer`.
++                    let ptr = unsafe {
++                        std::ptr::NonNull::new_unchecked(
++                            contents.as_ptr().add(copy.range.0 as usize),
++                        )
++                    };
++                    core.work.host_over(&texture.inner, &copy, block, ptr);
++                }
++            }
+         }
+         Ok(texture)
+     }
+@@ -8600,6 +8615,12 @@ impl Texture {
+                     .core
+                     .work
+                     .private_changed(block.memory.id, (at, at + span));
++            } else if block.memory.class == MemoryClass::Shared {
++                let at = named.buffer.span().start + start;
++                inner
++                    .core
++                    .work
++                    .host_changed(&inner.core, block.memory.id, (at, at + span));
+             }
+             return named.buffer.did_modify_range(start, span);
+         }
+@@ -10281,8 +10302,23 @@ pub(crate) trait TextureObject {
+             + u64::from(d.height - 1) * place.bytes_per_row
+             + u64::from(d.width) * u64::from(unit.bytes);
+         let whole = named.buffer.span();
++        let shared_range = inner.core.coherence.as_ref().and_then(|coherence| {
++            let has_second_plane = inner.planes.is_some()
++                || inner.two_plane
++                || inner
++                    .view
++                    .as_ref()
++                    .is_some_and(|view| view.parent.planes.is_some());
++            if !has_second_plane {
++                let len = u64::from(d.height).saturating_mul(place.bytes_per_row);
++                named.buffer.shared_span(place.offset, len, coherence.atom)
++            } else {
++                named.buffer.shared_range(coherence.atom)
++            }
++        });
+         let image = inner.imaged();
+         let copy = OverCopy {
++            texture: inner.id,
+             image: image.image,
+             home: image.home,
+             into_layout: image.copy_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+@@ -10299,6 +10335,7 @@ pub(crate) trait TextureObject {
+             },
+             bytes: u64::from(d.width) * u64::from(d.height) * u64::from(unit.bytes),
+             shared: named.buffer.is_shared(),
++            shared_range,
+             class: device_copy.is_none().then_some(block.memory.class),
+             imported: device_copy.is_none() && block.memory.imported(),
+             on_events: device_copy.is_none() && block.copies_on_events(),
+@@ -11535,6 +11572,8 @@ impl Device {
+ /// the buffer and its image (`crate::over`).
+ #[derive(Clone, Copy)]
+ pub(crate) struct OverCopy {
++    /// The texture's unique id (`TextureInner::id`, shared by its views).
++    pub(crate) texture: u32,
+     pub(crate) image: vk::Image,
+     /// The image's layout outside a copy.
+     pub(crate) home: vk::ImageLayout,
+@@ -11557,6 +11596,10 @@ pub(crate) struct OverCopy {
+     pub(crate) bytes: u64,
+     /// The buffer is Shared: the host reads what a copy back writes.
+     pub(crate) shared: bool,
++    /// The non-coherent Shared memory range to flush when a leading or in-segment copy-in
++    /// executes on a device with active `Coherence`; `None` on host-coherent devices or
++    /// non-Shared / Managed-with-copy buffers.
++    pub(crate) shared_range: Option<crate::coherence::Range>,
+     /// The class of the memory the bytes shaders reach are in, `None` for a Managed buffer's
+     /// device copy (`Metrics::over_copy_bytes_private`, `Metrics::over_copy_bytes_shared`).
+     pub(crate) class: Option<MemoryClass>,
