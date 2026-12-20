@@ -119,3 +119,5 @@ Runtime-pool-optimal-textures-in-image-compatible-de.patch
 Runtime-cache-whole-block-sibling-host-imports-on-me.patch
 Runtime-track-cross-pass-shadow-cleanliness-on-heap-.patch
 Runtime-scale-image-only-placement-blocks-to-128-MiB.patch
+Runtime-raise-KernelMap-LRU-cap-from-1024-to-4096.patch
+Runtime-keep-small-and-event-announced-host-memory-t.patch

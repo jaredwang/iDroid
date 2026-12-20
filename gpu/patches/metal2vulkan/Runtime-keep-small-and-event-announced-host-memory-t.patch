@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 10:25:38 +0800
+Subject: [PATCH] Runtime: keep small and event-announced host-memory textures
+ on Form::Copied
+
+On devices whose explicit DRM_FORMAT_MOD_LINEAR host-memory fallback
+requires Keep::Restore (synchronous core.work.flush + core.done.wait on
+the caller's thread plus a Private scratch allocation and two buffer
+copies), opting small linear textures (such as CoreAnimation's 30-62 KiB
+glyph/mask textures from RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER) or
+event-announced host blocks into Keep::Restore drains the entire Vulkan
+queue synchronously on ring 0.
+
+Restrict the explicit DRM_FORMAT_MOD_LINEAR host-memory fallback to
+non-attachment, non-storage, non-event-announced textures at least
+512 KiB in size. Smaller and event-announced host-memory textures use
+Form::Copied (batched async GPU upload into an optimal tiled image with
+zero ring-0 wait), while large mutable host surfaces remain in place.
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 72 ++++++++++++++++------
+ 1 file changed, 52 insertions(+), 20 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 30ab5e5b2aae4fc5f4afaba419aa3167fe8f47d4..bf40b90045fcc94eb126003db0b8cdd3030f6ee7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3450,10 +3450,10 @@ fn check_over(
+     };
+     let texel = over_texel(d, plan)?;
+     let row = u64::from(d.width) * texel;
+-    let end = u64::from(d.height - 1)
++    let span_bytes = u64::from(d.height - 1)
+         .checked_mul(bytes_per_row)
+-        .and_then(|span| span.checked_add(row))
+-        .and_then(|span| span.checked_add(offset));
++        .and_then(|span| span.checked_add(row));
++    let end = span_bytes.and_then(|span| span.checked_add(offset));
+     let laid = bytes_per_row.is_multiple_of(texel)
+         && bytes_per_row >= row
+         && offset.is_multiple_of(texel)
+@@ -3552,7 +3552,12 @@ fn check_over(
+             Laid::HostMemory {
+                 memory_type,
+                 explicit: false,
+-            } => explicit_host_usage_allowed(plan.linear_usage()).then_some(Laid::HostMemory {
++            } => explicit_host_in_place_allowed(
++                plan.linear_usage(),
++                span_bytes.unwrap_or(0),
++                block.copies_on_events(),
++            )
++            .then_some(Laid::HostMemory {
+                 memory_type,
+                 explicit: true,
+             }),
+@@ -3847,13 +3852,28 @@ enum Laid {
+     HostMemory { memory_type: u32, explicit: bool },
+ }
+ 
+-/// Whether a host-memory texture's `linear_usage` is eligible for the explicit
+-/// `DRM_FORMAT_MOD_LINEAR` in-place fallback ([`check_over`]). Render-target and storage usages
+-/// are excluded so drivers that advertise `COLOR_ATTACHMENT` or `STORAGE` on
+-/// `DRM_FORMAT_MOD_LINEAR` keep rendered and shader-written surfaces in optimal device-local
+-/// memory rather than uncompressed linear host-memory imports.
+-fn explicit_host_usage_allowed(usage: vk::ImageUsageFlags) -> bool {
++/// Minimum texel-span size (512 KiB) for opting a host-memory texture into the explicit
++/// `DRM_FORMAT_MOD_LINEAR` in-place fallback (`Keep::Restore`). Smaller textures avoid
++/// `Keep::Restore`'s synchronous full-queue `core.done.wait()` stall, scratch allocation, and
++/// double copy by taking `Form::Copied` (batched async GPU copy into an optimal tiled image).
++const HOST_EXPLICIT_MIN_BYTES: u64 = 512 * 1024;
++
++/// Whether a host-memory texture is eligible for the explicit `DRM_FORMAT_MOD_LINEAR` in-place
++/// fallback ([`check_over`]). Render-target and storage usages are excluded so drivers that
++/// advertise `COLOR_ATTACHMENT` or `STORAGE` on `DRM_FORMAT_MOD_LINEAR` keep rendered and
++/// shader-written surfaces in optimal device-local memory rather than uncompressed linear
++/// host-memory imports. Event-announced blocks (`Block::announce_host_writes`) are excluded
++/// because `Form::Copied` (`PrivateOvers`) uploads asynchronously at most once per announced
++/// host write into an optimal image with zero queue drain, and small textures below
++/// [`HOST_EXPLICIT_MIN_BYTES`] are excluded to avoid stalling ring-0 on `Keep::Restore`.
++fn explicit_host_in_place_allowed(
++    usage: vk::ImageUsageFlags,
++    span_bytes: u64,
++    copies_on_events: bool,
++) -> bool {
+     !usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE)
++        && !copies_on_events
++        && span_bytes >= HOST_EXPLICIT_MIN_BYTES
+ }
+ 
+ impl Laid {
+@@ -11687,22 +11707,34 @@ mod explicit_in_block_tests {
+     }
+ 
+     #[test]
+-    fn explicit_host_usage_excludes_render_targets_and_storage() {
++    fn explicit_host_in_place_filters_usage_size_and_announced_blocks() {
+         let sampled = vk::ImageUsageFlags::SAMPLED
+             | vk::ImageUsageFlags::TRANSFER_SRC
+             | vk::ImageUsageFlags::TRANSFER_DST;
+-        assert!(explicit_host_usage_allowed(sampled));
+-        assert!(explicit_host_usage_allowed(
+-            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
++        let large = HOST_EXPLICIT_MIN_BYTES;
++        let small = HOST_EXPLICIT_MIN_BYTES - 1;
++        assert!(explicit_host_in_place_allowed(sampled, large, false));
++        assert!(explicit_host_in_place_allowed(
++            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
++            large,
++            false,
+         ));
+-        assert!(!explicit_host_usage_allowed(
+-            sampled | vk::ImageUsageFlags::COLOR_ATTACHMENT
++        assert!(!explicit_host_in_place_allowed(sampled, small, false));
++        assert!(!explicit_host_in_place_allowed(sampled, large, true));
++        assert!(!explicit_host_in_place_allowed(
++            sampled | vk::ImageUsageFlags::COLOR_ATTACHMENT,
++            large,
++            false,
+         ));
+-        assert!(!explicit_host_usage_allowed(
+-            sampled | vk::ImageUsageFlags::STORAGE
++        assert!(!explicit_host_in_place_allowed(
++            sampled | vk::ImageUsageFlags::STORAGE,
++            large,
++            false,
+         ));
+-        assert!(!explicit_host_usage_allowed(
+-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
++        assert!(!explicit_host_in_place_allowed(
++            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
++            large,
++            false,
+         ));
+     }
+ 

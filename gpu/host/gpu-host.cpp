@@ -934,7 +934,7 @@ class Host {
   static constexpr uint32_t kDeferredAnswers = 256;
   static constexpr uint32_t kDeferredPerContext = 64;
   using DeferredAnswers = RgfxDeferredAnswers<kDeferredAnswers, kDeferredPerContext, kLifecycleReplyMax>;
-  using SharedPipelines = RgfxSharedPipelines<256, 8>;
+  using SharedPipelines = RgfxSharedPipelines<512, 8>;
 
   struct Waiter {
     Waiter(uint32_t type, uint32_t sent_type, bool seed = false, uint32_t seed_order = 0)

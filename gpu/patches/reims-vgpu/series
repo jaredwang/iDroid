@@ -64,3 +64,4 @@ bundle-cache-rotated-surface-backing-state-coalesce-.patch
 decode-split-staged-straight-downloads-across-row-al.patch
 rt_swapchain-drain-previous-presented-frame-before-W.patch
 bundle-defer-rotated-surface-stores-across-unrelated.patch
+graphics-compile-raise-CompilePool-MAX_THREADS-from-.patch
