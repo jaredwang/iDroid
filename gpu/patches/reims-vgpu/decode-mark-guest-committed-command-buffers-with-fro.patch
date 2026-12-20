@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 19:14:28 +0800
+Subject: [PATCH] decode: mark guest-committed command buffers with frozen host
+ buffers
+
+When the host decoder begins replaying a guest-committed command buffer,
+the guest has already finished writing any Shared uniform buffers it
+reads. Propagate host_buffers_frozen() to metal2vulkan-runtime's
+CommandBuffer (including across split parts via next_part()) so the
+runtime can safely inspect Shared uniform LOD values for disjoint
+prefix-mip attachment reads while keeping standalone Metal callers
+conservative by default.
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ .../reims-vgpu-vulkan/src/core/platform/command.rs  |  5 +++++
+ crates/reims-vgpu-vulkan/src/rt_platform/command.rs | 13 +++++++++++++
+ crates/reims-vgpu/src/graphics/decode/cmdbuf.rs     |  1 +
+ 3 files changed, 19 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/command.rs b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+index 605c519afebe323986fb4d8680f783da5cfe9cbb..725e9fe23b4fc86f3c3beb5385bf3d51a75e79b6 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+@@ -517,4 +517,9 @@ pub trait CommandBuffer<P: Platform>: Handle {
+     fn names_work(&self, names: &Arc<WorkNames>) {
+         let _ = names;
+     }
++    /// The platform's own, no Metal call: before any encoder, declares that the guest has already
++    /// committed this command buffer, so host-visible Shared buffers it reads are finalized on the
++    /// CPU until completion (propagated across [`Self::split`] / [`Self::part`]). Nothing by
++    /// default.
++    fn host_buffers_frozen(&self) {}
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 7b8993caa6cd23fc666902a1108ffa27fc7d5c79..3acb6199ec346725858673454cfa9d60973db282 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -601,6 +601,9 @@ pub struct RtCommandBuffer {
+     /// Pure read-only [`Kind::Merges`] chunks already synced by earlier committed parts of the
+     /// same guest command buffer, shared across [`Self::next_part`] and cleared on event waits.
+     part_synced: super::copied::PartSynced,
++    /// Whether the caller declared that host-visible Shared buffers are already finalized on the
++    /// CPU (`host_buffers_frozen`), propagated across [`Self::next_part`].
++    host_buffers_frozen: AtomicBool,
+ }
+ 
+ /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
+@@ -937,6 +940,7 @@ impl RtCommandBuffer {
+             parts: Arc::default(),
+             cut: AtomicBool::new(false),
+             part_synced: super::copied::PartSynced::default(),
++            host_buffers_frozen: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -1042,6 +1046,10 @@ impl RtCommandBuffer {
+                 if let Some(work) = self.failure.work.get() {
+                     let _ = part.failure.work.set(Arc::clone(work));
+                 }
++                if self.host_buffers_frozen.load(Ordering::Relaxed) {
++                    part.host_buffers_frozen.store(true, Ordering::Relaxed);
++                    part.rt.set_host_buffers_frozen(true);
++                }
+                 Some(RtObj::new(part))
+             }
+             Err(error) => {
+@@ -1961,6 +1969,11 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+     fn names_work(&self, names: &Arc<WorkNames>) {
+         let _ = self.failure.work.set(Arc::clone(names));
+     }
++
++    fn host_buffers_frozen(&self) {
++        self.host_buffers_frozen.store(true, Ordering::Relaxed);
++        self.rt.set_host_buffers_frozen(true);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 063597ca7c84a39e2ed2d80158a2cc572f66db26..bf021d905b3d6326463520dcb15e085276329386 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2298,6 +2298,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         // it in flight ([`WorkNames`]).
+         let work_names = Arc::new(WorkNames::new(m.cb_obj_id));
+         cb.names_work(&work_names);
++        cb.host_buffers_frozen();
+         super::work::command_buffer(self.context);
+         let in_flight = InFlight::new(&counts.in_flight, &counts.out);
+         // Its queue's commit marks rise to it, where its begin on a queue's service thread did

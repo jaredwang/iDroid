@@ -66,3 +66,4 @@ rt_swapchain-drain-previous-presented-frame-before-W.patch
 bundle-defer-rotated-surface-stores-across-unrelated.patch
 graphics-compile-raise-CompilePool-MAX_THREADS-from-.patch
 Bundle-track-viewport-bounded-and-disjoint-multi-rec.patch
+decode-mark-guest-committed-command-buffers-with-fro.patch

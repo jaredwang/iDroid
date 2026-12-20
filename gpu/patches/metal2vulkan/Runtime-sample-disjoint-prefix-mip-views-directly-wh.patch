@@ -1,0 +1,2708 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 19:14:28 +0800
+Subject: [PATCH] Runtime: sample disjoint prefix-mip views directly when
+ fragment mip LOD is bounded
+
+CoreAnimation's mipmap downsample passes render into mip k >= 1 of a
+mipmapped texture while sampling the full texture with an explicit
+uniform LOD = k - 1 (and a constexpr NEAREST sampler). Without
+VK_EXT_attachment_feedback_loop_layout this triggered whole-texture
+shadow copies and ALL_COMMANDS copy barriers on every downsample pass
+(5,709 copies / 1.47 GiB on Xiaomi 18 Fold Mali-G2-Ultra-NX).
+
+Analyze each fragment shader's SPIR-V once at compile time to identify
+read-only texture slots whose every texel access is provably bounded
+to mips strictly below the attached level (disqualifying any slot that
+calls OpImageQueryLevels, escapes via OpPhi/OpFunctionCall, uses MinLod,
+or computes dynamic non-uniform LOD). When all bound uniform/sampler
+bounds prove every access stays within mips [base_level .. att_level)
+and no in-flight or same-command-buffer GPU write can race with the
+uniform buffer, bind a cached Image-owned prefix VkImageView covering
+[base_level .. att_level) via the fetch-tail descriptor pool (on devices
+with nullDescriptor / unbounded fetch tail) and skip the shadow copy
+and copy barriers completely. Prefix views are cached on Image and
+recycled with Places.
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/arrays.rs     |    6 +
+ crates/metal2vulkan-runtime/src/blit.rs       |    2 +-
+ crates/metal2vulkan-runtime/src/buffer.rs     |   32 +
+ crates/metal2vulkan-runtime/src/command.rs    |  108 +-
+ crates/metal2vulkan-runtime/src/device.rs     |    3 +
+ crates/metal2vulkan-runtime/src/lib.rs        |    1 +
+ crates/metal2vulkan-runtime/src/memory.rs     |    6 +
+ crates/metal2vulkan-runtime/src/mip_bound.rs  | 1352 +++++++++++++++++
+ crates/metal2vulkan-runtime/src/places.rs     |   22 +-
+ crates/metal2vulkan-runtime/src/readback.rs   |   17 +
+ crates/metal2vulkan-runtime/src/reaper.rs     |   55 +-
+ crates/metal2vulkan-runtime/src/render.rs     |   37 +-
+ .../src/render_encoder.rs                     |  203 ++-
+ crates/metal2vulkan-runtime/src/sampler.rs    |   10 +
+ .../src/tests/indirect.rs                     |    1 +
+ crates/metal2vulkan-runtime/src/texture.rs    |  156 +-
+ 16 files changed, 1961 insertions(+), 50 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/mip_bound.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index db3da5885cd27fc53488d82bd621ae92fe698a30..c631b0fd15ddff10d164624363ffb3a4ab6af431 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -1525,6 +1525,12 @@ impl Arrays {
+         counters.fall(Gauge::LevelElements);
+     }
+ 
++    /// Whether sampled-image descriptors placed past `2 * TEXTURES` (`place_fetched`) are directly
++    /// reachable by sampled-texture slots without hitting a `< 131_072` occupancy guard.
++    pub(crate) fn supports_fetched_tail(&self) -> bool {
++        self.occupancy.is_none() && self.fetch_elements > 0
++    }
++
+     /// Places an unswizzled fetch view in the fetch tail (`# Safety`: `s.0` live of `dev` in `s.1`).
+     pub(crate) unsafe fn place_fetched(&self, dev: &ash::Device, s: Sampled) -> Option<u32> {
+         let mut grants = lock(&self.grants);
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 825e597a06ac01620b1edf244b603ec0fbc747dc..a0d92f60ce11c27c2c940b611a72be184af8fb8e 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -1427,7 +1427,7 @@ impl BlitCommandEncoder {
+             // Marked after `ordered_command`, as a copy into a Shared buffer is. The copy writes
+             // the block of its bytes, which the host reads (`crate::coherence`).
+             building.wrote_host();
+-            building.note_wrote_shared(Some(block.memory.id));
++            building.note_wrote_shared(Some(Arc::clone(block)));
+             if let Some(held) = building.coherence() {
+                 held.wrote(crate::coherence::Range::of_block(
+                     &block.memory,
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index bbf9eca4a6e059cbdd81c597e5698acf2315e748..65b7ef26d5868183ea0c7ac7fdb5ec0f636a86cf 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -690,6 +690,38 @@ pub(crate) trait BufferObject {
+         self.is_shared().then(|| self.object().block.memory.id)
+     }
+ 
++    /// Its Shared block handle, where shaders reach this buffer in Shared memory.
++    fn shared_block_arc(&self) -> Option<Arc<Block>> {
++        self.is_shared().then(|| Arc::clone(&self.object().block))
++    }
++
++    /// Whether any committed-but-unretired command buffer may write this buffer's Shared block on
++    /// the GPU.
++    fn shared_gpu_writes_in_flight(&self) -> bool {
++        self.object()
++            .block
++            .gpu_writes_in_flight
++            .load(std::sync::atomic::Ordering::Acquire)
++            != 0
++    }
++
++    /// Reads an `f32` at `offset` bytes from the start of a directly host-visible, non-deferred
++    /// Shared buffer; returns `None` for Private, Managed-with-copy, unmapped, event-announced
++    /// deferred-copy, or out-of-bounds reads.
++    fn read_host_f32(&self, offset: u64) -> Option<f32> {
++        let inner = self.object();
++        if !self.is_shared() || inner.block.copies_on_events() {
++            return None;
++        }
++        let mapping = inner.contents?;
++        let end = offset.checked_add(4)?;
++        if end > inner.length {
++            return None;
++        }
++        // SAFETY: `offset..offset + 4` lies within this live buffer's host-mapped Shared range.
++        Some(unsafe { crate::readback::uniform_f32(mapping.get().as_ptr().add(offset as usize)) })
++    }
++
+     /// Of [`shared_range`](Self::shared_range), the `len` bytes at `offset` in the buffer, cut at
+     /// its end.
+     fn shared_span(&self, offset: u64, len: u64, atom: u64) -> Option<crate::coherence::Range> {
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb63364c7464c5 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -391,6 +391,36 @@ pub(crate) struct Building {
+     /// image at this point in the command buffer, keyed by `hazard_id` along with the texture's
+     /// heap placement (if any) so overlapping alias writes invalidate only affected entries.
+     shadow_clean: Vec<(u32, Option<Arc<Placement>>, Vec<crate::shadow::Area>)>,
++    /// Shared blocks written by commands recorded into this command buffer (deduped via
++    /// `gpu.kept.wrote_blocks`), armed into [`SharedWriteGuard`] on commit so concurrent host
++    /// reads can prove no GPU write is in flight.
++    written_shared_blocks: Vec<Arc<Block>>,
++    /// Consumer assertion that host-visible Shared buffers read by this command buffer will not
++    /// be mutated by the CPU between encoding and `commit` (e.g. commit-time wire replay).
++    host_buffers_frozen: bool,
++}
++
++/// Keeps `gpu_writes_in_flight` / `unbound_writes_in_flight` raised from `CommandBuffer::commit`
++/// until the command buffer retires (after `coherence` invalidation completes).
++pub(crate) struct SharedWriteGuard {
++    core: Arc<Core>,
++    blocks: Vec<Arc<Block>>,
++    unbound: bool,
++}
++
++impl Drop for SharedWriteGuard {
++    fn drop(&mut self) {
++        for block in &self.blocks {
++            block
++                .gpu_writes_in_flight
++                .fetch_sub(1, std::sync::atomic::Ordering::Release);
++        }
++        if self.unbound {
++            self.core
++                .unbound_writes_in_flight
++                .fetch_sub(1, std::sync::atomic::Ordering::Release);
++        }
++    }
+ }
+ 
+ /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
+@@ -518,6 +548,8 @@ pub(crate) struct Gpu {
+     /// The first of its commands that may reach a resource past what it keeps
+     /// ([`Building::reaches_unbound`]); None where every command reaches only what it keeps.
+     pub(crate) unbound: Option<Unbound>,
++    /// Armed on commit to hold in-flight Shared GPU write counts until retirement.
++    pub(crate) shared_write_guard: Option<SharedWriteGuard>,
+ }
+ 
+ /// What makes a command buffer reach a resource past the objects it keeps ([`Gpu::kept`],
+@@ -702,6 +734,7 @@ impl CommandBuffer {
+                             coherence,
+                             invalid_resource: false,
+                             unbound: None,
++                            shared_write_guard: None,
+                         },
+                         handlers: Handlers {
+                             scheduled: Vec::new(),
+@@ -730,6 +763,8 @@ impl CommandBuffer {
+                         presents: Vec::new(),
+                         marks: None,
+                         shadow_clean: Vec::new(),
++                        written_shared_blocks: Vec::new(),
++                        host_buffers_frozen: false,
+                     })),
+                     ended: None,
+                     times: Times::default(),
+@@ -989,6 +1024,17 @@ impl CommandBuffer {
+             .is_none_or(|building| building.writes_unbound)
+     }
+ 
++    /// Declares whether the caller guarantees that host-visible Shared buffers read by this
++    /// command buffer are already finalized and will not be modified by the CPU before `commit`
++    /// (for example, when replaying a Metal command buffer that the guest has already committed).
++    /// Defaults to `false`, in which case only immutable `set_*_bytes` copies are read on the host
++    /// during encoding.
++    pub fn set_host_buffers_frozen(&self, frozen: bool) {
++        if let Some(building) = &mut self.state().building {
++            building.host_buffers_frozen = frozen;
++        }
++    }
++
+     /// No Metal counterpart: whether a command recorded so far may write block `id`, on every
+     /// device, whether or not its Shared memory is host-coherent. A command writes the block of
+     /// each Shared buffer it writes, of the Shared buffer under each texture over one it writes,
+@@ -1107,8 +1153,34 @@ impl CommandBuffer {
+             handlers,
+             stamps,
+             presents,
++            mut written_shared_blocks,
++            writes_unbound,
+             ..
+         } = *building;
++        // A Shared heap block named with `use_heap` counts as written whole too.
++        for block in &gpu.blocks {
++            if block.memory.class == crate::memory::MemoryClass::Shared
++                && gpu.kept.wrote_blocks.insert(block.memory.id)
++            {
++                written_shared_blocks.push(Arc::clone(block));
++            }
++        }
++        if !written_shared_blocks.is_empty() || writes_unbound {
++            for block in &written_shared_blocks {
++                block
++                    .gpu_writes_in_flight
++                    .fetch_add(1, std::sync::atomic::Ordering::Release);
++            }
++            if writes_unbound {
++                core.unbound_writes_in_flight
++                    .fetch_add(1, std::sync::atomic::Ordering::Release);
++            }
++            gpu.shared_write_guard = Some(SharedWriteGuard {
++                core: Arc::clone(&core),
++                blocks: written_shared_blocks,
++                unbound: writes_unbound,
++            });
++        }
+         state.times.kernel_start = times::host_time();
+         if let Some(trace) = &mut gpu.trace {
+             trace.committed = state.times.kernel_start;
+@@ -2619,11 +2691,27 @@ impl Building {
+         self.shadow_invalidate_all();
+     }
+ 
++    /// Whether the caller guaranteed host-visible Shared buffers are already finalized for this
++    /// command buffer (`CommandBuffer::set_host_buffers_frozen`).
++    pub(crate) fn host_buffers_frozen(&self) -> bool {
++        self.host_buffers_frozen
++    }
++
++    /// Whether any command already recorded into this command buffer may write `block` or unbound
++    /// memory (including `use_heap` blocks).
++    pub(crate) fn shared_block_written_in_cb(&self, id: BlockId) -> bool {
++        self.writes_unbound
++            || self.gpu.kept.wrote_blocks.contains(&id)
++            || self.gpu.blocks.iter().any(|b| b.memory.id == id)
++    }
++
+     /// A command recorded may write Shared memory of `block`; nothing for `None`
+     /// ([`ByKind::wrote_blocks`](crate::kept::ByKind::wrote_blocks)).
+-    pub(crate) fn note_wrote_shared(&mut self, block: Option<BlockId>) {
+-        if let Some(id) = block {
+-            self.gpu.kept.wrote_blocks.insert(id);
++    pub(crate) fn note_wrote_shared(&mut self, block: Option<Arc<Block>>) {
++        if let Some(block) = block {
++            if self.gpu.kept.wrote_blocks.insert(block.memory.id) {
++                self.written_shared_blocks.push(block);
++            }
+         }
+     }
+ 
+@@ -2632,10 +2720,12 @@ impl Building {
+     /// host-coherent (`crate::coherence`). A buffer with no Shared block takes nothing: it has no
+     /// such range either.
+     pub(crate) fn wrote_shared_buffer(&mut self, buffer: &impl BufferObject) {
+-        let Some(id) = buffer.shared_block() else {
++        let Some(block) = buffer.shared_block_arc() else {
+             return;
+         };
+-        self.gpu.kept.wrote_blocks.insert(id);
++        if self.gpu.kept.wrote_blocks.insert(block.memory.id) {
++            self.written_shared_blocks.push(block);
++        }
+         if let Some(held) = self.coherence() {
+             held.wrote(buffer.shared_range(held.atom));
+         }
+@@ -2646,10 +2736,12 @@ impl Building {
+     /// Shared type is not host-coherent (`TextureObject::shared_range`, `crate::coherence`). A
+     /// texture with no Shared block takes nothing: it has no such range either.
+     pub(crate) fn wrote_shared_texture(&mut self, texture: &impl TextureObject) {
+-        let Some(id) = texture.shared_block() else {
++        let Some(block) = texture.shared_block_arc() else {
+             return;
+         };
+-        self.gpu.kept.wrote_blocks.insert(id);
++        if self.gpu.kept.wrote_blocks.insert(block.memory.id) {
++            self.written_shared_blocks.push(block);
++        }
+         if let Some(held) = self.coherence() {
+             held.wrote(texture.shared_range(held.atom));
+         }
+@@ -3274,11 +3366,13 @@ pub(crate) fn retire(
+         coherence: _,
+         invalid_resource: _,
+         unbound: _,
++        shared_write_guard,
+     } = gpu;
+     if let Some(trace) = trace {
+         trace.retire(core, trace_scheduled, gpu_times, retiring);
+     }
+     drop((
++        shared_write_guard,
+         segments,
+         blocks,
+         read_blocks,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index c759918bddfe972e787c672d0c58ed6068502d1f..e1b65518b8ba1986bf2300b1b083d313986d7c2c 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -629,6 +629,8 @@ pub(crate) struct Core {
+     /// The live textures over a buffer in an image of their own (`crate::over`): while there are
+     /// any, the commands track what they write.
+     pub(crate) copied_overs: AtomicUsize,
++    /// Committed command buffers not yet retired that may write unbound memory on the GPU.
++    pub(crate) unbound_writes_in_flight: AtomicUsize,
+     /// The device's compute limits.
+     pub(crate) limits: EncoderLimits,
+     /// A kernel the runtime lowers reads its constant-space arguments through uniform buffers of
+@@ -1431,6 +1433,7 @@ impl Device {
+             format_features_cache: Mutex::new(HashMap::new()),
+             texels,
+             copied_overs: AtomicUsize::new(0),
++            unbound_writes_in_flight: AtomicUsize::new(0),
+             limits,
+             constant_views,
+             ring: Ring::new(
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..85586069056b6a9eb4c40bfa12e2f8a26a3a3806 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -50,6 +50,7 @@ mod kept;
+ mod kernel_map;
+ mod memory;
+ mod mesh_draw;
++mod mip_bound;
+ mod over;
+ mod own;
+ mod pass;
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index fd0d685297d211c18f4a51487aa1154730ec501c..17cdafe282db6b6f36bb692574b131517a287570 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -795,6 +795,8 @@ pub(crate) struct Block {
+     pub(crate) announced: AtomicBool,
+     /// Live indexed textures and views in this heap block, by padded plane format.
+     pub(crate) padded_planes: [AtomicUsize; 2],
++    /// Committed command buffers not yet retired that may write this Shared block on the GPU.
++    pub(crate) gpu_writes_in_flight: AtomicUsize,
+ }
+ 
+ impl Block {
+@@ -814,6 +816,7 @@ impl Block {
+             dma_buf: None,
+             announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
++            gpu_writes_in_flight: AtomicUsize::new(0),
+         }
+     }
+ 
+@@ -851,6 +854,7 @@ impl Block {
+             dma_buf: None,
+             announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
++            gpu_writes_in_flight: AtomicUsize::new(0),
+         }
+     }
+ 
+@@ -879,6 +883,7 @@ impl Block {
+             dma_buf: None,
+             announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
++            gpu_writes_in_flight: AtomicUsize::new(0),
+         }
+     }
+ 
+@@ -4529,6 +4534,7 @@ pub(crate) fn sparse_block(
+         dma_buf: None,
+         announced: AtomicBool::new(false),
+         padded_planes: Default::default(),
++        gpu_writes_in_flight: AtomicUsize::new(0),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/mip_bound.rs b/crates/metal2vulkan-runtime/src/mip_bound.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d528a1079fc8a43070d7d6153c03670cbdbe7a95
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/mip_bound.rs
+@@ -0,0 +1,1352 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! Structural SPIR-V analysis of fragment texture mip-level bounds.
++//!
++//! When a render pass renders into mip level `k > 0` of a mipmapped texture on a device without
++//! `VK_EXT_attachment_feedback_loop_layout`, Metal allows a draw in that pass to bind the full
++//! mipmapped texture and sample only lower mip levels (`0..k`), as Core Animation's mipmap
++//! downsample chain does. Sampling a `VkImageView` whose subresource range includes level `k`
++//! would violate Vulkan's attachment layout/aliasing rules and force a full shadow copy.
++//!
++//! If every access to a read-only fragment texture slot is provably restricted to view-relative
++//! mip levels strictly below `k - base_level` — and no query such as `OpImageQueryLevels`
++//! observes the view's `levelCount` — the draw can bind a cached prefix `VkImageView` covering
++//! `base_level..k` directly on the image itself with zero shadow copy and zero extra barriers.
++
++use crate::pipeline::FieldValue;
++use crate::render::{DrawPlace, FRAGMENT};
++use metal2vulkan::device::DeviceProfile;
++use metal2vulkan::pipeline::{CombinedSampler, StageModule};
++use metal2vulkan::vk::{SamplerMipmapMode, ShaderStage};
++use std::collections::{BTreeMap, HashMap, HashSet};
++
++/// The sampler that governs mip selection for a sampled texture access.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) enum SamplerBound {
++    /// A pipeline-baked constexpr sampler whose exact Vulkan mipmap mode and LOD clamps are known
++    /// at pipeline creation time.
++    Constexpr {
++        nearest: bool,
++        min_lod: f32,
++        max_lod: f32,
++    },
++    /// A fragment sampler slot bound on the encoder at draw time.
++    Slot(u32),
++}
++
++/// One mip-level access requirement on a fragment texture slot.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) enum LodReq {
++    /// An exact view-relative integer mip level (from `OpImageFetch`, `OpImageGather`, or
++    /// `OpImageQuerySizeLod`).
++    ConstInt(u32),
++    /// An explicit float LOD with a compile-time constant value.
++    Const { lod: f32, sampler: SamplerBound },
++    /// An explicit float LOD loaded from a read-only fragment buffer slot at a constant byte
++    /// offset from the slot's bind offset.
++    UniformF32 {
++        buf_slot: u32,
++        byte_offset: u32,
++        sampler: SamplerBound,
++    },
++    /// An implicit-LOD (or explicit-gradient) sample whose maximum accessed mip is bounded solely
++    /// by the sampler's `max_lod`.
++    Implicit { sampler: SamplerBound },
++}
++
++/// A read-only fragment texture slot whose every access in the fragment module has a known
++/// mip-level bound and does not observe `levelCount`.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct BoundedMipTexture {
++    pub(crate) slot: u32,
++    pub(crate) reqs: Vec<LodReq>,
++}
++
++/// Returns whether sampling with explicit float `lod` through a Vulkan sampler of
++/// `(nearest, min_lod, max_lod)` is guaranteed to access only view-relative mip levels
++/// `<= max_view_level` (Vulkan 1.4 §16.8.1).
++pub(crate) fn lod_within_prefix(
++    lod: f32,
++    nearest: bool,
++    min_lod: f32,
++    max_lod: f32,
++    max_view_level: u32,
++) -> bool {
++    if !lod.is_finite() || !min_lod.is_finite() || min_lod > max_lod {
++        return false;
++    }
++    let clamped = lod.clamp(min_lod, max_lod);
++    if !clamped.is_finite() {
++        return false;
++    }
++    let limit = max_view_level as f32;
++    if nearest {
++        // Vulkan chooses `clamp(ceil(lambda + 0.5) - 1, 0, q)`; Metal rounds at 0.5.
++        // Staying strictly below `limit + 0.49` admits every integer `<= max_view_level` and
++        // `NOT_MIPMAPPED_MAX_LOD = 0.25` while safely rejecting the 0.5 rounding boundary.
++        clamped < limit + 0.49
++    } else {
++        // Linear mip filtering blends `floor(lambda)` and `floor(lambda) + 1`; when `lambda` is
++        // an exact integer `<= limit`, the upper mip has weight 0 and clamping `d_lo` to `limit`
++        // produces the identical texel value.
++        clamped.ceil() <= limit
++    }
++}
++
++/// Returns whether an implicit-LOD (or gradient) sample through a Vulkan sampler of
++/// `(nearest, min_lod, max_lod)` is guaranteed to access only view-relative mip levels
++/// `<= max_view_level`.
++pub(crate) fn implicit_within_prefix(
++    nearest: bool,
++    min_lod: f32,
++    max_lod: f32,
++    max_view_level: u32,
++) -> bool {
++    if !min_lod.is_finite() || !max_lod.is_finite() || min_lod > max_lod {
++        return false;
++    }
++    lod_within_prefix(max_lod, nearest, min_lod, max_lod, max_view_level)
++}
++
++#[derive(Clone, Copy, Debug)]
++enum PushBinding {
++    Texture(u32),
++    Buffer(u32),
++    Sampler(u32),
++    ConstexprSampler(SamplerBound),
++}
++
++#[derive(Clone, Debug)]
++enum SpirvType {
++    Int { width: u32 },
++    Float { width: u32 },
++    Vector { elem: u32, count: u32 },
++    Array { elem: u32 },
++    RuntimeArray { elem: u32 },
++    Struct { members: Vec<u32> },
++    Pointer { pointee: u32 },
++}
++
++#[derive(Clone, Copy, Debug)]
++enum Tracked {
++    PushPtr(u32),
++    TexId(u32),
++    TexIndex(u32),
++    ImagePtr(u32),
++    Image(u32),
++    SampledImage(u32, Option<SamplerBound>),
++    SmpId(u32),
++    SmpIndex(SamplerBound),
++    SmpPtr(SamplerBound),
++    Sampler(SamplerBound),
++    BufAddr(u32),
++    BufLo(u32),
++    BufHi(u32),
++    BufAddCarry(u32, u32),
++    BufSumLo(u32, u32),
++    BufCarry(u32, u32),
++    BufSumHi(u32, u32),
++    BufAddrAt(u32, u32),
++    BufPtr {
++        slot: u32,
++        offset: u32,
++        pointee_ty: u32,
++    },
++    UniformF32 {
++        slot: u32,
++        offset: u32,
++    },
++    UniformF32Vec {
++        slot: u32,
++        offset: u32,
++        count: u32,
++    },
++}
++
++/// Analyzes the fragment stage SPIR-V in `stages` and returns every read-only fragment texture
++/// slot whose every access has a provable mip-level bound and does not query `levelCount`.
++pub(crate) fn analyze_fragment_mip_bounds(
++    stages: &[StageModule],
++    fields: &[(DrawPlace, usize, FieldValue)],
++    read_only_tex_slots: &[u32],
++    read_only_buf_slots: &[u32],
++    constexprs: &[(usize, CombinedSampler)],
++    profile: &DeviceProfile,
++) -> Vec<BoundedMipTexture> {
++    let Some(frag) = stages.iter().find(|s| s.stage == ShaderStage::FRAGMENT) else {
++        return Vec::new();
++    };
++    if read_only_tex_slots.is_empty() {
++        return Vec::new();
++    }
++    let constexpr_map: HashMap<usize, SamplerBound> = constexprs
++        .iter()
++        .filter_map(|&(place, cs)| {
++            let desc = cs.constexpr_sampler(profile).ok().flatten()?;
++            Some((
++                place,
++                SamplerBound::Constexpr {
++                    nearest: desc.mipmap_mode == SamplerMipmapMode::NEAREST,
++                    min_lod: desc.min_lod,
++                    max_lod: desc.max_lod,
++                },
++            ))
++        })
++        .collect();
++
++    let ro_tex: HashSet<u32> = read_only_tex_slots.iter().copied().collect();
++    let ro_buf: HashSet<u32> = read_only_buf_slots.iter().copied().collect();
++
++    let mut push_bindings: HashMap<u32, PushBinding> = HashMap::new();
++    let mut spilled_tex: HashSet<u32> = HashSet::new();
++    for &(place, table, value) in fields {
++        if table != FRAGMENT {
++            continue;
++        }
++        match (place, value) {
++            (DrawPlace::Push(off), FieldValue::TextureId(slot)) if ro_tex.contains(&slot) => {
++                push_bindings.insert(off, PushBinding::Texture(slot));
++            }
++            (DrawPlace::Block(_, _), FieldValue::TextureId(slot)) => {
++                spilled_tex.insert(slot);
++            }
++            (DrawPlace::Push(off), FieldValue::BufferAddress { slot, .. })
++                if ro_buf.contains(&slot) =>
++            {
++                push_bindings.insert(off, PushBinding::Buffer(slot));
++            }
++            (DrawPlace::Push(off), FieldValue::SamplerId(slot)) => {
++                push_bindings.insert(off, PushBinding::Sampler(slot));
++            }
++            (DrawPlace::Push(off), FieldValue::ConstexprSampler(place_idx)) => {
++                if let Some(&bound) = constexpr_map.get(&place_idx) {
++                    push_bindings.insert(off, PushBinding::ConstexprSampler(bound));
++                }
++            }
++            _ => {}
++        }
++    }
++
++    let candidate_slots: HashSet<u32> = push_bindings
++        .values()
++        .filter_map(|b| match *b {
++            PushBinding::Texture(s) if !spilled_tex.contains(&s) => Some(s),
++            _ => None,
++        })
++        .collect();
++    if candidate_slots.is_empty() {
++        return Vec::new();
++    }
++
++    analyze_spirv_words(&frag.spirv, &push_bindings, &candidate_slots)
++}
++
++fn analyze_spirv_words(
++    words: &[u32],
++    push_bindings: &HashMap<u32, PushBinding>,
++    candidate_slots: &HashSet<u32>,
++) -> Vec<BoundedMipTexture> {
++    // SPIR-V opcodes & constants.
++    const OP_TYPE_INT: u32 = 21;
++    const OP_TYPE_FLOAT: u32 = 22;
++    const OP_TYPE_VECTOR: u32 = 23;
++    const OP_TYPE_ARRAY: u32 = 28;
++    const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
++    const OP_TYPE_STRUCT: u32 = 30;
++    const OP_TYPE_POINTER: u32 = 32;
++    const OP_CONSTANT: u32 = 43;
++    const OP_CONSTANT_NULL: u32 = 46;
++    const OP_FUNCTION: u32 = 54;
++    const OP_FUNCTION_END: u32 = 56;
++    const OP_VARIABLE: u32 = 59;
++    const OP_LOAD: u32 = 61;
++    const OP_ACCESS_CHAIN: u32 = 65;
++    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
++    const OP_DECORATE: u32 = 71;
++    const OP_MEMBER_DECORATE: u32 = 72;
++    const OP_COMPOSITE_CONSTRUCT: u32 = 80;
++    const OP_COMPOSITE_EXTRACT: u32 = 81;
++    const OP_COPY_OBJECT: u32 = 83;
++    const OP_SAMPLED_IMAGE: u32 = 86;
++    const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 87;
++    const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
++    const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 89;
++    const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
++    const OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD: u32 = 91;
++    const OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD: u32 = 92;
++    const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u32 = 93;
++    const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 94;
++    const OP_IMAGE_FETCH: u32 = 95;
++    const OP_IMAGE_GATHER: u32 = 96;
++    const OP_IMAGE_DREF_GATHER: u32 = 97;
++    const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
++    const OP_IMAGE_QUERY_SIZE: u32 = 104;
++    const OP_IMAGE_QUERY_SAMPLES: u32 = 107;
++    const OP_CONVERT_U_TO_PTR: u32 = 120;
++    const OP_BITCAST: u32 = 124;
++    const OP_IADD: u32 = 128;
++    const OP_IADD_CARRY: u32 = 149;
++    const OP_SELECT: u32 = 169;
++    const OP_IEQUAL: u32 = 170;
++    const OP_INOT_EQUAL: u32 = 171;
++    const OP_ULESS_THAN: u32 = 176;
++
++    const SC_UNIFORM_CONSTANT: u32 = 0;
++    const SC_PUSH_CONSTANT: u32 = 9;
++    const DEC_ARRAY_STRIDE: u32 = 6;
++    const DEC_BINDING: u32 = 33;
++    const DEC_DESCRIPTOR_SET: u32 = 34;
++    const DEC_OFFSET: u32 = 35;
++
++    const IMG_OP_BIAS: u32 = 0x1;
++    const IMG_OP_LOD: u32 = 0x2;
++    const IMG_OP_GRAD: u32 = 0x4;
++    const IMG_OP_MIN_LOD: u32 = 0x100;
++
++    if words.len() < 5 || words[0] != 0x0723_0203 {
++        return Vec::new();
++    }
++
++    // Pass 1: collect decorations, types, constants, and module-scope variables (before first
++    // OpFunction).
++    let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
++    let mut array_strides: HashMap<u32, u32> = HashMap::new();
++    let mut var_set: HashMap<u32, u32> = HashMap::new();
++    let mut var_binding: HashMap<u32, u32> = HashMap::new();
++    let mut types: HashMap<u32, SpirvType> = HashMap::new();
++    let mut const_u32: HashMap<u32, u32> = HashMap::new();
++    let mut const_u64: HashMap<u32, u64> = HashMap::new();
++    let mut const_f32: HashMap<u32, f32> = HashMap::new();
++    let mut const_null: HashSet<u32> = HashSet::new();
++    let mut push_var: Option<(u32, u32)> = None; // (var_id, struct_type_id)
++    let mut sampled_array_vars: HashSet<u32> = HashSet::new();
++    let mut sampler_array_vars: HashSet<u32> = HashSet::new();
++    let mut first_fn = words.len();
++
++    let mut i = 5usize;
++    while i < words.len() {
++        let head = words[i];
++        let count = (head >> 16) as usize;
++        let op = head & 0xffff;
++        if count == 0 || i + count > words.len() {
++            return Vec::new();
++        }
++        if op == OP_FUNCTION {
++            first_fn = i;
++            break;
++        }
++        let w = &words[i..i + count];
++        match op {
++            OP_DECORATE if count >= 4 => match w[2] {
++                DEC_DESCRIPTOR_SET => {
++                    var_set.insert(w[1], w[3]);
++                }
++                DEC_BINDING => {
++                    var_binding.insert(w[1], w[3]);
++                }
++                DEC_ARRAY_STRIDE => {
++                    array_strides.insert(w[1], w[3]);
++                }
++                _ => {}
++            },
++            OP_MEMBER_DECORATE if count >= 5 && w[3] == DEC_OFFSET => {
++                member_offsets.insert((w[1], w[2]), w[4]);
++            }
++            OP_TYPE_INT if count >= 4 => {
++                types.insert(w[1], SpirvType::Int { width: w[2] });
++            }
++            OP_TYPE_FLOAT if count >= 3 => {
++                types.insert(w[1], SpirvType::Float { width: w[2] });
++            }
++            OP_TYPE_VECTOR if count >= 4 => {
++                types.insert(
++                    w[1],
++                    SpirvType::Vector {
++                        elem: w[2],
++                        count: w[3],
++                    },
++                );
++            }
++            OP_TYPE_ARRAY if count >= 4 => {
++                types.insert(w[1], SpirvType::Array { elem: w[2] });
++            }
++            OP_TYPE_RUNTIME_ARRAY if count >= 3 => {
++                types.insert(w[1], SpirvType::RuntimeArray { elem: w[2] });
++            }
++            OP_TYPE_STRUCT if count >= 2 => {
++                types.insert(
++                    w[1],
++                    SpirvType::Struct {
++                        members: w[2..].to_vec(),
++                    },
++                );
++            }
++            OP_TYPE_POINTER if count >= 4 => {
++                types.insert(w[1], SpirvType::Pointer { pointee: w[3] });
++            }
++            OP_CONSTANT if count >= 4 => match types.get(&w[1]) {
++                Some(SpirvType::Int { width: 32 }) => {
++                    const_u32.insert(w[2], w[3]);
++                }
++                Some(SpirvType::Int { width: 64 }) if count >= 5 => {
++                    let val = u64::from(w[3]) | (u64::from(w[4]) << 32);
++                    const_u64.insert(w[2], val);
++                }
++                Some(SpirvType::Float { width: 32 }) => {
++                    const_f32.insert(w[2], f32::from_bits(w[3]));
++                }
++                _ => {}
++            },
++            OP_CONSTANT_NULL if count >= 3 => {
++                const_null.insert(w[2]);
++                match types.get(&w[1]) {
++                    Some(SpirvType::Int { width: 32 }) => {
++                        const_u32.insert(w[2], 0);
++                    }
++                    Some(SpirvType::Int { width: 64 }) => {
++                        const_u64.insert(w[2], 0);
++                    }
++                    Some(SpirvType::Float { width: 32 }) => {
++                        const_f32.insert(w[2], 0.0);
++                    }
++                    _ => {}
++                }
++            }
++            OP_VARIABLE if count >= 4 => {
++                let (ty, id, sc) = (w[1], w[2], w[3]);
++                if sc == SC_PUSH_CONSTANT {
++                    if let Some(SpirvType::Pointer { pointee, .. }) = types.get(&ty) {
++                        push_var = Some((id, *pointee));
++                    }
++                } else if sc == SC_UNIFORM_CONSTANT && var_set.get(&id) == Some(&1) {
++                    match var_binding.get(&id) {
++                        Some(&0) => {
++                            sampled_array_vars.insert(id);
++                        }
++                        Some(&2 | &3 | &4) => {
++                            sampler_array_vars.insert(id);
++                        }
++                        _ => {}
++                    }
++                }
++            }
++            _ => {}
++        }
++        i += count;
++    }
++
++    let Some((push_var_id, push_struct_ty)) = push_var else {
++        return Vec::new();
++    };
++    if sampled_array_vars.is_empty() {
++        return Vec::new();
++    }
++
++    // Pass 2: walk every instruction in all functions to track SSA provenance and verify every
++    // use of every candidate texture slot.
++    let mut tracked: HashMap<u32, Tracked> = HashMap::new();
++    let mut disqualified: HashSet<u32> = HashSet::new();
++    let mut reqs: BTreeMap<u32, Vec<LodReq>> = BTreeMap::new();
++    let mut used_slots: HashSet<u32> = HashSet::new();
++
++    let is_null_or_zero = |id: u32| -> bool { const_null.contains(&id) || const_u32.get(&id) == Some(&0) };
++
++    let tex_slot_of = |t: &Tracked| -> Option<u32> {
++        match *t {
++            Tracked::TexId(s)
++            | Tracked::TexIndex(s)
++            | Tracked::ImagePtr(s)
++            | Tracked::Image(s)
++            | Tracked::SampledImage(s, _) => Some(s),
++            _ => None,
++        }
++    };
++
++    let mut cur = first_fn;
++    let mut in_fn = false;
++    while cur < words.len() {
++        let head = words[cur];
++        let count = (head >> 16) as usize;
++        let op = head & 0xffff;
++        if count == 0 || cur + count > words.len() {
++            return Vec::new();
++        }
++        let w = &words[cur..cur + count];
++        cur += count;
++
++        if op == OP_FUNCTION {
++            in_fn = true;
++            continue;
++        }
++        if op == OP_FUNCTION_END {
++            in_fn = false;
++            continue;
++        }
++        if !in_fn {
++            continue;
++        }
++
++        // First, check if this instruction handles a tracked texture value in a known-safe way;
++        // otherwise any texture-slot operand appearing in it disqualifies that slot.
++        let mut handled_tex_operands = false;
++        let mut record_req = |slot: u32, req: LodReq| {
++            used_slots.insert(slot);
++            let list = reqs.entry(slot).or_default();
++            if !list.contains(&req) {
++                list.push(req);
++            }
++        };
++
++        match op {
++            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if count >= 5 => {
++                let (res_ty, res, base) = (w[1], w[2], w[3]);
++                if base == push_var_id && count == 5 {
++                    if let Some(&member) = const_u32.get(&w[4]) {
++                        if let Some(&off) = member_offsets.get(&(push_struct_ty, member)) {
++                            tracked.insert(res, Tracked::PushPtr(off));
++                        }
++                    }
++                } else if sampled_array_vars.contains(&base) && count == 5 {
++                    if let Some(&Tracked::TexIndex(slot)) = tracked.get(&w[4]) {
++                        tracked.insert(res, Tracked::ImagePtr(slot));
++                        handled_tex_operands = true;
++                    }
++                } else if sampler_array_vars.contains(&base) && count == 5 {
++                    if let Some(&Tracked::SmpIndex(bound)) = tracked.get(&w[4]) {
++                        tracked.insert(res, Tracked::SmpPtr(bound));
++                    }
++                } else if let Some(&Tracked::BufPtr {
++                    slot,
++                    mut offset,
++                    mut pointee_ty,
++                }) = tracked.get(&base)
++                {
++                    let mut ok = true;
++                    for &idx_id in &w[4..] {
++                        let Some(&idx) = const_u32.get(&idx_id) else {
++                            ok = false;
++                            break;
++                        };
++                        match types.get(&pointee_ty) {
++                            Some(SpirvType::Struct { members }) => {
++                                let (Some(&mem_off), Some(&mem_ty)) = (
++                                    member_offsets.get(&(pointee_ty, idx)),
++                                    members.get(idx as usize),
++                                ) else {
++                                    ok = false;
++                                    break;
++                                };
++                                offset = match offset.checked_add(mem_off) {
++                                    Some(o) => o,
++                                    None => {
++                                        ok = false;
++                                        break;
++                                    }
++                                };
++                                pointee_ty = mem_ty;
++                            }
++                            Some(SpirvType::Array { elem } | SpirvType::RuntimeArray { elem }) => {
++                                let Some(&stride) = array_strides.get(&pointee_ty) else {
++                                    ok = false;
++                                    break;
++                                };
++                                offset = match idx
++                                    .checked_mul(stride)
++                                    .and_then(|d| offset.checked_add(d))
++                                {
++                                    Some(o) => o,
++                                    None => {
++                                        ok = false;
++                                        break;
++                                    }
++                                };
++                                pointee_ty = *elem;
++                            }
++                            Some(SpirvType::Vector { elem, .. }) => {
++                                let elem_bytes = match types.get(elem) {
++                                    Some(SpirvType::Float { width } | SpirvType::Int { width }) => {
++                                        width / 8
++                                    }
++                                    _ => {
++                                        ok = false;
++                                        break;
++                                    }
++                                };
++                                offset = match idx
++                                    .checked_mul(elem_bytes)
++                                    .and_then(|d| offset.checked_add(d))
++                                {
++                                    Some(o) => o,
++                                    None => {
++                                        ok = false;
++                                        break;
++                                    }
++                                };
++                                pointee_ty = *elem;
++                            }
++                            _ => {
++                                ok = false;
++                                break;
++                            }
++                        }
++                    }
++                    if ok {
++                        let final_pointee = match types.get(&res_ty) {
++                            Some(SpirvType::Pointer { pointee, .. }) => *pointee,
++                            _ => pointee_ty,
++                        };
++                        tracked.insert(
++                            res,
++                            Tracked::BufPtr {
++                                slot,
++                                offset,
++                                pointee_ty: final_pointee,
++                            },
++                        );
++                    }
++                }
++            }
++            OP_LOAD if count >= 4 => {
++                let (res_ty, res, ptr) = (w[1], w[2], w[3]);
++                match tracked.get(&ptr).copied() {
++                    Some(Tracked::PushPtr(off)) => match push_bindings.get(&off).copied() {
++                        Some(PushBinding::Texture(slot)) => {
++                            tracked.insert(res, Tracked::TexId(slot));
++                        }
++                        Some(PushBinding::Buffer(slot)) => {
++                            tracked.insert(res, Tracked::BufAddr(slot));
++                        }
++                        Some(PushBinding::Sampler(slot)) => {
++                            tracked.insert(res, Tracked::SmpId(slot));
++                        }
++                        Some(PushBinding::ConstexprSampler(bound)) => {
++                            tracked.insert(res, Tracked::SmpIndex(bound));
++                        }
++                        None => {}
++                    },
++                    Some(Tracked::ImagePtr(slot)) => {
++                        tracked.insert(res, Tracked::Image(slot));
++                        handled_tex_operands = true;
++                    }
++                    Some(Tracked::SmpPtr(bound)) => {
++                        tracked.insert(res, Tracked::Sampler(bound));
++                    }
++                    Some(Tracked::BufPtr { slot, offset, .. }) => match types.get(&res_ty) {
++                        Some(SpirvType::Float { width: 32 }) => {
++                            tracked.insert(res, Tracked::UniformF32 { slot, offset });
++                        }
++                        Some(SpirvType::Vector { elem, count: n })
++                            if matches!(types.get(elem), Some(SpirvType::Float { width: 32 })) =>
++                        {
++                            tracked.insert(
++                                res,
++                                Tracked::UniformF32Vec {
++                                    slot,
++                                    offset,
++                                    count: *n,
++                                },
++                            );
++                        }
++                        _ => {}
++                    },
++                    _ => {}
++                }
++            }
++            OP_COPY_OBJECT if count >= 4 => {
++                let (res, src) = (w[2], w[3]);
++                if let Some(&t) = tracked.get(&src) {
++                    if matches!(
++                        t,
++                        Tracked::Image(_) | Tracked::SampledImage(_, _) | Tracked::TexId(_)
++                    ) {
++                        handled_tex_operands = true;
++                    }
++                    tracked.insert(res, t);
++                }
++            }
++            OP_SELECT if count >= 6 => {
++                let (res, a, b) = (w[2], w[4], w[5]);
++                let pair = match (tracked.get(&a).copied(), tracked.get(&b).copied()) {
++                    (Some(t), None) if is_null_or_zero(b) => Some(t),
++                    (None, Some(t)) if is_null_or_zero(a) => Some(t),
++                    _ => None,
++                };
++                if let Some(t) = pair {
++                    match t {
++                        Tracked::TexId(_) | Tracked::TexIndex(_) => {
++                            tracked.insert(res, t);
++                            handled_tex_operands = true;
++                        }
++                        Tracked::BufAddr(_) | Tracked::SmpId(_) | Tracked::SmpIndex(_) => {
++                            tracked.insert(res, t);
++                        }
++                        _ => {}
++                    }
++                }
++            }
++            OP_COMPOSITE_EXTRACT if count >= 5 => {
++                let (res, composite, idx) = (w[2], w[3], w[4]);
++                if count == 5 {
++                    match tracked.get(&composite).copied() {
++                        Some(Tracked::TexId(slot)) => {
++                            if idx == 0 {
++                                tracked.insert(res, Tracked::TexIndex(slot));
++                            }
++                            // idx == 1 is the high `TextureWord` metadata, which does not depend
++                            // on the view's `levelCount`.
++                            handled_tex_operands = true;
++                        }
++                        Some(Tracked::SmpId(slot)) => {
++                            if idx == 0 {
++                                tracked.insert(res, Tracked::SmpIndex(SamplerBound::Slot(slot)));
++                            }
++                        }
++                        Some(Tracked::BufAddr(slot)) => match idx {
++                            0 => {
++                                tracked.insert(res, Tracked::BufLo(slot));
++                            }
++                            1 => {
++                                tracked.insert(res, Tracked::BufHi(slot));
++                            }
++                            _ => {}
++                        },
++                        Some(Tracked::BufAddCarry(slot, off)) => match idx {
++                            0 => {
++                                tracked.insert(res, Tracked::BufSumLo(slot, off));
++                            }
++                            1 => {
++                                tracked.insert(res, Tracked::BufCarry(slot, off));
++                            }
++                            _ => {}
++                        },
++                        Some(Tracked::UniformF32Vec {
++                            slot,
++                            offset,
++                            count: n,
++                        }) if idx < n => {
++                            if let Some(off) = offset.checked_add(idx * 4) {
++                                tracked.insert(res, Tracked::UniformF32 { slot, offset: off });
++                            }
++                        }
++                        _ => {}
++                    }
++                }
++            }
++            OP_IADD_CARRY if count >= 5 => {
++                let (res, a, b) = (w[2], w[3], w[4]);
++                let pair = match (tracked.get(&a).copied(), const_u32.get(&b).copied()) {
++                    (Some(Tracked::BufLo(slot)), Some(k)) => Some((slot, k)),
++                    _ => match (tracked.get(&b).copied(), const_u32.get(&a).copied()) {
++                        (Some(Tracked::BufLo(slot)), Some(k)) => Some((slot, k)),
++                        _ => None,
++                    },
++                };
++                if let Some((slot, k)) = pair {
++                    // `address_word(addr) = addr - 0x8000_0000`, so `k >= 0x8000_0000` represents
++                    // non-negative byte offset `k - 0x8000_0000`.
++                    if let Some(off) = k.checked_sub(0x8000_0000) {
++                        tracked.insert(res, Tracked::BufAddCarry(slot, off));
++                    }
++                }
++            }
++            OP_IADD if count >= 5 => {
++                let (res, a, b) = (w[2], w[3], w[4]);
++                match (tracked.get(&a).copied(), tracked.get(&b).copied()) {
++                    (Some(Tracked::BufHi(s1)), Some(Tracked::BufCarry(s2, off)))
++                    | (Some(Tracked::BufCarry(s2, off)), Some(Tracked::BufHi(s1)))
++                        if s1 == s2 =>
++                    {
++                        tracked.insert(res, Tracked::BufSumHi(s1, off));
++                    }
++                    (Some(Tracked::BufAddr(slot)), None) => {
++                        if let Some(&k) = const_u64.get(&b) {
++                            if let Some(off) = k.checked_sub(0x8000_0000) {
++                                if let Ok(off) = u32::try_from(off) {
++                                    tracked.insert(res, Tracked::BufAddrAt(slot, off));
++                                }
++                            }
++                        }
++                    }
++                    (None, Some(Tracked::BufAddr(slot))) => {
++                        if let Some(&k) = const_u64.get(&a) {
++                            if let Some(off) = k.checked_sub(0x8000_0000) {
++                                if let Ok(off) = u32::try_from(off) {
++                                    tracked.insert(res, Tracked::BufAddrAt(slot, off));
++                                }
++                            }
++                        }
++                    }
++                    _ => {}
++                }
++            }
++            OP_COMPOSITE_CONSTRUCT if count == 5 => {
++                let (res, lo, hi) = (w[2], w[3], w[4]);
++                if let (Some(Tracked::BufSumLo(s1, o1)), Some(Tracked::BufSumHi(s2, o2))) =
++                    (tracked.get(&lo).copied(), tracked.get(&hi).copied())
++                {
++                    if s1 == s2 && o1 == o2 {
++                        tracked.insert(res, Tracked::BufAddrAt(s1, o1));
++                    }
++                }
++            }
++            OP_BITCAST if count >= 4 => {
++                let (res, src) = (w[2], w[3]);
++                match tracked.get(&src).copied() {
++                    Some(Tracked::BufAddrAt(slot, off)) => {
++                        tracked.insert(res, Tracked::BufAddrAt(slot, off));
++                    }
++                    Some(Tracked::BufAddr(slot)) => {
++                        tracked.insert(res, Tracked::BufAddr(slot));
++                    }
++                    _ => {}
++                }
++            }
++            OP_CONVERT_U_TO_PTR if count >= 4 => {
++                let (res_ty, res, src) = (w[1], w[2], w[3]);
++                if let Some(Tracked::BufAddrAt(slot, offset)) = tracked.get(&src).copied() {
++                    if let Some(SpirvType::Pointer { pointee, .. }) = types.get(&res_ty) {
++                        tracked.insert(
++                            res,
++                            Tracked::BufPtr {
++                                slot,
++                                offset,
++                                pointee_ty: *pointee,
++                            },
++                        );
++                    }
++                }
++            }
++            OP_IEQUAL | OP_INOT_EQUAL | OP_ULESS_THAN if count >= 5 => {
++                // Nil / occupancy-bounds checks on `TexIndex` read no texel.
++                let only_tex_index = w[3..].iter().all(|id| {
++                    tracked.get(id).is_none_or(|t| {
++                        matches!(t, Tracked::TexIndex(_)) || tex_slot_of(t).is_none()
++                    })
++                });
++                if only_tex_index {
++                    handled_tex_operands = true;
++                }
++            }
++            OP_SAMPLED_IMAGE if count >= 5 => {
++                let (res, img, smp) = (w[2], w[3], w[4]);
++                if let Some(Tracked::Image(slot)) = tracked.get(&img).copied() {
++                    let bound = match tracked.get(&smp).copied() {
++                        Some(Tracked::Sampler(b)) => Some(b),
++                        _ => None,
++                    };
++                    tracked.insert(res, Tracked::SampledImage(slot, bound));
++                    handled_tex_operands = true;
++                }
++            }
++            OP_IMAGE_SAMPLE_EXPLICIT_LOD
++            | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
++            | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
++            | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD => {
++                let has_dref = matches!(
++                    op,
++                    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
++                );
++                let mask_idx = if has_dref { 6 } else { 5 };
++                if count > mask_idx {
++                    if let Some(Tracked::SampledImage(slot, Some(sampler))) =
++                        tracked.get(&w[3]).copied()
++                    {
++                        handled_tex_operands = true;
++                        let mask = w[mask_idx];
++                        if mask & IMG_OP_LOD != 0
++                            && mask & (IMG_OP_GRAD | IMG_OP_BIAS) == 0
++                            && count > mask_idx + 1
++                        {
++                            let lod_id = w[mask_idx + 1];
++                            if let Some(&lod) = const_f32.get(&lod_id) {
++                                record_req(slot, LodReq::Const { lod, sampler });
++                            } else if let Some(Tracked::UniformF32 {
++                                slot: buf_slot,
++                                offset: byte_offset,
++                            }) = tracked.get(&lod_id).copied()
++                            {
++                                record_req(
++                                    slot,
++                                    LodReq::UniformF32 {
++                                        buf_slot,
++                                        byte_offset,
++                                        sampler,
++                                    },
++                                );
++                            } else {
++                                disqualified.insert(slot);
++                            }
++                        } else if mask & IMG_OP_GRAD != 0 && mask & IMG_OP_MIN_LOD == 0 {
++                            record_req(slot, LodReq::Implicit { sampler });
++                        } else {
++                            disqualified.insert(slot);
++                        }
++                    }
++                }
++            }
++            OP_IMAGE_SAMPLE_IMPLICIT_LOD
++            | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
++            | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
++            | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD => {
++                let has_dref = matches!(
++                    op,
++                    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
++                );
++                let mask_idx = if has_dref { 6 } else { 5 };
++                if count >= 5 {
++                    if let Some(Tracked::SampledImage(slot, Some(sampler))) =
++                        tracked.get(&w[3]).copied()
++                    {
++                        handled_tex_operands = true;
++                        let mask = if count > mask_idx { w[mask_idx] } else { 0 };
++                        if mask & IMG_OP_MIN_LOD == 0 {
++                            record_req(slot, LodReq::Implicit { sampler });
++                        } else {
++                            disqualified.insert(slot);
++                        }
++                    }
++                }
++            }
++            OP_IMAGE_FETCH if count >= 5 => {
++                if let Some(Tracked::Image(slot)) = tracked.get(&w[3]).copied() {
++                    handled_tex_operands = true;
++                    let mask = if count > 5 { w[5] } else { 0 };
++                    if mask & IMG_OP_LOD == 0 {
++                        record_req(slot, LodReq::ConstInt(0));
++                    } else if mask & IMG_OP_BIAS == 0 && count > 6 {
++                        if let Some(&lvl) = const_u32.get(&w[6]) {
++                            record_req(slot, LodReq::ConstInt(lvl));
++                        } else {
++                            disqualified.insert(slot);
++                        }
++                    } else {
++                        disqualified.insert(slot);
++                    }
++                }
++            }
++            OP_IMAGE_GATHER | OP_IMAGE_DREF_GATHER if count >= 6 => {
++                if let Some(Tracked::SampledImage(slot, _)) = tracked.get(&w[3]).copied() {
++                    handled_tex_operands = true;
++                    record_req(slot, LodReq::ConstInt(0));
++                }
++            }
++            OP_IMAGE_QUERY_SIZE_LOD if count >= 5 => {
++                if let Some(Tracked::Image(slot)) = tracked.get(&w[3]).copied() {
++                    handled_tex_operands = true;
++                    if let Some(&lvl) = const_u32.get(&w[4]) {
++                        record_req(slot, LodReq::ConstInt(lvl));
++                    } else {
++                        disqualified.insert(slot);
++                    }
++                }
++            }
++            OP_IMAGE_QUERY_SIZE | OP_IMAGE_QUERY_SAMPLES if count >= 4 => {
++                if let Some(Tracked::Image(_)) = tracked.get(&w[3]).copied() {
++                    handled_tex_operands = true;
++                }
++            }
++            _ => {}
++        }
++
++        if !handled_tex_operands {
++            // Any other use of a texture slot's ID, index, pointer, image, or sampled image
++            // (including OpImageQueryLevels, OpImageRead, OpImageWrite, OpPhi, OpFunctionCall,
++            // OpStore, etc.) disqualifies that slot.
++            let operand_start = if has_result_id(op) {
++                if has_result_type(op) { 3 } else { 2 }
++            } else {
++                1
++            };
++            for &id in &w[operand_start.min(count)..] {
++                if let Some(slot) = tracked.get(&id).and_then(tex_slot_of) {
++                    disqualified.insert(slot);
++                }
++            }
++        }
++    }
++
++    let mut out: Vec<BoundedMipTexture> = candidate_slots
++        .iter()
++        .copied()
++        .filter(|s| !disqualified.contains(s) && used_slots.contains(s))
++        .filter_map(|slot| {
++            let list = reqs.remove(&slot)?;
++            (!list.is_empty()).then_some(BoundedMipTexture { slot, reqs: list })
++        })
++        .collect();
++    out.sort_unstable_by_key(|b| b.slot);
++    out
++}
++
++fn has_result_id(op: u32) -> bool {
++    // Only instructions without a result ID return false; conservative default is true only for
++    // known result-producing instructions, so unknown instructions scan from word 1 (including
++    // any non-result operand). For safety, only skip words 1..3 for opcodes we know have a result
++    // ID (which cannot itself be an already-defined tracked value in valid SSA).
++    !matches!(
++        op,
++        55 | 56 | 62 | 63 | 64 | 247 | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 99
++    )
++}
++
++fn has_result_type(op: u32) -> bool {
++    !matches!(op, 248) // OpLabel has result id at word 1, no result type
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn inst(op: u32, ops: &[u32]) -> Vec<u32> {
++        let mut out = Vec::with_capacity(1 + ops.len());
++        out.push((((1 + ops.len()) as u32) << 16) | op);
++        out.extend_from_slice(ops);
++        out
++    }
++
++    /// Builds a minimal SPIR-V fragment module with a push-constant block `{ buf: uvec2 @ 48,
++    /// tex: uvec2 @ 56, cx_smp: uint @ 64, tail: uint @ 92 }` and custom body instructions.
++    fn build_module(body: &[Vec<u32>]) -> Vec<u32> {
++        let mut w = vec![0x0723_0203, 0x0001_0500, 0, 500, 0];
++        let mut push = |v: Vec<u32>| w.extend(v);
++        // Decorations
++        push(inst(72, &[4, 0, 35, 48])); // buf @ 48
++        push(inst(72, &[4, 1, 35, 56])); // tex @ 56
++        push(inst(72, &[4, 2, 35, 64])); // smp @ 64
++        push(inst(72, &[4, 3, 35, 92])); // tail @ 92
++        push(inst(71, &[17, 34, 1])); // %17 set 1
++        push(inst(71, &[17, 33, 0])); // %17 binding 0 (sampled images)
++        push(inst(71, &[21, 34, 1])); // %21 set 1
++        push(inst(71, &[21, 33, 2])); // %21 binding 2 (samplers)
++        push(inst(72, &[35, 0, 35, 0])); // struct %35 member 0 @ 0
++        // Types
++        push(inst(21, &[2, 32, 0])); // %2 = uint
++        push(inst(23, &[3, 2, 2])); // %3 = v2uint
++        push(inst(30, &[4, 3, 3, 2, 2])); // %4 = push struct
++        push(inst(32, &[5, 9, 4])); // %5 = ptr PushConstant %4
++        push(inst(59, &[5, 6, 9])); // %6 = push var
++        push(inst(22, &[7, 32])); // %7 = float
++        push(inst(23, &[8, 7, 4])); // %8 = v4float
++        push(inst(23, &[9, 7, 2])); // %9 = v2float
++        push(inst(29, &[15, 14])); // %15 = runtime arr image
++        push(inst(32, &[16, 0, 15])); // %16 = ptr UniformConstant %15
++        push(inst(59, &[16, 17, 0])); // %17 = image array var
++        push(inst(29, &[19, 18])); // %19 = runtime arr sampler
++        push(inst(32, &[20, 0, 19])); // %20 = ptr UniformConstant %19
++        push(inst(59, &[20, 21, 0])); // %21 = sampler array var
++        push(inst(32, &[25, 9, 3])); // %25 = ptr PushConstant v2uint
++        push(inst(32, &[26, 9, 2])); // %26 = ptr PushConstant uint
++        push(inst(21, &[34, 64, 0])); // %34 = ulong
++        push(inst(30, &[35, 7])); // %35 = struct { float }
++        push(inst(32, &[36, 5349, 35])); // %36 = ptr PSB %35
++        push(inst(32, &[37, 5349, 7])); // %37 = ptr PSB float
++        push(inst(32, &[43, 0, 14])); // %43 = ptr UC image
++        push(inst(32, &[44, 0, 18])); // %44 = ptr UC sampler
++        // Constants
++        push(inst(43, &[2, 50, 0])); // %50 = 0u
++        push(inst(43, &[2, 51, 1])); // %51 = 1u
++        push(inst(43, &[2, 52, 2])); // %52 = 2u
++        push(inst(43, &[2, 53, 3])); // %53 = 3u
++        push(inst(46, &[3, 54])); // %54 = null v2uint
++        push(inst(46, &[2, 55])); // %55 = null uint
++        push(inst(43, &[2, 56, 0x8000_0000])); // %56 = 0x80000000 (offset 0)
++        push(inst(43, &[7, 57, 0.0f32.to_bits()])); // %57 = 0.0f
++        push(inst(43, &[2, 58, 0x8000_0004])); // %58 = 0x80000004 (offset 4)
++        // Function
++        push(inst(54, &[1, 94, 0, 91]));
++        push(inst(248, &[96]));
++        for b in body {
++            push(b.clone());
++        }
++        push(inst(253, &[])); // OpReturn
++        push(inst(56, &[])); // OpFunctionEnd
++        w
++    }
++
++    fn default_bindings() -> (HashMap<u32, PushBinding>, HashSet<u32>) {
++        let mut pb = HashMap::new();
++        pb.insert(48, PushBinding::Buffer(0));
++        pb.insert(56, PushBinding::Texture(3));
++        pb.insert(
++            64,
++            PushBinding::ConstexprSampler(SamplerBound::Constexpr {
++                nearest: true,
++                min_lod: 0.0,
++                max_lod: 65504.0,
++            }),
++        );
++        let cands = [3].into_iter().collect();
++        (pb, cands)
++    }
++
++    #[test]
++    fn recognizes_uniform_explicit_lod_downsample_pattern() {
++        let body = vec![
++            inst(65, &[25, 97, 6, 50]), // ptr buf
++            inst(61, &[3, 98, 97]),
++            inst(65, &[25, 99, 6, 51]), // ptr tex
++            inst(61, &[3, 100, 99]),
++            inst(65, &[26, 101, 6, 52]), // ptr cx_smp
++            inst(61, &[2, 102, 101]),
++            inst(65, &[26, 103, 6, 53]), // ptr tail
++            inst(61, &[2, 104, 103]),
++            inst(171, &[29, 105, 104, 50]),
++            inst(169, &[3, 106, 105, 54, 98]),  // buf
++            inst(169, &[3, 107, 105, 54, 100]), // tex
++            inst(169, &[2, 108, 105, 55, 102]), // smp
++            // Load float at offset 0 via OpIAddCarry
++            inst(81, &[2, 109, 106, 0]),
++            inst(81, &[2, 110, 106, 1]),
++            inst(149, &[33, 111, 109, 56]),
++            inst(81, &[2, 112, 111, 0]),
++            inst(81, &[2, 113, 111, 1]),
++            inst(128, &[2, 114, 110, 113]),
++            inst(80, &[3, 115, 112, 114]),
++            inst(124, &[34, 116, 115]),
++            inst(120, &[36, 117, 116]),
++            inst(65, &[37, 118, 117, 50]),
++            inst(61, &[7, 119, 118]),
++            // Sample explicit LOD %119
++            inst(81, &[2, 133, 107, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(65, &[44, 136, 21, 108]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            inst(88, &[8, 139, 138, 132, 0x2, 119]),
++            // Extracting high TextureWord (idx 1) does not disqualify the slot
++            inst(81, &[2, 140, 107, 1]),
++            inst(57, &[8, 146, 95, 139, 140]),
++        ];
++        let words = build_module(&body);
++        let (pb, cands) = default_bindings();
++        let got = analyze_spirv_words(&words, &pb, &cands);
++        assert_eq!(
++            got,
++            vec![BoundedMipTexture {
++                slot: 3,
++                reqs: vec![LodReq::UniformF32 {
++                    buf_slot: 0,
++                    byte_offset: 0,
++                    sampler: SamplerBound::Constexpr {
++                        nearest: true,
++                        min_lod: 0.0,
++                        max_lod: 65504.0,
++                    },
++                }],
++            }]
++        );
++    }
++
++    #[test]
++    fn disqualifies_slot_that_queries_mip_levels() {
++        let body = vec![
++            inst(65, &[25, 99, 6, 51]),
++            inst(61, &[3, 100, 99]),
++            inst(65, &[26, 101, 6, 52]),
++            inst(61, &[2, 102, 101]),
++            inst(81, &[2, 133, 100, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(65, &[44, 136, 21, 102]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            inst(88, &[8, 139, 138, 132, 0x2, 57]),
++            inst(106, &[2, 140, 135]), // OpImageQueryLevels -> must disqualify!
++        ];
++        let words = build_module(&body);
++        let (pb, cands) = default_bindings();
++        assert!(analyze_spirv_words(&words, &pb, &cands).is_empty());
++    }
++
++    #[test]
++    fn disqualifies_dynamic_non_uniform_explicit_lod() {
++        let body = vec![
++            inst(65, &[25, 99, 6, 51]),
++            inst(61, &[3, 100, 99]),
++            inst(65, &[26, 101, 6, 52]),
++            inst(61, &[2, 102, 101]),
++            inst(81, &[2, 133, 100, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(65, &[44, 136, 21, 102]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            // %200 is an untracked/varying float
++            inst(88, &[8, 139, 138, 132, 0x2, 200]),
++        ];
++        let words = build_module(&body);
++        let (pb, cands) = default_bindings();
++        assert!(analyze_spirv_words(&words, &pb, &cands).is_empty());
++    }
++
++    #[test]
++    fn recognizes_const_lod_and_implicit_and_gather() {
++        let body = vec![
++            inst(65, &[25, 99, 6, 51]),
++            inst(61, &[3, 100, 99]),
++            inst(65, &[26, 101, 6, 52]),
++            inst(61, &[2, 102, 101]),
++            inst(81, &[2, 133, 100, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(65, &[44, 136, 21, 102]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            inst(88, &[8, 139, 138, 132, 0x2, 57]), // ExplicitLod 0.0
++            inst(87, &[8, 140, 138, 132]),          // ImplicitLod
++            inst(96, &[8, 141, 138, 132, 50]),      // Gather (mip 0)
++        ];
++        let words = build_module(&body);
++        let (pb, cands) = default_bindings();
++        let got = analyze_spirv_words(&words, &pb, &cands);
++        assert_eq!(got.len(), 1);
++        assert_eq!(got[0].slot, 3);
++        assert_eq!(got[0].reqs.len(), 3);
++    }
++
++    #[test]
++    fn lod_within_prefix_respects_nearest_linear_and_edge_values() {
++        // Nearest: integers <= max_view_level and NotMipmapped (0.25) pass; 0.5 boundary fails.
++        assert!(lod_within_prefix(0.0, true, 0.0, 65504.0, 0));
++        assert!(lod_within_prefix(0.25, true, 0.0, 0.25, 0));
++        assert!(lod_within_prefix(-2.0, true, 0.0, 65504.0, 0));
++        assert!(!lod_within_prefix(0.5, true, 0.0, 65504.0, 0));
++        assert!(!lod_within_prefix(1.0, true, 0.0, 65504.0, 0));
++        assert!(lod_within_prefix(1.0, true, 0.0, 65504.0, 1));
++        assert!(!lod_within_prefix(2.0, true, 0.0, 65504.0, 1));
++        // Sampler max_lod clamp overrides higher explicit LOD.
++        assert!(lod_within_prefix(5.0, true, 0.0, 0.25, 0));
++        // Sampler min_lod raises lower explicit LOD past limit -> rejected.
++        assert!(!lod_within_prefix(0.0, true, 1.0, 65504.0, 0));
++        // Linear: exact integer <= max_view_level passes; any fractional part above max_view_level fails.
++        assert!(lod_within_prefix(0.0, false, 0.0, 65504.0, 0));
++        assert!(!lod_within_prefix(0.01, false, 0.0, 65504.0, 0));
++        assert!(lod_within_prefix(0.99, false, 0.0, 65504.0, 1));
++        assert!(lod_within_prefix(1.0, false, 0.0, 65504.0, 1));
++        assert!(!lod_within_prefix(1.01, false, 0.0, 65504.0, 1));
++        // Non-finite or inverted clamps always fail.
++        assert!(!lod_within_prefix(f32::NAN, true, 0.0, 65504.0, 4));
++        assert!(!lod_within_prefix(f32::INFINITY, true, 0.0, 65504.0, 4));
++        assert!(!lod_within_prefix(0.0, true, 2.0, 1.0, 4));
++        // Implicit LOD bounded by NotMipmapped sampler (max_lod = 0.25).
++        assert!(implicit_within_prefix(true, 0.0, 0.25, 0));
++        assert!(!implicit_within_prefix(true, 0.0, 65504.0, 0));
++        assert!(implicit_within_prefix(false, 0.0, 1.0, 1));
++        assert!(!implicit_within_prefix(false, 0.0, 1.5, 1));
++    }
++
++    #[test]
++    fn disqualifies_slot_escaping_via_phi_or_function_call() {
++        // OpPhi (245) merging tracked image %135 disqualifies slot 3.
++        let phi_body = vec![
++            inst(65, &[25, 99, 6, 51]),
++            inst(61, &[3, 100, 99]),
++            inst(65, &[26, 101, 6, 52]),
++            inst(61, &[2, 102, 101]),
++            inst(81, &[2, 133, 100, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(245, &[14, 150, 135, 96]),
++            inst(65, &[44, 136, 21, 102]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            inst(88, &[8, 139, 138, 132, 0x2, 57]),
++        ];
++        let (pb, cands) = default_bindings();
++        assert!(analyze_spirv_words(&build_module(&phi_body), &pb, &cands).is_empty());
++
++        // Passing the image (%135) to OpFunctionCall (57) disqualifies slot 3.
++        let call_body = vec![
++            inst(65, &[25, 99, 6, 51]),
++            inst(61, &[3, 100, 99]),
++            inst(65, &[26, 101, 6, 52]),
++            inst(61, &[2, 102, 101]),
++            inst(81, &[2, 133, 100, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(57, &[8, 151, 95, 135]),
++            inst(65, &[44, 136, 21, 102]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            inst(88, &[8, 139, 138, 132, 0x2, 57]),
++        ];
++        assert!(analyze_spirv_words(&build_module(&call_body), &pb, &cands).is_empty());
++    }
++
++    #[test]
++    fn recognizes_bound_sampler_slot_fetch_and_size_lod() {
++        let mut pb = HashMap::new();
++        pb.insert(48, PushBinding::Buffer(0));
++        pb.insert(56, PushBinding::Texture(3));
++        pb.insert(64, PushBinding::Sampler(2));
++        let cands: HashSet<u32> = [3].into_iter().collect();
++
++        // Sampler slot 2 is a v2uint push member at offset 64; extract low word 0.
++        let body = vec![
++            inst(65, &[25, 99, 6, 51]),
++            inst(61, &[3, 100, 99]),
++            inst(65, &[25, 101, 6, 52]),
++            inst(61, &[3, 102, 101]),
++            inst(81, &[2, 103, 102, 0]),
++            inst(81, &[2, 133, 100, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(65, &[44, 136, 21, 103]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            inst(87, &[8, 139, 138, 132]),      // ImplicitLod via Slot(2)
++            inst(95, &[8, 140, 135, 132, 0x2, 51]), // OpImageFetch level 1
++            inst(103, &[3, 141, 135, 50]),      // OpImageQuerySizeLod level 0
++        ];
++        let got = analyze_spirv_words(&build_module(&body), &pb, &cands);
++        assert_eq!(
++            got,
++            vec![BoundedMipTexture {
++                slot: 3,
++                reqs: vec![
++                    LodReq::Implicit {
++                        sampler: SamplerBound::Slot(2),
++                    },
++                    LodReq::ConstInt(1),
++                    LodReq::ConstInt(0),
++                ],
++            }]
++        );
++    }
++
++    #[test]
++    fn disqualifies_implicit_sample_with_min_lod_operand() {
++        let body = vec![
++            inst(65, &[25, 99, 6, 51]),
++            inst(61, &[3, 100, 99]),
++            inst(65, &[26, 101, 6, 52]),
++            inst(61, &[2, 102, 101]),
++            inst(81, &[2, 133, 100, 0]),
++            inst(65, &[43, 134, 17, 133]),
++            inst(61, &[14, 135, 134]),
++            inst(65, &[44, 136, 21, 102]),
++            inst(61, &[18, 137, 136]),
++            inst(86, &[45, 138, 135, 137]),
++            // ImplicitLod with MinLod operand (0x100) could clamp above sampler max_lod
++            inst(87, &[8, 139, 138, 132, 0x100, 57]),
++        ];
++        let (pb, cands) = default_bindings();
++        assert!(analyze_spirv_words(&build_module(&body), &pb, &cands).is_empty());
++    }
++
++    #[test]
++    fn multi_pass_mipmap_pyramid_prefix_bounds_match_every_downsample_step() {
++        // 4-level mipmap downsample pyramid: pass k renders mip k while reading mip k - 1.
++        for att_level in 1..4u32 {
++            let max_view_level = att_level - 1;
++            let read_lod = (att_level - 1) as f32;
++            // Nearest and linear explicit integer LOD = att_level - 1 both fit strictly below att_level.
++            assert!(lod_within_prefix(read_lod, true, 0.0, 65504.0, max_view_level));
++            assert!(lod_within_prefix(read_lod, false, 0.0, 65504.0, max_view_level));
++            // Reading the attached mip itself (att_level) must be rejected so shadow copy runs.
++            assert!(!lod_within_prefix(att_level as f32, true, 0.0, 65504.0, max_view_level));
++            assert!(!lod_within_prefix(att_level as f32, false, 0.0, 65504.0, max_view_level));
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 62d4fb31ed08efe320ed73d6083af8a15ad3da74..c718795d1687ea529f42232c5100e5147753437c 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -96,7 +96,6 @@ pub(crate) type RecycledAttachment = (vk::Format, Option<u32>, vk::ImageView);
+ /// A retired `Bind::Pooled` `VkImage`, its placement `Place`, and its default `VkImageView`s,
+ /// ready to be handed directly to a matching `Device::new_texture` call without Vulkan object
+ /// creation or binding.
+-#[derive(Clone, Copy)]
+ pub(crate) struct RecycledImage {
+     pub(crate) image: vk::Image,
+     pub(crate) place: Place,
+@@ -105,6 +104,7 @@ pub(crate) struct RecycledImage {
+     pub(crate) sampled: Option<vk::ImageView>,
+     pub(crate) storage: Option<vk::ImageView>,
+     pub(crate) attachment: Option<RecycledAttachment>,
++    pub(crate) prefix_views: Vec<(u32, vk::ImageView)>,
+ }
+ 
+ struct RecycledEntry {
+@@ -329,26 +329,26 @@ impl Places {
+         Some(entry.item)
+     }
+ 
+-    /// Retains a GPU-retired `Bind::Pooled` `VkImage` + views for reuse. Returns `false` (leaving
+-    /// destruction to the caller) if the image exceeds the single-image or budget cap or if the
+-    /// device is tearing down. Any LRU-evicted entries are destroyed and their places released
+-    /// outside the lock.
++    /// Retains a GPU-retired `Bind::Pooled` `VkImage` + views for reuse. Returns `Err(item)`
++    /// (leaving destruction to the caller) if the image exceeds the single-image or budget cap or
++    /// if the device is tearing down. Any LRU-evicted entries are destroyed and their places
++    /// released outside the lock.
+     pub(crate) fn put_recycled(
+         &self,
+         core: &Core,
+         key: ImageRecycleKey,
+         item: RecycledImage,
+-    ) -> bool {
++    ) -> Result<(), RecycledImage> {
+         let budget = recycle_budget(core.image_private_heap_bytes);
+         if item.bytes > MAX_RECYCLED_SINGLE_BYTES || item.bytes > budget {
+-            return false;
++            return Err(item);
+         }
+         let since = core.pool.stamp();
+         let mut evicted = Vec::new();
+         {
+             let mut state = lock(&self.state);
+             if state.draining {
+-                return false;
++                return Err(item);
+             }
+             state.recycled_bytes = state.recycled_bytes.saturating_add(item.bytes);
+             state.recycled.push(RecycledEntry { key, item, since });
+@@ -361,7 +361,7 @@ impl Places {
+         for old in evicted {
+             self.destroy_recycled(core, old, true);
+         }
+-        true
++        Ok(())
+     }
+ 
+     /// Destroys a retired `RecycledImage`'s views and `VkImage`, and optionally releases its
+@@ -380,6 +380,9 @@ impl Places {
+             if let Some((_, _, view)) = item.attachment {
+                 device.destroy_image_view(view, None);
+             }
++            for (_, view) in item.prefix_views {
++                device.destroy_image_view(view, None);
++            }
+             device.destroy_image(item.image, None);
+         }
+         if release_place {
+@@ -872,6 +875,7 @@ mod image_idle_tests {
+                     sampled: None,
+                     storage: None,
+                     attachment: None,
++                    prefix_views: Vec::new(),
+                 };
+                 state.recycled_bytes += item.bytes;
+                 state.recycled.push(RecycledEntry {
+diff --git a/crates/metal2vulkan-runtime/src/readback.rs b/crates/metal2vulkan-runtime/src/readback.rs
+index 727d3c5550db76d6a04cd77f4ea29820c63a997d..00fcc1455d0f499d8825e3fac01927707b69a3d2 100644
+--- a/crates/metal2vulkan-runtime/src/readback.rs
++++ b/crates/metal2vulkan-runtime/src/readback.rs
+@@ -70,3 +70,20 @@ pub(crate) unsafe fn texels(
+         };
+     }
+ }
++
++/// Reads an `f32` from a finalized host-visible Shared uniform buffer at `ptr` to check whether a
++/// draw's explicit texture LOD lies strictly below the render pass's attached mip level.
++///
++/// Bound: the value only decides whether this draw binds a cached prefix-mip view directly or
++/// falls back to the shadow copy; any non-finite or out-of-range value takes the shadow copy, the
++/// read never waits, and the value never indexes host memory.
++///
++/// # Safety
++///
++/// `ptr` points to 4 readable bytes inside a live host-mapped Shared buffer with no in-flight GPU
++/// writes.
++pub(crate) unsafe fn uniform_f32(ptr: *const u8) -> f32 {
++    // SAFETY: by the caller, 4 bytes at `ptr` are valid to read.
++    let bytes = unsafe { std::ptr::read_unaligned(ptr.cast::<[u8; 4]>()) };
++    f32::from_le_bytes(bytes)
++}
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070926ca605 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -86,6 +86,8 @@ pub(crate) enum Free {
+         recycle: Option<Box<crate::places::ImageRecycleKey>>,
+         /// Cached base attachment `VkImageView` carried alongside a recyclable image.
+         attachment: Option<crate::places::RecycledAttachment>,
++        /// Cached prefix-mip sampled `VkImageView`s carried alongside a recyclable image.
++        prefix_views: Vec<(u32, vk::ImageView)>,
+         bytes: u64,
+         made_usage: vk::ImageUsageFlags,
+     },
+@@ -118,6 +120,8 @@ pub(crate) enum Free {
+     LevelViews(Vec<vk::ImageView>),
+     /// A dropped swizzled target's fetch-tail element and unswizzled attachment-fetch view.
+     Fetched(u32, vk::ImageView),
++    /// A dropped texture's fetch-tail element for a cached prefix-mip view owned by its `Image`.
++    PrefixElement(u32),
+     /// A dropped texture's resolve image (`crate::texture`'s `Resolved`), its attachment views
+     /// and its memory of `bytes`, freed as a texture's are; the resolve images gauges fall with
+     /// it.
+@@ -313,12 +317,13 @@ pub(crate) fn free(core: &Core, object: Free) {
+             hold,
+             recycle,
+             attachment,
++            mut prefix_views,
+             bytes,
+             made_usage,
+         } => {
+             if hold.is_none() {
+                 if let (Some(key), Backing::Placed(place)) = (recycle, backing) {
+-                    if core.places.put_recycled(
++                    match core.places.put_recycled(
+                         core,
+                         *key,
+                         crate::places::RecycledImage {
+@@ -329,10 +334,16 @@ pub(crate) fn free(core: &Core, object: Free) {
+                             sampled: views[0],
+                             storage: views[1],
+                             attachment,
++                            prefix_views,
+                         },
+                     ) {
+-                        core.counters.fall(Gauge::Textures);
+-                        return;
++                        Ok(()) => {
++                            core.counters.fall(Gauge::Textures);
++                            return;
++                        }
++                        Err(returned) => {
++                            prefix_views = returned.prefix_views;
++                        }
+                     }
+                 }
+             }
+@@ -345,6 +356,9 @@ pub(crate) fn free(core: &Core, object: Free) {
+                 if let Some((_, _, view)) = attachment {
+                     device.destroy_image_view(view, None);
+                 }
++                for (_, view) in prefix_views {
++                    device.destroy_image_view(view, None);
++                }
+                 // A drawable's image is the consumer's swapchain's, which destroys it.
+                 if !matches!(backing, Backing::Drawable) {
+                     device.destroy_image(image, None);
+@@ -384,19 +398,24 @@ pub(crate) fn free(core: &Core, object: Free) {
+             made_usage,
+         } => {
+             if let (Some(key), Backing::Placed(place)) = (recycle, backing) {
+-                if core.places.put_recycled(
+-                    core,
+-                    *key,
+-                    crate::places::RecycledImage {
+-                        image,
+-                        place,
+-                        bytes,
+-                        made_usage,
+-                        sampled: None,
+-                        storage: None,
+-                        attachment: None,
+-                    },
+-                ) {
++                if core
++                    .places
++                    .put_recycled(
++                        core,
++                        *key,
++                        crate::places::RecycledImage {
++                            image,
++                            place,
++                            bytes,
++                            made_usage,
++                            sampled: None,
++                            storage: None,
++                            attachment: None,
++                            prefix_views: Vec::new(),
++                        },
++                    )
++                    .is_ok()
++                {
+                     core.counters.fall(Gauge::Shadows);
+                     core.counters.fall_by(Gauge::ShadowBytes, bytes);
+                     return;
+@@ -436,6 +455,10 @@ pub(crate) fn free(core: &Core, object: Free) {
+             core.arrays.vacate_fetched(device, el);
+             device.destroy_image_view(view, None);
+         },
++        // SAFETY: retired work no longer reads `el`; the cached view is owned by `Image`.
++        Free::PrefixElement(el) => unsafe {
++            core.arrays.vacate_fetched(device, el);
++        },
+         Free::Resolved {
+             views,
+             image,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..3736f4afe414f4af5c0ea9cecffc22376f5890b9 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -385,6 +385,9 @@ pub(crate) struct Draws {
+     /// (`StageModule::own_pixel_textures`), sorted: what a draw copies of an attachment it reads
+     /// through one on a device without the attachment feedback loop (`crate::shadow`).
+     pub(crate) own_pixel: Vec<u32>,
++    /// Read-only fragment texture slots whose every SPIR-V access has a provable mip-level bound
++    /// and never observes `OpImageQueryLevels`, sorted by slot (`crate::mip_bound`).
++    pub(crate) bounded_mip_textures: Vec<crate::mip_bound::BoundedMipTexture>,
+     /// The colour attachments the fragment function reads at its own pixel (`[[color(n)]]`)
+     /// through the element a draw pushes for each (`PushField::FetchedColor`), sorted: each an
+     /// attachment read of the pass through its texture's second element, ordered after every
+@@ -959,7 +962,14 @@ impl Bare {
+             .enabled()
+             .features
+             .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
+-        let (of_bare, _) = draws(bare, window, content.made_for.0, mesh.is_some(), occupancy)?;
++        let (of_bare, _) = draws(
++            bare,
++            window,
++            content.made_for.0,
++            mesh.is_some(),
++            occupancy,
++            core.translator.profile(),
++        )?;
+         let agree = !of_bare.inputs
+             && of_bare.buffers == own.buffers
+             && of_bare.textures == own.textures
+@@ -1609,6 +1619,7 @@ fn draws(
+     arrays: u8,
+     mesh: bool,
+     occupancy: bool,
++    profile: &metal2vulkan::device::DeviceProfile,
+ ) -> Result<(Draws, Numbering), Error> {
+     let translated = &pipeline.interface;
+     if !pipeline
+@@ -1988,6 +1999,28 @@ fn draws(
+     let vertex_writes = translated.writes_unbound_resources
+         || (buffers.iter().chain(&textures))
+             .any(|&(table, _, access)| table != FRAGMENT && access.writes());
++    let ro_frag_textures: Vec<u32> = textures
++        .iter()
++        .filter(|&&(table, slot, access)| {
++            table == FRAGMENT
++                && access == Access::Read
++                && !storage_reads.contains(&(FRAGMENT, slot))
++        })
++        .map(|&(_, slot, _)| slot)
++        .collect();
++    let ro_frag_buffers: Vec<u32> = buffers
++        .iter()
++        .filter(|&&(table, _, access)| table == FRAGMENT && !access.writes())
++        .map(|&(_, slot, _)| slot)
++        .collect();
++    let bounded_mip_textures = crate::mip_bound::analyze_fragment_mip_bounds(
++        &pipeline.stages,
++        &fields,
++        &ro_frag_textures,
++        &ro_frag_buffers,
++        &constexprs,
++        profile,
++    );
+     let draws = Draws {
+         buffers,
+         textures,
+@@ -1996,6 +2029,7 @@ fn draws(
+         storage_reads,
+         formatless,
+         own_pixel,
++        bounded_mip_textures,
+         fetched,
+         planes_fetched,
+         in_place_colors,
+@@ -2713,6 +2747,7 @@ impl RenderCompiled {
+             content.made_for.0,
+             mesh.is_some(),
+             occupancy,
++            translator.profile(),
+         )?;
+         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+         // makes such a texture.
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b55ca74a5 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -128,6 +128,7 @@
+ //! carries [`PrecisionNote::DepthDenormals`].
+ 
+ use crate::alias::{self, Placement};
++use crate::arrays::ResourceId;
+ use crate::buffer::{Buffer, BufferInner, BufferObject};
+ use crate::command::{Building, CommandBuffer, Unbound};
+ use crate::counters::{Gauge, Metric, home_moves};
+@@ -563,8 +564,10 @@ struct AttachmentReads {
+     /// Without the feedback loop: each texture that reads a shadow, and what the draw reads
+     /// through it.
+     shadow_reads: Vec<ShadowRead>,
+-    /// Their slots: function and slot.
+-    shadow_slots: Vec<(usize, u32)>,
++    /// Without the feedback loop: each attachment-reading texture slot `(table, slot, override)`:
++    /// `None` reads the texture's shadow (second element); `Some(id)` reads a disjoint prefix-mip
++    /// `VkImageView` directly on the attachment's own image.
++    shadow_slots: Vec<(usize, u32, Option<ResourceId>)>,
+     /// What the draw reads in place: through input attachments, or through tile images.
+     in_place: InPlace,
+     /// It reads, through the feedback loop, what the attachment holds other than at its
+@@ -628,6 +631,35 @@ fn update_offset(bound: &mut u64, offset: u64, dirty: &mut u32, slot: usize) {
+     }
+ }
+ 
++/// Small inline snapshot of the leading bytes passed to `set_*_bytes` so immutable uniform LOD
++/// values can be read directly on the host without touching the parameter ring.
++#[derive(Clone, Copy)]
++struct InlineBytes {
++    len: u8,
++    data: [u8; 64],
++}
++
++impl InlineBytes {
++    fn of(bytes: &[u8]) -> Self {
++        let len = bytes.len().min(64);
++        let mut data = [0u8; 64];
++        data[..len].copy_from_slice(&bytes[..len]);
++        Self {
++            len: len as u8,
++            data,
++        }
++    }
++
++    fn read_f32(&self, offset: u32) -> Option<f32> {
++        let start = usize::try_from(offset).ok()?;
++        let end = start.checked_add(4)?;
++        if end > usize::from(self.len) {
++            return None;
++        }
++        Some(f32::from_le_bytes(self.data[start..end].try_into().ok()?))
++    }
++}
++
+ /// What a buffer slot holds. A binding carries the stride its call bound it with, the
+ /// `attributeStride` (0 for a plain bind, as plain Metal reads a vertex layout of
+ /// `MTLBufferLayoutStrideDynamic` bound so), which such a layout at the slot fetches at.
+@@ -640,8 +672,9 @@ enum Bound {
+         offset: u64,
+         stride: u64,
+     },
+-    /// A `set_*_bytes` copy in the parameter ring, its length, and its stride.
+-    Bytes(Placed, u32, u64),
++    /// A `set_*_bytes` copy in the parameter ring, its length, its stride, and a small inline
++    /// prefix snapshot.
++    Bytes(Placed, u32, u64, InlineBytes),
+ }
+ 
+ /// One function's argument tables: their objects borrowed from what the command buffer keeps
+@@ -693,7 +726,7 @@ impl Tables {
+     /// The stride buffer slot `slot`'s binding carries, 0 where nothing is bound.
+     fn stride(&self, slot: u32) -> u64 {
+         match self.buffers.get(slot as usize) {
+-            Some(Bound::Buffer { stride, .. } | Bound::Bytes(_, _, stride)) => *stride,
++            Some(Bound::Buffer { stride, .. } | Bound::Bytes(_, _, stride, _)) => *stride,
+             Some(Bound::Empty) | None => 0,
+         }
+     }
+@@ -723,7 +756,7 @@ impl Tables {
+             Some(Bound::Buffer { buffer, offset, .. }) => {
+                 crate::encoder::bounds(buffer.length(), *offset)
+             }
+-            Some(Bound::Bytes(_, length, _)) => crate::encoder::bounds(u64::from(*length), 0),
++            Some(Bound::Bytes(_, length, _, _)) => crate::encoder::bounds(u64::from(*length), 0),
+             Some(Bound::Empty) | None => [0; 8],
+         }
+     }
+@@ -1077,8 +1110,9 @@ pub struct RenderCommandEncoder {
+     moved: Vec<Moved>,
+     /// The images the pass's draws read through their shadows, without the feedback loop.
+     shadowed: Vec<Shadowed>,
+-    /// The texture slots of the draw being recorded that read a shadow: function and slot.
+-    shadow_slots: Vec<(usize, u32)>,
++    /// The texture slots of the draw being recorded that read a shadow (`None`) or a disjoint
++    /// prefix-mip view (`Some(id)`): function, slot, and optional override resource ID.
++    shadow_slots: Vec<(usize, u32, Option<ResourceId>)>,
+     /// What the draw being recorded reads in place, without the feedback loop
+     /// ([`AttachmentReads`]'s `in_place`).
+     in_place: InPlace,
+@@ -2228,7 +2262,8 @@ impl RenderCommandEncoder {
+         let slot = slot(index)?;
+         let length = crate::encoder::bytes_length(bytes)?;
+         let placed = self.building().write_ring_placed(bytes)?;
+-        self.tables[table].buffers[slot] = Bound::Bytes(placed, length, stride);
++        self.tables[table].buffers[slot] =
++            Bound::Bytes(placed, length, stride, InlineBytes::of(bytes));
+         self.changed();
+         Ok(())
+     }
+@@ -5922,6 +5957,23 @@ impl RenderCommandEncoder {
+                 }));
+             }
+             if !texture.looped() {
++                // If this read-only fragment slot is provably restricted to mip levels strictly
++                // below `a.level` (and does not observe `OpImageQueryLevels`, and no resolve
++                // attachment of this pass aliases the image), sample the texture's own image
++                // directly through a disjoint prefix-mip `VkImageView` with zero shadow copy.
++                let base_level = texture.base()[0];
++                if table == FRAGMENT
++                    && a.level > base_level
++                    && !(self.pass.resolving
++                        && (self.pass.resolves()).any(|r| r.texture.hazard_id() == hazard))
++                {
++                    if let Some(prefix_id) =
++                        self.try_prefix_read(draws, slot, texture, a.level - base_level)?
++                    {
++                        found.shadow_slots.push((table, slot, Some(prefix_id)));
++                        continue;
++                    }
++                }
+                 // A shadow holds what one layer of its attachment rendered, and no depth plane of
+                 // a 3D texture's: its copies are of layers at the plane 0 (`region`).
+                 if a.layers > 1
+@@ -5939,7 +5991,7 @@ impl RenderCommandEncoder {
+                     areas: texture.read_areas(own),
+                     own_pixel: own.is_some(),
+                 });
+-                found.shadow_slots.push((table, slot));
++                found.shadow_slots.push((table, slot, None));
+                 continue;
+             }
+             found.reads |= reaches;
+@@ -6075,6 +6127,121 @@ impl RenderCommandEncoder {
+         Ok(found)
+     }
+ 
++    /// Checks whether every access to read-only fragment texture `slot` in `draws` is provably
++    /// restricted to view-relative mip levels `< prefix_levels`, and if so returns a cached
++    /// sampled-texture `ResourceId` whose `VkImageView` covers only those prefix mip levels on
++    /// `texture`'s own image (disjoint from the render pass's attached mip).
++    fn try_prefix_read(
++        &self,
++        draws: &Draws,
++        slot: u32,
++        texture: &Arc<TextureInner>,
++        prefix_levels: u32,
++    ) -> Result<Option<ResourceId>, Error> {
++        if prefix_levels == 0 {
++            return Ok(None);
++        }
++        let Ok(idx) = draws
++            .bounded_mip_textures
++            .binary_search_by_key(&slot, |b| b.slot)
++        else {
++            return Ok(None);
++        };
++        let max_view_level = prefix_levels - 1;
++        let building = self.building.as_deref();
++        let frozen = building.is_some_and(|b| b.host_buffers_frozen());
++        let unbound_in_flight = self
++            .core
++            .unbound_writes_in_flight
++            .load(std::sync::atomic::Ordering::Acquire)
++            != 0;
++        let resolve_sampler = |s: crate::mip_bound::SamplerBound| -> Option<(bool, f32, f32)> {
++            match s {
++                crate::mip_bound::SamplerBound::Constexpr {
++                    nearest,
++                    min_lod,
++                    max_lod,
++                } => Some((nearest, min_lod, max_lod)),
++                crate::mip_bound::SamplerBound::Slot(smp_slot) => {
++                    match self.tables[FRAGMENT].samplers.get(smp_slot as usize) {
++                        Some(Some(smp)) => smp.plain_lod_params(),
++                        _ => Some((true, 0.0, vk::LOD_CLAMP_NONE)),
++                    }
++                }
++            }
++        };
++        for &req in &draws.bounded_mip_textures[idx].reqs {
++            let ok = match req {
++                crate::mip_bound::LodReq::ConstInt(lvl) => lvl <= max_view_level,
++                crate::mip_bound::LodReq::Const { lod, sampler } => {
++                    let Some((nearest, min_lod, max_lod)) = resolve_sampler(sampler) else {
++                        return Ok(None);
++                    };
++                    crate::mip_bound::lod_within_prefix(
++                        lod,
++                        nearest,
++                        min_lod,
++                        max_lod,
++                        max_view_level,
++                    )
++                }
++                crate::mip_bound::LodReq::UniformF32 {
++                    buf_slot,
++                    byte_offset,
++                    sampler,
++                } => {
++                    let Some((nearest, min_lod, max_lod)) = resolve_sampler(sampler) else {
++                        return Ok(None);
++                    };
++                    let lod = match self.tables[FRAGMENT].buffers.get(buf_slot as usize) {
++                        Some(Bound::Bytes(_, _, _, inline)) => inline.read_f32(byte_offset),
++                        Some(Bound::Buffer { buffer, offset, .. })
++                            if frozen && !unbound_in_flight =>
++                        {
++                            let Some(block_id) = buffer.shared_block() else {
++                                return Ok(None);
++                            };
++                            let written_in_cb =
++                                building.is_none_or(|b| b.shared_block_written_in_cb(block_id));
++                            if written_in_cb || buffer.shared_gpu_writes_in_flight() {
++                                return Ok(None);
++                            }
++                            offset
++                                .checked_add(u64::from(byte_offset))
++                                .and_then(|at| buffer.read_host_f32(at))
++                        }
++                        _ => None,
++                    };
++                    let Some(lod) = lod else {
++                        return Ok(None);
++                    };
++                    crate::mip_bound::lod_within_prefix(
++                        lod,
++                        nearest,
++                        min_lod,
++                        max_lod,
++                        max_view_level,
++                    )
++                }
++                crate::mip_bound::LodReq::Implicit { sampler } => {
++                    let Some((nearest, min_lod, max_lod)) = resolve_sampler(sampler) else {
++                        return Ok(None);
++                    };
++                    crate::mip_bound::implicit_within_prefix(
++                        nearest,
++                        min_lod,
++                        max_lod,
++                        max_view_level,
++                    )
++                }
++            };
++            if !ok {
++                return Ok(None);
++            }
++        }
++        texture.prefix_resource_id(prefix_levels)
++    }
++
+     /// The colour of the pass a texture slot of `draws` reads in place, on a device without the
+     /// feedback loop: a slot of the fragment function it reads only at its own pixel, through
+     /// the input attachment of the colour its word names where the word says so
+@@ -7493,7 +7660,12 @@ fn fill_push(
+         [u64; 3],
+     ),
+     [alpha_test, viewports, near, span]: [u32; 4],
+-    (moved, shadow_slots, in_place, pass): (&[Moved], &[(usize, u32)], &InPlace, &Pass),
++    (moved, shadow_slots, in_place, pass): (
++        &[Moved],
++        &[(usize, u32, Option<ResourceId>)],
++        &InPlace,
++        &Pass,
++    ),
+     state: &RenderPipelineState,
+ ) {
+     let draws = &state.inner.compiled.draws;
+@@ -7531,8 +7703,15 @@ fn fill_push(
+                         id.index = in_place_word(id.index, color);
+                         return id.to_bits();
+                     }
++                    let slot_override = shadow_slots
++                        .iter()
++                        .find(|&&(t, s, _)| t == table && s == slot)
++                        .map(|&(_, _, id)| id);
++                    if let Some(Some(prefix_id)) = slot_override {
++                        return prefix_id.to_bits();
++                    }
+                     let second = (moved.iter()).any(|m| m.hazard == t.hazard_id())
+-                        || shadow_slots.contains(&(table, slot));
++                        || slot_override.is_some();
+                     match second {
+                         true => t.second_resource_id().to_bits(),
+                         false => t.gpu_resource_id().to_bits(),
+diff --git a/crates/metal2vulkan-runtime/src/sampler.rs b/crates/metal2vulkan-runtime/src/sampler.rs
+index d1575f419bb9cd0cfed9016ede995bf2583926de..36aef3b1f3c209f0140e530b6c146a0f97fe3f13 100644
+--- a/crates/metal2vulkan-runtime/src/sampler.rs
++++ b/crates/metal2vulkan-runtime/src/sampler.rs
+@@ -198,6 +198,16 @@ impl SamplerInner {
+             word: self.word,
+         }
+     }
++
++    /// The plain Vulkan sampler's mipmap mode (`nearest`) and `(min_lod, max_lod)` clamps.
++    pub(crate) fn plain_lod_params(&self) -> Option<(bool, f32, f32)> {
++        let desc = self.uses[0]?;
++        Some((
++            desc.mipmap_mode == metal2vulkan::vk::SamplerMipmapMode::NEAREST,
++            desc.min_lod,
++            desc.max_lod,
++        ))
++    }
+ }
+ 
+ impl Drop for SamplerInner {
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 0d2ca17d062c87b4fed5524e2ce028e43902f6d7..23ac7f80799ad22b309c6a3315bcbabad7b58f8c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -101,6 +101,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         storage_reads: Vec::new(),
+         formatless: Vec::new(),
+         own_pixel: Vec::new(),
++        bounded_mip_textures: Vec::new(),
+         fetched: Vec::new(),
+         planes_fetched: Vec::new(),
+         in_place_colors: 0,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e45ec49c6 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -280,6 +280,10 @@ pub(crate) struct TextureInner {
+     /// mapping and range, and the view once a draw read through it, which its second element
+     /// names.
+     shadow: Option<ShadowView>,
++    /// Lazy fetch-tail descriptor elements holding disjoint prefix-mip views `(prefix_levels,
++    /// fetched_element, owned_view)` of this texture's own image (`owned_view` is `None` for a
++    /// non-view texture whose view is cached on [`Image::prefix_views`]).
++    prefix_elements: Mutex<Vec<(u32, u32, Option<vk::ImageView>)>>,
+     /// Its run of set 1's level elements ([`TextureObject::hold_levels`]), once a dispatch or a
+     /// draw bound it to a slot written or read at a level other than the constant 0, and given
+     /// back with it.
+@@ -847,6 +851,9 @@ pub(crate) struct Image {
+     recycle: Option<Box<crate::places::ImageRecycleKey>>,
+     /// Cached base attachment `VkImageView` recycled across transient `Bind::Pooled` textures.
+     attachment: Mutex<Option<crate::places::RecycledAttachment>>,
++    /// Cached prefix-mip sampled `VkImageView`s `(prefix_levels, view)` for non-view textures,
++    /// recycled alongside a `Bind::Pooled` image in [`crate::places::Places`].
++    prefix_views: Mutex<Vec<(u32, vk::ImageView)>>,
+     /// What holds the memory the image lies in, where it is not the image's own, while anything
+     /// holds the image.
+     _under: Option<Under>,
+@@ -1449,7 +1456,7 @@ impl Image {
+         let (d, shape, plan) = &shadowing.made;
+         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
+         // its image format query for the shape (`plan`).
+-        let ((image, backing, bytes, made_usage, _, _), recycle, _) =
++        let ((image, backing, bytes, made_usage, _, _), recycle, _, _) =
+             unsafe { make_recycled(core, d, shape, plan, Bind::Pooled) }
+                 .map_err(|unmade| unmade.error(d))?;
+         core.counters.rise(Gauge::Shadows);
+@@ -1483,6 +1490,7 @@ impl Image {
+             copied_over: false,
+             recycle: recycle.map(Box::new),
+             attachment: Mutex::new(None),
++            prefix_views: Mutex::new(Vec::new()),
+             _under: None,
+         });
+         core.work.home(core, &made)?;
+@@ -1527,6 +1535,11 @@ impl Drop for Image {
+                 attachment: (self.attachment.get_mut())
+                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                     .take(),
++                prefix_views: std::mem::take(
++                    self.prefix_views
++                        .get_mut()
++                        .unwrap_or_else(std::sync::PoisonError::into_inner),
++                ),
+                 bytes: self.bytes,
+                 made_usage: self.made_usage,
+             },
+@@ -1686,6 +1699,17 @@ impl Drop for TextureInner {
+         if let Some((el, v)) = fetched {
+             core.pool.release(core, Free::Fetched(el, v));
+         }
++        let prefixes = std::mem::take(
++            self.prefix_elements
++                .get_mut()
++                .unwrap_or_else(std::sync::PoisonError::into_inner),
++        );
++        for (_, el, owned_view) in prefixes {
++            match owned_view {
++                Some(v) => core.pool.release(core, Free::Fetched(el, v)),
++                None => core.pool.release(core, Free::PrefixElement(el)),
++            }
++        }
+         // Its run's elements go null before its views go.
+         let levels = (self.levels.get_mut())
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+@@ -2301,6 +2325,7 @@ impl Device {
+             copied_over: false,
+             recycle: None,
+             attachment: Mutex::new(None),
++            prefix_views: Mutex::new(Vec::new()),
+             _under: None,
+         });
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+@@ -2348,6 +2373,7 @@ impl Device {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow: None,
++            prefix_elements: Mutex::new(Vec::new()),
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
+@@ -2606,8 +2632,12 @@ impl Device {
+             // SAFETY: as above.
+             made = unsafe { make_recycled(core, &d, &shape, &plan, Bind::Pooled) };
+         }
+-        let ((image, backing, bytes, made_usage, sampled, storage), recycle_key, recycled_attachment) =
+-            made.map_err(|unmade| unmade.error(&d))?;
++        let (
++            (image, backing, bytes, made_usage, sampled, storage),
++            recycle_key,
++            recycled_attachment,
++            recycled_prefixes,
++        ) = made.map_err(|unmade| unmade.error(&d))?;
+         // The import's range the image's memory is: its bytes from its place.
+         let imported = acquired.map(|(buffer, offset)| Imported {
+             buffer,
+@@ -2732,6 +2762,7 @@ impl Device {
+                 .filter(|_| matches!(backing, Backing::Placed(_)))
+                 .map(Box::new),
+             attachment: Mutex::new(recycled_attachment),
++            prefix_views: Mutex::new(recycled_prefixes),
+             _under: block,
+         });
+         if image.copied_over {
+@@ -2859,6 +2890,7 @@ impl Device {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow,
++            prefix_elements: Mutex::new(Vec::new()),
+             levels: Mutex::new(None),
+             two_plane,
+             normalized_color,
+@@ -5216,7 +5248,7 @@ unsafe fn make(
+         // SAFETY: nothing else holds what was made: no descriptor and no command names it.
+         unsafe { made.destroy(core) };
+     }
+-    objects.map(|(objects, _, _)| objects)
++    objects.map(|(objects, _, _, _)| objects)
+ }
+ 
+ unsafe fn make_recycled(
+@@ -5230,6 +5262,7 @@ unsafe fn make_recycled(
+         Objects,
+         Option<crate::places::ImageRecycleKey>,
+         Option<crate::places::RecycledAttachment>,
++        Vec<(u32, vk::ImageView)>,
+     ),
+     Unmade,
+ > {
+@@ -5328,6 +5361,7 @@ fn second_plane(
+         copied_over: false,
+         recycle: None,
+         attachment: Mutex::new(None),
++            prefix_views: Mutex::new(Vec::new()),
+         _under: None,
+     });
+     Ok(plane)
+@@ -6570,6 +6604,7 @@ impl Made {
+             Objects,
+             Option<crate::places::ImageRecycleKey>,
+             Option<crate::places::RecycledAttachment>,
++            Vec<(u32, vk::ImageView)>,
+         ),
+         Unmade,
+     > {
+@@ -6649,6 +6684,7 @@ impl Made {
+                     ),
+                     Some(key),
+                     hit.attachment,
++                    hit.prefix_views,
+                 ));
+             }
+             Some(key)
+@@ -6845,6 +6881,7 @@ impl Made {
+             (image, backing, requirements.size, usage, sampled, storage),
+             recycle_key.filter(|_| matches!(backing, Backing::Placed(_))),
+             None,
++            Vec::new(),
+         ))
+     }
+ 
+@@ -8301,6 +8338,7 @@ impl Texture {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow,
++            prefix_elements: Mutex::new(Vec::new()),
+             levels: Mutex::new(None),
+             two_plane,
+             normalized_color,
+@@ -8926,6 +8964,101 @@ pub(crate) trait TextureObject {
+         Ok((s != 0).then_some(s))
+     }
+ 
++    /// Returns a sampled-texture resource ID whose `VkImageView` covers only the first
++    /// `prefix_levels` mip levels of this texture directly on its own image (strictly disjoint
++    /// from an attachment at level `base_level + prefix_levels`), cached on the texture and
++    /// recycled with its `Image` for non-view pooled textures. Returns `Ok(None)` when the device
++    /// cannot reach fetch-tail descriptors, the layout is not sampleable, or the fetch tail is
++    /// full (falling back cleanly to the shadow copy path).
++    fn prefix_resource_id(&self, prefix_levels: u32) -> Result<Option<ResourceId>, Error> {
++        let obj = self.object();
++        let core = &obj.core;
++        if !core.arrays.supports_fetched_tail() {
++            return Ok(None);
++        }
++        let (Some(at), Some(_)) = (&obj.shadow, obj.index) else {
++            return Ok(None);
++        };
++        let Some(image) = obj.image_of() else {
++            return Ok(None);
++        };
++        if prefix_levels == 0
++            || prefix_levels >= at.range.level_count
++            || !image.made_usage.contains(vk::ImageUsageFlags::SAMPLED)
++            || !matches!(
++                image.home,
++                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::GENERAL
++            )
++        {
++            return Ok(None);
++        }
++        let mut elements = lock(&obj.prefix_elements);
++        if let Some(&(_, el, _)) = elements.iter().find(|&&(lvl, _, _)| lvl == prefix_levels) {
++            return Ok(Some(ResourceId {
++                index: el,
++                word: obj.word,
++            }));
++        }
++        let range = vk::ImageSubresourceRange {
++            level_count: prefix_levels,
++            ..at.range
++        };
++        let vu = sampled_view_usage(image.made_usage, obj.views_usage, at.components);
++        let (view, owned_view) = if obj.view.is_none() {
++            let mut cached = lock(&image.prefix_views);
++            let v = if let Some(&(_, v)) = cached.iter().find(|&&(lvl, _)| lvl == prefix_levels) {
++                v
++            } else {
++                // SAFETY: `image.image` is live and bound with `SAMPLED` usage, and `range` is a
++                // strict prefix of `at.range`.
++                let made = unsafe {
++                    image_view(
++                        core,
++                        image.image,
++                        at.view_type,
++                        obj.format,
++                        at.components,
++                        range,
++                        vu,
++                    )
++                }?;
++                cached.push((prefix_levels, made));
++                made
++            };
++            (v, None)
++        } else {
++            // SAFETY: `image.image` is live and bound with `SAMPLED` usage, and `range` is a
++            // strict prefix of `at.range`.
++            let made = unsafe {
++                image_view(
++                    core,
++                    image.image,
++                    at.view_type,
++                    obj.format,
++                    at.components,
++                    range,
++                    vu,
++                )
++            }?;
++            (made, Some(made))
++        };
++        // SAFETY: `view` is live on `core.device` and `image.home` is `SHADER_READ_ONLY_OPTIMAL`
++        // or `GENERAL` whenever shaders sample non-attached mips.
++        let Some(el) = (unsafe { core.arrays.place_fetched(&core.device, (view, image.home)) })
++        else {
++            if let Some(v) = owned_view {
++                // SAFETY: `v` was never placed in a descriptor set.
++                unsafe { core.device.destroy_image_view(v, None) };
++            }
++            return Ok(None);
++        };
++        elements.push((prefix_levels, el, owned_view));
++        Ok(Some(ResourceId {
++            index: el,
++            word: obj.word,
++        }))
++    }
++
+     /// Its image's shadow, and its own view of it at its second element, each made where it has
+     /// none yet (`crate::shadow`): what a draw reads an attachment through on a device without
+     /// the attachment feedback loop. The element is written where the texture still owns its
+@@ -10087,6 +10220,18 @@ pub(crate) trait TextureObject {
+         None
+     }
+ 
++    fn shared_block_arc(&self) -> Option<Arc<Block>> {
++        if let Some(named) = &self.object().named {
++            return named.buffer.shared_block_arc();
++        }
++        if let Body::Image(image) = &self.object().body {
++            if let Some(Under::Heap { block, at: Some(_) }) = &image._under {
++                return (block.memory.class == MemoryClass::Shared).then(|| Arc::clone(block));
++            }
++        }
++        None
++    }
++
+     /// Whether the host reads the GPU's writes to it with no copy: a texture in place over a
+     /// Shared buffer.
+     fn host_reads(&self) -> bool {
+@@ -11370,6 +11515,7 @@ impl Device {
+             emulation: FormatEmulation::Direct,
+             attachments: Mutex::default(),
+             shadow: None,
++            prefix_elements: Mutex::new(Vec::new()),
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
+@@ -11630,6 +11776,7 @@ impl Device {
+             copied_over: false,
+             recycle: None,
+             attachment: Mutex::new(None),
++            prefix_views: Mutex::new(Vec::new()),
+             _under: Some(Under::Surface {
+                 _block: made.block,
+                 d3d11: general,
+@@ -11686,6 +11833,7 @@ impl Device {
+             emulation: plan.emulation,
+             attachments: Mutex::default(),
+             shadow,
++            prefix_elements: Mutex::new(Vec::new()),
+             levels: Mutex::new(None),
+             two_plane: false,
+             normalized_color,
