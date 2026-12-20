@@ -1,0 +1,809 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 11:38:27 +0800
+Subject: [PATCH] Runtime: recycle retired Bind::Pooled VkImages, shadows, and
+ base views in Places
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/memory.rs  |   5 +
+ crates/metal2vulkan-runtime/src/places.rs  | 271 ++++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/reaper.rs  |  56 +++++
+ crates/metal2vulkan-runtime/src/texture.rs | 192 +++++++++++++--
+ 4 files changed, 498 insertions(+), 26 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index beecf87ee5c49496f337ff97c353c1ff321f506f..fd0d685297d211c18f4a51487aa1154730ec501c 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -3779,6 +3779,11 @@ fn idle_step<'a>(
+         // spans retire in a retirement round, which wakes the thread where `held` is set: stored
+         // before the region's look at the completed work, as `ripe` stores it.
+         drop(state);
++        let (recycled_freed, places_wake) = core.places.reclaim_recycled(core, pass);
++        if recycled_freed {
++            return (pool.lock(), Idle::Freed);
++        }
++        let wake = wake.min(places_wake);
+         pool.awaiting.store(true, Ordering::SeqCst);
+         let region = match core.work.idle_region(core, pass, first, held) {
+             Some(Ok(region)) => region,
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 72f9a972871ca4c482c8c5ed8395f33057ae7ea9..62d4fb31ed08efe320ed73d6083af8a15ad3da74 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -50,6 +50,78 @@ const LONG_BLOCK_SLACK: u64 = 32 << 20;
+ const IDLE_IMAGE_BYTES_MAX: u64 = 1024 << 20;
+ const IDLE_IMAGE_BYTES_MIN: u64 = 64 << 20;
+ 
++/// Maximum number of retired `VkImage` + `VkImageView` bundles retained for immediate reuse across
++/// frames, avoiding `vkCreateImage`/`vkBindImageMemory`/`vkCreateImageView`/`vkDestroyImage` churn
++/// on transient render targets and memoryless attachments.
++const MAX_RECYCLED_IMAGES: usize = 128;
++
++/// Maximum total placed bytes held in the retired `VkImage` cache (256 MiB on large heaps, scaled
++/// down proportionally on smaller heaps via [`recycle_budget`]).
++const RECYCLED_BYTES_MAX: u64 = 256 << 20;
++const RECYCLED_BYTES_MIN: u64 = 16 << 20;
++
++/// Largest single image allowed into the retired `VkImage` cache (64 MiB), keeping oversized
++/// one-off targets from hoarding placement memory while covering full-screen 4K targets.
++const MAX_RECYCLED_SINGLE_BYTES: u64 = 64 << 20;
++
++/// Maximum `view_formats` list length eligible for zero-allocation `ImageRecycleKey` caching.
++pub(crate) const MAX_RECYCLE_VIEW_FORMATS: usize = 4;
++
++/// Exact key matching every `VkImageCreateInfo` and default `VkImageView` parameter of a pooled
++/// `Bind::Pooled` texture image.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct ImageRecycleKey {
++    pub(crate) flags: u32,
++    pub(crate) image_type: i32,
++    pub(crate) format: i32,
++    pub(crate) view_format: i32,
++    pub(crate) extent: [u32; 3],
++    pub(crate) mip_levels: u32,
++    pub(crate) array_layers: u32,
++    pub(crate) samples: u32,
++    pub(crate) tiling: i32,
++    pub(crate) usage: u32,
++    pub(crate) view_type: i32,
++    pub(crate) sampled: Option<([i32; 4], u32)>,
++    pub(crate) storage: bool,
++    pub(crate) own_views: Option<u32>,
++    pub(crate) view_formats_len: u8,
++    pub(crate) view_formats: [i32; MAX_RECYCLE_VIEW_FORMATS],
++}
++
++/// Cached base `(level=0, layer=0, layers=1, TYPE_2D)` attachment `VkImageView` for a recycled
++/// image, keyed by `(format, optional VkImageViewUsageCreateInfo bits)`.
++pub(crate) type RecycledAttachment = (vk::Format, Option<u32>, vk::ImageView);
++
++/// A retired `Bind::Pooled` `VkImage`, its placement `Place`, and its default `VkImageView`s,
++/// ready to be handed directly to a matching `Device::new_texture` call without Vulkan object
++/// creation or binding.
++#[derive(Clone, Copy)]
++pub(crate) struct RecycledImage {
++    pub(crate) image: vk::Image,
++    pub(crate) place: Place,
++    pub(crate) bytes: u64,
++    pub(crate) made_usage: vk::ImageUsageFlags,
++    pub(crate) sampled: Option<vk::ImageView>,
++    pub(crate) storage: Option<vk::ImageView>,
++    pub(crate) attachment: Option<RecycledAttachment>,
++}
++
++struct RecycledEntry {
++    key: ImageRecycleKey,
++    item: RecycledImage,
++    since: memory::Stamp,
++}
++
++/// Effective byte budget for retired `VkImage` recycling: 1/4 of [`idle_image_budget`] clamped to
++/// `[RECYCLED_BYTES_MIN, RECYCLED_BYTES_MAX]`.
++fn recycle_budget(device_local_bytes: u64) -> u64 {
++    if device_local_bytes == 0 {
++        return 64 << 20;
++    }
++    (idle_image_budget(device_local_bytes) / 4).clamp(RECYCLED_BYTES_MIN, RECYCLED_BYTES_MAX)
++}
++
+ /// Effective standard block length for image-only placement blocks: 128 MiB on devices whose
+ /// device-local image heap is at least [`LARGE_IMAGE_HEAP_THRESHOLD`], else 64 MiB, clamped by
+ /// `max_block_len` and at least [`BLOCK_LEN`].
+@@ -103,6 +175,9 @@ struct PlaceState {
+     blocks: Vec<PlaceBlock>,
+     idle: Vec<ImageBlock>,
+     idle_bytes: u64,
++    recycled: Vec<RecycledEntry>,
++    recycled_bytes: u64,
++    draining: bool,
+ }
+ 
+ struct ImageBlock {
+@@ -238,10 +313,120 @@ impl Places {
+                 blocks: Vec::new(),
+                 idle: Vec::new(),
+                 idle_bytes: 0,
++                recycled: Vec::new(),
++                recycled_bytes: 0,
++                draining: false,
+             }),
+         }
+     }
+ 
++    /// Pops the most recently retired `VkImage` + views matching `key`, if any.
++    pub(crate) fn take_recycled(&self, key: &ImageRecycleKey) -> Option<RecycledImage> {
++        let mut state = lock(&self.state);
++        let idx = state.recycled.iter().rposition(|entry| entry.key == *key)?;
++        let entry = state.recycled.remove(idx);
++        state.recycled_bytes = state.recycled_bytes.saturating_sub(entry.item.bytes);
++        Some(entry.item)
++    }
++
++    /// Retains a GPU-retired `Bind::Pooled` `VkImage` + views for reuse. Returns `false` (leaving
++    /// destruction to the caller) if the image exceeds the single-image or budget cap or if the
++    /// device is tearing down. Any LRU-evicted entries are destroyed and their places released
++    /// outside the lock.
++    pub(crate) fn put_recycled(
++        &self,
++        core: &Core,
++        key: ImageRecycleKey,
++        item: RecycledImage,
++    ) -> bool {
++        let budget = recycle_budget(core.image_private_heap_bytes);
++        if item.bytes > MAX_RECYCLED_SINGLE_BYTES || item.bytes > budget {
++            return false;
++        }
++        let since = core.pool.stamp();
++        let mut evicted = Vec::new();
++        {
++            let mut state = lock(&self.state);
++            if state.draining {
++                return false;
++            }
++            state.recycled_bytes = state.recycled_bytes.saturating_add(item.bytes);
++            state.recycled.push(RecycledEntry { key, item, since });
++            while state.recycled.len() > MAX_RECYCLED_IMAGES || state.recycled_bytes > budget {
++                let old = state.recycled.remove(0);
++                state.recycled_bytes = state.recycled_bytes.saturating_sub(old.item.bytes);
++                evicted.push(old.item);
++            }
++        }
++        for old in evicted {
++            self.destroy_recycled(core, old, true);
++        }
++        true
++    }
++
++    /// Destroys a retired `RecycledImage`'s views and `VkImage`, and optionally releases its
++    /// `Place` back into `self` (always `true` outside `free_all` teardown).
++    fn destroy_recycled(&self, core: &Core, item: RecycledImage, release_place: bool) {
++        let device = &core.device;
++        // SAFETY: every `RecycledImage` entered the cache only after GPU retirement in
++        // `reaper::free`, and has been removed from the cache so no texture can acquire it.
++        unsafe {
++            if let Some(view) = item.sampled {
++                device.destroy_image_view(view, None);
++            }
++            if let Some(view) = item.storage {
++                device.destroy_image_view(view, None);
++            }
++            if let Some((_, _, view)) = item.attachment {
++                device.destroy_image_view(view, None);
++            }
++            device.destroy_image(item.image, None);
++        }
++        if release_place {
++            self.release(core, item.place);
++        }
++    }
++
++    /// Reclaims cached retired `VkImage`s according to `pass`: all of them on `Pass::Quiet` or
++    /// `Pass::Short`, or those past [`memory::idle_due`] on `Pass::At(now)`. Returns whether at
++    /// least one image was destroyed and the earliest next wake time of any kept entry.
++    pub(crate) fn reclaim_recycled(&self, core: &Core, pass: memory::Pass) -> (bool, memory::Wake) {
++        let mut gone = Vec::new();
++        let mut wake = memory::Wake::default();
++        {
++            let mut state = lock(&self.state);
++            match pass {
++                memory::Pass::Quiet | memory::Pass::Short => {
++                    state.recycled_bytes = 0;
++                    gone.extend(state.recycled.drain(..).map(|e| e.item));
++                }
++                memory::Pass::At(now) => {
++                    let prev = std::mem::take(&mut state.recycled);
++                    let mut kept = Vec::with_capacity(prev.len());
++                    for entry in prev {
++                        match memory::idle_due(entry.since, now) {
++                            memory::Due::Now => {
++                                state.recycled_bytes =
++                                    state.recycled_bytes.saturating_sub(entry.item.bytes);
++                                gone.push(entry.item);
++                            }
++                            due => {
++                                wake = wake.min(memory::Wake::of(due));
++                                kept.push(entry);
++                            }
++                        }
++                    }
++                    state.recycled = kept;
++                }
++            }
++        }
++        let freed = !gone.is_empty();
++        for item in gone {
++            self.destroy_recycled(core, item, true);
++        }
++        (freed, wake)
++    }
++
+     /// A place of `len` bytes at a multiple of `align`, a power of two, and its backing
+     /// `(VkDeviceMemory, base)`: in a block of the block length, or, where `len` is longer, alone
+     /// in the block taken for it. Where no block has room, a block is taken from the pool (when
+@@ -416,16 +601,17 @@ impl Places {
+         }
+     }
+ 
+-    /// Frees any cached idle image-only blocks immediately (called during OOM reclamation).
+-    /// Returns whether at least one block was freed.
++    /// Frees any cached retired `VkImage`s and idle image-only blocks immediately (called during
++    /// OOM reclamation). Returns whether at least one image or block was freed.
+     pub(crate) fn drop_idle(&self, core: &Core) -> bool {
++        let (freed_recycled, _) = self.reclaim_recycled(core, memory::Pass::Short);
+         let idle: Vec<ImageBlock> = {
+             let mut state = lock(&self.state);
+             state.idle_bytes = 0;
+             std::mem::take(&mut state.idle)
+         };
+         if idle.is_empty() {
+-            return false;
++            return freed_recycled;
+         }
+         for block in idle {
+             core.counters.fall_by(Gauge::PrivateIdleBytes, block.len);
+@@ -436,16 +622,23 @@ impl Places {
+         true
+     }
+ 
+-    /// Frees every remaining image-only placement block (live or idle) during device teardown.
++    /// Destroys every cached retired `VkImage` and frees every remaining image-only placement
++    /// block (live or idle) during device teardown.
+     pub(crate) fn free_all(&self, core: &Core) {
+-        let (blocks, idle) = {
++        let (recycled, blocks, idle) = {
+             let mut state = lock(&self.state);
++            state.draining = true;
++            state.recycled_bytes = 0;
+             state.idle_bytes = 0;
+             (
++                std::mem::take(&mut state.recycled),
+                 std::mem::take(&mut state.blocks),
+                 std::mem::take(&mut state.idle),
+             )
+         };
++        for entry in recycled {
++            self.destroy_recycled(core, entry.item, false);
++        }
+         for block in blocks {
+             if let PlaceBacking::Image(image_block) = block.backing {
+                 // SAFETY: device teardown already waited idle and drained all command buffers.
+@@ -630,4 +823,72 @@ mod image_idle_tests {
+             None
+         );
+     }
++
++    fn sample_recycle_key(width: u32, height: u32, format: i32) -> ImageRecycleKey {
++        ImageRecycleKey {
++            flags: 0,
++            image_type: vk::ImageType::TYPE_2D.as_raw(),
++            format,
++            view_format: format,
++            extent: [width, height, 1],
++            mip_levels: 1,
++            array_layers: 1,
++            samples: vk::SampleCountFlags::TYPE_1.as_raw(),
++            tiling: vk::ImageTiling::OPTIMAL.as_raw(),
++            usage: (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT).as_raw(),
++            view_type: vk::ImageViewType::TYPE_2D.as_raw(),
++            sampled: Some(([0, 0, 0, 0], vk::ImageAspectFlags::COLOR.as_raw())),
++            storage: false,
++            own_views: None,
++            view_formats_len: 0,
++            view_formats: [0; MAX_RECYCLE_VIEW_FORMATS],
++        }
++    }
++
++    #[test]
++    fn recycle_budget_and_take_lifo_order() {
++        assert_eq!(recycle_budget(0), 64 << 20);
++        assert_eq!(recycle_budget(16 << 30), RECYCLED_BYTES_MAX);
++        assert_eq!(recycle_budget(4 << 30), 64 << 20);
++        assert_eq!(recycle_budget(512 << 20), RECYCLED_BYTES_MIN);
++
++        let places = Places::new();
++        let k1 = sample_recycle_key(256, 360, vk::Format::R16G16B16A16_SFLOAT.as_raw());
++        let k2 = sample_recycle_key(256, 360, vk::Format::B8G8R8A8_UNORM.as_raw());
++        assert_ne!(k1, k2);
++        {
++            let mut state = lock(&places.state);
++            let stamp = memory::Stamp { at: 0, events: 0 };
++            for (img_id, key) in [(10u64, k1), (20u64, k2), (30u64, k1)] {
++                let item = RecycledImage {
++                    image: vk::Handle::from_raw(img_id),
++                    place: Place {
++                        block: BlockId(1),
++                        offset: img_id * 4096,
++                        len: 4096,
++                    },
++                    bytes: 4096,
++                    made_usage: vk::ImageUsageFlags::SAMPLED,
++                    sampled: None,
++                    storage: None,
++                    attachment: None,
++                };
++                state.recycled_bytes += item.bytes;
++                state.recycled.push(RecycledEntry {
++                    key,
++                    item,
++                    since: stamp,
++                });
++            }
++        }
++        // LIFO hit for k1 picks image 30 first, then 10, leaving k2 untouched.
++        let hit1 = places.take_recycled(&k1).expect("first k1 hit");
++        assert_eq!(vk::Handle::as_raw(hit1.image), 30);
++        let hit2 = places.take_recycled(&k1).expect("second k1 hit");
++        assert_eq!(vk::Handle::as_raw(hit2.image), 10);
++        assert!(places.take_recycled(&k1).is_none());
++        let hit3 = places.take_recycled(&k2).expect("k2 hit");
++        assert_eq!(vk::Handle::as_raw(hit3.image), 20);
++        assert_eq!(lock(&places.state).recycled_bytes, 0);
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 369d2e077c8597249b4e8f3f260123d0a8ca44cf..cf451a31da899d6955be976053711006f77017af 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -82,6 +82,12 @@ pub(crate) enum Free {
+         /// `Block::drop` / `free_own` cannot free cached sibling memory or run the host
+         /// deallocator prematurely.
+         hold: Option<Arc<crate::memory::Block>>,
++        /// Present for `Bind::Pooled` `Backing::Placed` images eligible for `Places` recycling.
++        recycle: Option<Box<crate::places::ImageRecycleKey>>,
++        /// Cached base attachment `VkImageView` carried alongside a recyclable image.
++        attachment: Option<crate::places::RecycledAttachment>,
++        bytes: u64,
++        made_usage: vk::ImageUsageFlags,
+     },
+     /// A dropped texture view's image views; the textures gauge falls with them.
+     Views([Option<vk::ImageView>; 3]),
+@@ -96,7 +102,9 @@ pub(crate) enum Free {
+     Shadow {
+         image: vk::Image,
+         backing: Backing,
++        recycle: Option<Box<crate::places::ImageRecycleKey>>,
+         bytes: u64,
++        made_usage: vk::ImageUsageFlags,
+     },
+     /// A dropped texture's view of its image's shadow.
+     ShadowView(vk::ImageView),
+@@ -303,13 +311,40 @@ pub(crate) fn free(core: &Core, object: Free) {
+             image,
+             backing,
+             hold,
++            recycle,
++            attachment,
++            bytes,
++            made_usage,
+         } => {
++            if hold.is_none() {
++                if let (Some(key), Backing::Placed(place)) = (recycle, backing) {
++                    if core.places.put_recycled(
++                        core,
++                        *key,
++                        crate::places::RecycledImage {
++                            image,
++                            place,
++                            bytes,
++                            made_usage,
++                            sampled: views[0],
++                            storage: views[1],
++                            attachment,
++                        },
++                    ) {
++                        core.counters.fall(Gauge::Textures);
++                        return;
++                    }
++                }
++            }
+             // SAFETY: no pending work uses them: every command buffer and upload that used the
+             // texture held it until it retired, and its elements of set 1 are null.
+             unsafe {
+                 for view in views.into_iter().flatten() {
+                     device.destroy_image_view(view, None);
+                 }
++                if let Some((_, _, view)) = attachment {
++                    device.destroy_image_view(view, None);
++                }
+                 // A drawable's image is the consumer's swapchain's, which destroys it.
+                 if !matches!(backing, Backing::Drawable) {
+                     device.destroy_image(image, None);
+@@ -344,8 +379,29 @@ pub(crate) fn free(core: &Core, object: Free) {
+         Free::Shadow {
+             image,
+             backing,
++            recycle,
+             bytes,
++            made_usage,
+         } => {
++            if let (Some(key), Backing::Placed(place)) = (recycle, backing) {
++                if core.places.put_recycled(
++                    core,
++                    *key,
++                    crate::places::RecycledImage {
++                        image,
++                        place,
++                        bytes,
++                        made_usage,
++                        sampled: None,
++                        storage: None,
++                        attachment: None,
++                    },
++                ) {
++                    core.counters.fall(Gauge::Shadows);
++                    core.counters.fall_by(Gauge::ShadowBytes, bytes);
++                    return;
++                }
++            }
+             // SAFETY: no pending work uses it: every command buffer and upload that used it held
+             // its image until it retired, and every view of it went before it (each texture's
+             // goes before the image its texture holds).
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e42797a7b752 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -537,6 +537,9 @@ pub(crate) struct AttachmentView {
+     /// A view of the image's second plane ([`TextureObject::plane_attachment`]).
+     plane: bool,
+     view: vk::ImageView,
++    /// Present for base `(level=0, layer=0, layers=1, TYPE_2D)` views eligible for recycling
++    /// alongside a pooled `Image`.
++    recycle_key: Option<(vk::Format, Option<u32>)>,
+ }
+ 
+ impl crate::kept::Handle for Arc<AttachmentView> {
+@@ -840,6 +843,10 @@ pub(crate) struct Image {
+     /// place (`crate::over`): the counters count its copies until it goes
+     /// ([`Counters::copied_over_made`](crate::counters::Counters::copied_over_made)).
+     copied_over: bool,
++    /// Present for `Bind::Pooled` `Backing::Placed` images eligible for `Places` recycling on drop.
++    recycle: Option<Box<crate::places::ImageRecycleKey>>,
++    /// Cached base attachment `VkImageView` recycled across transient `Bind::Pooled` textures.
++    attachment: Mutex<Option<crate::places::RecycledAttachment>>,
+     /// What holds the memory the image lies in, where it is not the image's own, while anything
+     /// holds the image.
+     _under: Option<Under>,
+@@ -1442,8 +1449,8 @@ impl Image {
+         let (d, shape, plan) = &shadowing.made;
+         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
+         // its image format query for the shape (`plan`).
+-        let (image, backing, bytes, made_usage, _, _) =
+-            unsafe { make(core, d, shape, plan, Bind::Pooled) }
++        let ((image, backing, bytes, made_usage, _, _), recycle, _) =
++            unsafe { make_recycled(core, d, shape, plan, Bind::Pooled) }
+                 .map_err(|unmade| unmade.error(d))?;
+         core.counters.rise(Gauge::Shadows);
+         core.counters.rise_by(Gauge::ShadowBytes, bytes);
+@@ -1474,6 +1481,8 @@ impl Image {
+             drawable: None,
+             plane: None,
+             copied_over: false,
++            recycle: recycle.map(Box::new),
++            attachment: Mutex::new(None),
+             _under: None,
+         });
+         core.work.home(core, &made)?;
+@@ -1505,13 +1514,21 @@ impl Drop for Image {
+             true => Free::Shadow {
+                 image: self.image,
+                 backing: self.backing,
++                recycle: self.recycle.take(),
+                 bytes: self.bytes,
++                made_usage: self.made_usage,
+             },
+             false => Free::Texture {
+                 views: [self.sampled, self.storage],
+                 image: self.image,
+                 backing: self.backing,
+                 hold,
++                recycle: self.recycle.take(),
++                attachment: (self.attachment.get_mut())
++                    .unwrap_or_else(std::sync::PoisonError::into_inner)
++                    .take(),
++                bytes: self.bytes,
++                made_usage: self.made_usage,
+             },
+         };
+         self.core.pool.release_marked(&self.core, free, released);
+@@ -1570,12 +1587,33 @@ impl Drop for TextureInner {
+             count.fetch_sub(1, Ordering::Relaxed);
+         }
+         let core = &self.core;
++        let recycle_img = self
++            .view
++            .is_none()
++            .then(|| self.image_of().filter(|i| i.recycle.is_some()).cloned())
++            .flatten();
+         let attachments =
+             (self.attachments.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
+         if !attachments.views.is_empty() {
+-            let views = attachments.views.drain(..).map(|(a, _)| a.view).collect();
+-            core.reaper.give(Job::Free(Free::AttachmentViews(views)));
++            let mut freed = Vec::with_capacity(attachments.views.len());
++            for (a, _) in attachments.views.drain(..) {
++                if let (Some(img), Some((fmt, usage))) = (&recycle_img, a.recycle_key) {
++                    if Arc::strong_count(&a) == 1 {
++                        let mut slot = lock(&img.attachment);
++                        if slot.is_none() {
++                            *slot = Some((fmt, usage, a.view));
++                            core.counters.fall(Gauge::AttachmentViews);
++                            continue;
++                        }
++                    }
++                }
++                freed.push(a.view);
++            }
++            if !freed.is_empty() {
++                core.reaper.give(Job::Free(Free::AttachmentViews(freed)));
++            }
+         }
++        drop(recycle_img);
+         if self.view.is_none() && self.emulation == FormatEmulation::ChromaPairs {
+             core.counters.fall(Gauge::ChromaTextures);
+         }
+@@ -2261,6 +2299,8 @@ impl Device {
+             }),
+             plane: None,
+             copied_over: false,
++            recycle: None,
++            attachment: Mutex::new(None),
+             _under: None,
+         });
+         // The texture's elements of set 1, written as it takes its index; a refusal frees the
+@@ -2551,7 +2591,7 @@ impl Device {
+             // SAFETY: the device is live, and `plan` was checked against its image format query
+             // (a retry's without the usages its query was asked with first); a heap's or a
+             // buffer's block is the device's, and the texture holds it.
+-            unsafe { make(core, &d, &shape, plan, bind) }
++            unsafe { make_recycled(core, &d, &shape, plan, bind) }
+         });
+         // Where the device's linear image does not take the texture's layout, an image of its own
+         // that the submissions copy the bytes into and back, or, asked in place alone, none.
+@@ -2564,9 +2604,9 @@ impl Device {
+             block = None;
+             acquired = None;
+             // SAFETY: as above.
+-            made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
++            made = unsafe { make_recycled(core, &d, &shape, &plan, Bind::Pooled) };
+         }
+-        let (image, backing, bytes, made_usage, sampled, storage) =
++        let ((image, backing, bytes, made_usage, sampled, storage), recycle_key, recycled_attachment) =
+             made.map_err(|unmade| unmade.error(&d))?;
+         // The import's range the image's memory is: its bytes from its place.
+         let imported = acquired.map(|(buffer, offset)| Imported {
+@@ -2688,6 +2728,10 @@ impl Device {
+             plane,
+             copied_over: (named.as_ref())
+                 .is_some_and(|named| matches!(named.form, Form::Copied(_))),
++            recycle: recycle_key
++                .filter(|_| matches!(backing, Backing::Placed(_)))
++                .map(Box::new),
++            attachment: Mutex::new(recycled_attachment),
+             _under: block,
+         });
+         if image.copied_over {
+@@ -5167,7 +5211,31 @@ unsafe fn make(
+ ) -> Result<Objects, Unmade> {
+     let mut made = Made::default();
+     // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-    let objects = unsafe { made.make(core, d, shape, plan, bind) };
++    let objects = unsafe { made.make(core, d, shape, plan, bind, false) };
++    if objects.is_err() {
++        // SAFETY: nothing else holds what was made: no descriptor and no command names it.
++        unsafe { made.destroy(core) };
++    }
++    objects.map(|(objects, _, _)| objects)
++}
++
++unsafe fn make_recycled(
++    core: &Core,
++    d: &TextureDescriptor,
++    shape: &Shape,
++    plan: &Plan,
++    bind: Bind<'_>,
++) -> Result<
++    (
++        Objects,
++        Option<crate::places::ImageRecycleKey>,
++        Option<crate::places::RecycledAttachment>,
++    ),
++    Unmade,
++> {
++    let mut made = Made::default();
++    // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
++    let objects = unsafe { made.make(core, d, shape, plan, bind, true) };
+     if objects.is_err() {
+         // SAFETY: nothing else holds what was made: no descriptor and no command names it.
+         unsafe { made.destroy(core) };
+@@ -5258,6 +5326,8 @@ fn second_plane(
+         drawable: None,
+         plane: None,
+         copied_over: false,
++        recycle: None,
++        attachment: Mutex::new(None),
+         _under: None,
+     });
+     Ok(plane)
+@@ -6494,7 +6564,15 @@ impl Made {
+         shape: &Shape,
+         plan: &Plan,
+         bind: Bind<'_>,
+-    ) -> Result<Objects, Unmade> {
++        try_recycle: bool,
++    ) -> Result<
++        (
++            Objects,
++            Option<crate::places::ImageRecycleKey>,
++            Option<crate::places::RecycledAttachment>,
++        ),
++        Unmade,
++    > {
+         let device = &core.device;
+         let mut list = plan.format_list();
+         let mut info = image_info(d, shape, plan, &mut list);
+@@ -6528,6 +6606,55 @@ impl Made {
+                 info.usage = try_usage;
+             }
+         }
++        let recycle_key = if try_recycle
++            && matches!(bind, Bind::Pooled)
++            && plan.view_formats.len() <= crate::places::MAX_RECYCLE_VIEW_FORMATS
++        {
++            let mut vf = [0i32; crate::places::MAX_RECYCLE_VIEW_FORMATS];
++            for (slot, fmt) in vf.iter_mut().zip(&plan.view_formats) {
++                *slot = fmt.as_raw();
++            }
++            let key = crate::places::ImageRecycleKey {
++                flags: info.flags.as_raw(),
++                image_type: info.image_type.as_raw(),
++                format: info.format.as_raw(),
++                view_format: plan.format.as_raw(),
++                extent: [info.extent.width, info.extent.height, info.extent.depth],
++                mip_levels: info.mip_levels,
++                array_layers: info.array_layers,
++                samples: info.samples.as_raw(),
++                tiling: info.tiling.as_raw(),
++                usage: info.usage.as_raw(),
++                view_type: shape.view_type.as_raw(),
++                sampled: plan.sampled.map(|(c, aspect)| {
++                    (
++                        [c.r.as_raw(), c.g.as_raw(), c.b.as_raw(), c.a.as_raw()],
++                        aspect.as_raw(),
++                    )
++                }),
++                storage: plan.storage,
++                own_views: plan.own_views(info.usage).map(|u| u.as_raw()),
++                view_formats_len: plan.view_formats.len() as u8,
++                view_formats: vf,
++            };
++            if let Some(hit) = core.places.take_recycled(&key) {
++                return Ok((
++                    (
++                        hit.image,
++                        Backing::Placed(hit.place),
++                        hit.bytes,
++                        hit.made_usage,
++                        hit.sampled,
++                        hit.storage,
++                    ),
++                    Some(key),
++                    hit.attachment,
++                ));
++            }
++            Some(key)
++        } else {
++            None
++        };
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
+         let planes = explicit_planes(bind);
+         let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
+@@ -6714,7 +6841,11 @@ impl Made {
+         // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
+         let usage = info.usage;
+         let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
+-        Ok((image, backing, requirements.size, usage, sampled, storage))
++        Ok((
++            (image, backing, requirements.size, usage, sampled, storage),
++            recycle_key.filter(|_| matches!(backing, Backing::Placed(_))),
++            None,
++        ))
+     }
+ 
+     /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
+@@ -9318,23 +9449,38 @@ pub(crate) trait TextureObject {
+                     1 => vk::ImageViewType::TYPE_2D,
+                     _ => vk::ImageViewType::TYPE_2D_ARRAY,
+                 };
++                let recycle_key = (level_in_image == 0 && first == 0 && layers == 1)
++                    .then(|| (format, usage.map(|u| u.as_raw())));
++                let cached = recycle_key.and_then(|(fmt, u)| {
++                    let mut slot = lock(&image.attachment);
++                    match *slot {
++                        Some((c_fmt, c_u, c_view)) if c_fmt == fmt && c_u == u => {
++                            *slot = None;
++                            Some(c_view)
++                        }
++                        _ => None,
++                    }
++                });
+                 // SAFETY: the image is bound, of the texture's format or mutable with it listed,
+                 // and lists the word's format where the view is of it, holds the level and layers
+                 // (the texture's own, which lie in its image), or the level's depth planes (which
+                 // lie in its depth, the check above), of a 3D image of the attachment usage, which
+                 // its plan made 2D-array-compatible (`Plan::flags`), and has the attachment usage
+                 // its render target usage or its resolves gave it (the caller's check).
+-                let view = unsafe {
+-                    image_view(
+-                        core,
+-                        image.image,
+-                        kind,
+-                        format,
+-                        vk::ComponentMapping::default(),
+-                        range,
+-                        usage,
+-                    )
+-                }?;
++                let view = match cached {
++                    Some(view) => view,
++                    None => unsafe {
++                        image_view(
++                            core,
++                            image.image,
++                            kind,
++                            format,
++                            vk::ComponentMapping::default(),
++                            range,
++                            usage,
++                        )
++                    }?,
++                };
+                 core.counters.rise(Gauge::AttachmentViews);
+                 let held = Arc::new(AttachmentView {
+                     level: level_in_image,
+@@ -9342,6 +9488,7 @@ pub(crate) trait TextureObject {
+                     layers,
+                     plane: false,
+                     view,
++                    recycle_key,
+                 });
+                 kept.views.push((Arc::clone(&held), take));
+                 held
+@@ -9429,6 +9576,7 @@ pub(crate) trait TextureObject {
+                     layers,
+                     plane: true,
+                     view,
++                    recycle_key: None,
+                 });
+                 kept.views.push((Arc::clone(&held), take));
+                 held
+@@ -11480,6 +11628,8 @@ impl Device {
+             drawable: None,
+             plane: None,
+             copied_over: false,
++            recycle: None,
++            attachment: Mutex::new(None),
+             _under: Some(Under::Surface {
+                 _block: made.block,
+                 d3d11: general,

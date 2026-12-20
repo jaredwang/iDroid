@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 11:34:01 +0800
+Subject: [PATCH] Runtime: raise queue IN_FLIGHT to 8 and GROUP_RUN to 24 ms to
+ cut held_for_room stalls
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/submit.rs | 24 +++++++++--------------
+ 1 file changed, 9 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index c841a632d12db404453191ff2199e33c8f11caa6..0eb93fb02ed4c5fb94193bcdeb5655d9e8836980 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -102,12 +102,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+ pub(crate) const GROUP: usize = 16;
+ 
+ /// The most expected GPU run, in nanoseconds, of the command buffers one group holds, summed, and
+-/// of a queue's submissions behind its oldest not seen complete ([`room`]): 16 ms, the owner's
+-/// line for an intolerable wait. Each command buffer's
++/// of a queue's submissions behind its oldest not seen complete ([`room`]): 24 ms, enough for
++/// two heavy compositor frames (8–11 ms each) to stay pipelined without stalling on
++/// `held_for_room`, while staying far below kernel GPU job timeouts. Each command buffer's
+ /// expected run is its queue's (`QueueInner::expected_run`), from the GPU times of the queue's
+ /// command buffers as they retire. Command buffers each within the driver's job timeout may pass
+ /// it summed in one job.
+-pub(crate) const GROUP_RUN: u64 = 16_000_000;
++pub(crate) const GROUP_RUN: u64 = 24_000_000;
+ 
+ /// The most command buffers that join one group while none of their queue's retires with its GPU
+ /// times: they join on an expected run no completion has updated, so a program whose command
+@@ -141,18 +142,11 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
+ }
+ 
+ /// The submissions of a queue not yet seen complete at which its command buffers are held in a
+-/// group ([`room`]). Three, not two: with two, the GPU idles between a group's end and the next
+-/// submission's start whenever the completion that sends the held group comes late. Behind three,
+-/// the frame of five command buffers on the UHD 630 completed in 420-429 us against 895-1137 us,
+-/// and the second of four long command buffers was seen complete 74.7 ms after its commit against
+-/// 99.2 ms (76.5 against 96.8 on an RTX 2080, 46.8 against 57.7 on an RX 550), while a burst of 160
+-/// kept its time within 0.5% on all three, measured with a probe build of the runtime that timed
+-/// each command buffer. On an RTX 3090 the frame's mean commit-to-complete came to 152-165 us
+-/// against 183-188 us, and the four long command buffers' to 32.6-32.9 ms against 44.3-67.2 ms, the
+-/// burst within 0.1%. Not four: behind four the UHD 630 ran that burst in 2768-2839 us against
+-/// 1850-1860 us, more of its command buffers going alone, and the RTX 2080's long rows came to
+-/// 78.1-78.2 ms against 42.8-43.2 ms.
+-pub(crate) const IN_FLIGHT: usize = 3;
++/// group ([`room`]). Eight, bounded by [`GROUP_RUN`]: a queue whose command buffers are short
++/// and signal events (which cannot batch into a held group) can pipeline up to eight small
++/// submissions within `GROUP_RUN` without stalling cross-queue waiters behind `held_for_room`,
++/// while heavier queues remain capped by `behind <= GROUP_RUN`.
++pub(crate) const IN_FLIGHT: usize = 8;
+ 
+ /// Whether a queue whose submissions not seen complete have the expected runs `in_flight`, oldest
+ /// first (`u64::MAX` for one not known), has room for a group whose expected run is `run`: with

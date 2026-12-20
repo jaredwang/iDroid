@@ -1,0 +1,635 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 11:52:58 +0800
+Subject: [PATCH] Bundle: track viewport-bounded and disjoint multi-rect dirty
+ regions for rotated stores
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 104 ++++++++--
+ guest/bundle/src/RgfxRotatedSurface.h  |  20 +-
+ guest/bundle/src/RgfxRotatedSurface.mm | 264 +++++++++++++++++++------
+ guest/bundle/tests/shell_tests.mm      |  54 +++++
+ 4 files changed, 359 insertions(+), 83 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 85486dbc44e19c0a09c390813109fea0dfee2f85..9199b941dad00758829f0d6c25db3b14463014c6 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -77,6 +77,7 @@
+ #include <Block.h>
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cstring>
+ #include <deque>
+ #include <mach/mach_time.h>
+@@ -4537,9 +4538,14 @@ @implementation RgfxRenderCommandEncoder {
+ 	// resolve and store each was given, and which resolves are y-inverted, by index.
+ 	MTLRenderPassDescriptor *_lateResolves;
+ 	uint8_t _lateYInvert;
+-	// Scissor tracking for dirty-rect rotated stores (RgfxRotatedSurface.h).
++	// Scissor and viewport tracking for dirty-rect rotated stores (RgfxRotatedSurface.h).
+ 	bool _rgfxScissorSet;
+-	RgfxRotatedDirty _rgfxScissorCurrent;
++	bool _rgfxScissorAny;
++	RgfxDirtyRect _rgfxScissorCurrent;
++	bool _rgfxViewportSet;
++	bool _rgfxViewportFull;
++	bool _rgfxViewportAny;
++	RgfxDirtyRect _rgfxViewportCurrent;
+ 	RgfxRotatedDirty _rgfxRotatedDirty;
+ 	// Lazy splice-before-pass state for deferred rotated stores pending when this pass opened.
+ 	bool _rgfxRotatedSpliceActive;
+@@ -4587,21 +4593,31 @@ - (void)rgfxNoteDrawWrites
+ 	_objectSurfaces.noteWrites(_enc, _air.object);
+ 	_meshSurfaces.noteWrites(_enc, _air.mesh);
+ 	if (_rgfxRotatedStores != nil && !_rgfxRotatedDirty.full) {
+-		if (!_rgfxScissorSet) {
++		const bool haveViewport = _rgfxViewportSet && !_rgfxViewportFull;
++		if (!_rgfxScissorSet && !haveViewport) {
+ 			_rgfxRotatedDirty.full = true;
+-		} else if (_rgfxScissorCurrent.any) {
+-			if (!_rgfxRotatedDirty.any) {
+-				_rgfxRotatedDirty.any = true;
+-				_rgfxRotatedDirty.x0 = _rgfxScissorCurrent.x0;
+-				_rgfxRotatedDirty.y0 = _rgfxScissorCurrent.y0;
+-				_rgfxRotatedDirty.x1 = _rgfxScissorCurrent.x1;
+-				_rgfxRotatedDirty.y1 = _rgfxScissorCurrent.y1;
++		} else {
++			bool any = true;
++			RgfxDirtyRect eff = {};
++			if (_rgfxScissorSet && haveViewport) {
++				if (!_rgfxScissorAny || !_rgfxViewportAny) {
++					any = false;
++				} else {
++					eff.x0 = std::max(_rgfxScissorCurrent.x0, _rgfxViewportCurrent.x0);
++					eff.y0 = std::max(_rgfxScissorCurrent.y0, _rgfxViewportCurrent.y0);
++					eff.x1 = std::min(_rgfxScissorCurrent.x1, _rgfxViewportCurrent.x1);
++					eff.y1 = std::min(_rgfxScissorCurrent.y1, _rgfxViewportCurrent.y1);
++					any = (eff.x1 > eff.x0 && eff.y1 > eff.y0);
++				}
++			} else if (_rgfxScissorSet) {
++				any = _rgfxScissorAny;
++				eff = _rgfxScissorCurrent;
+ 			} else {
+-				_rgfxRotatedDirty.x0 = std::min(_rgfxRotatedDirty.x0, _rgfxScissorCurrent.x0);
+-				_rgfxRotatedDirty.y0 = std::min(_rgfxRotatedDirty.y0, _rgfxScissorCurrent.y0);
+-				_rgfxRotatedDirty.x1 = std::max(_rgfxRotatedDirty.x1, _rgfxScissorCurrent.x1);
+-				_rgfxRotatedDirty.y1 = std::max(_rgfxRotatedDirty.y1, _rgfxScissorCurrent.y1);
++				any = _rgfxViewportAny;
++				eff = _rgfxViewportCurrent;
+ 			}
++			if (any)
++				rgfxRotatedDirtyAdd(&_rgfxRotatedDirty, eff.x0, eff.y0, eff.x1, eff.y1);
+ 		}
+ 	}
+ }
+@@ -4877,20 +4893,73 @@ - (void)setAlphaTestReferenceValue:(float)value
+ 	_enc->renderSetAlphaTestReferenceValue(value);
+ }
+ 
++static void rgfxViewportBounds(const MTLViewport *viewports, NSUInteger count, bool *outFull,
++                               bool *outAny, RgfxDirtyRect *outRect)
++{
++	*outFull = false;
++	*outAny = false;
++	*outRect = {};
++	if (viewports == nullptr || count == 0) {
++		*outFull = true;
++		return;
++	}
++	for (NSUInteger i = 0; i < count; i++) {
++		const double ox = viewports[i].originX;
++		const double oy = viewports[i].originY;
++		const double vw = viewports[i].width;
++		const double vh = viewports[i].height;
++		if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(vw) || !std::isfinite(vh)) {
++			*outFull = true;
++			return;
++		}
++		if (vw <= 0.0 || vh <= 0.0)
++			continue;
++		const double x1d = ox + vw;
++		const double y1d = oy + vh;
++		if (!std::isfinite(x1d) || !std::isfinite(y1d)) {
++			*outFull = true;
++			return;
++		}
++		if (x1d <= 0.0 || y1d <= 0.0)
++			continue;
++		const double maxU32 = static_cast<double>(UINT32_MAX);
++		const uint32_t x0 = static_cast<uint32_t>(std::clamp(std::floor(ox), 0.0, maxU32));
++		const uint32_t y0 = static_cast<uint32_t>(std::clamp(std::floor(oy), 0.0, maxU32));
++		const uint32_t x1 = static_cast<uint32_t>(std::clamp(std::ceil(x1d), 0.0, maxU32));
++		const uint32_t y1 = static_cast<uint32_t>(std::clamp(std::ceil(y1d), 0.0, maxU32));
++		if (x1 <= x0 || y1 <= y0)
++			continue;
++		if (!*outAny) {
++			*outAny = true;
++			*outRect = RgfxDirtyRect{x0, y0, x1, y1};
++		} else {
++			outRect->x0 = std::min(outRect->x0, x0);
++			outRect->y0 = std::min(outRect->y0, y0);
++			outRect->x1 = std::max(outRect->x1, x1);
++			outRect->y1 = std::max(outRect->y1, y1);
++		}
++	}
++}
++
+ - (void)setViewport:(MTLViewport)viewport
+ {
++	_rgfxViewportSet = true;
++	rgfxViewportBounds(&viewport, 1, &_rgfxViewportFull, &_rgfxViewportAny, &_rgfxViewportCurrent);
+ 	_viewports.set(viewport);
+ 	[self rgfxApplyViewports];
+ }
+ - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
+ {
++	_rgfxViewportSet = true;
++	rgfxViewportBounds(viewports, count, &_rgfxViewportFull, &_rgfxViewportAny,
++	                   &_rgfxViewportCurrent);
+ 	_viewports.set(viewports, count);
+ 	[self rgfxApplyViewports];
+ }
+ - (void)setScissorRect:(MTLScissorRect)rect
+ {
+ 	_rgfxScissorSet = true;
+-	_rgfxScissorCurrent.any = (rect.width > 0 && rect.height > 0);
++	_rgfxScissorAny = (rect.width > 0 && rect.height > 0);
+ 	_rgfxScissorCurrent.x0 = static_cast<uint32_t>(std::min<NSUInteger>(rect.x, UINT32_MAX));
+ 	_rgfxScissorCurrent.y0 = static_cast<uint32_t>(std::min<NSUInteger>(rect.y, UINT32_MAX));
+ 	_rgfxScissorCurrent.x1 =
+@@ -4902,6 +4971,7 @@ - (void)setScissorRect:(MTLScissorRect)rect
+ - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count
+ {
+ 	_rgfxScissorSet = true;
++	_rgfxScissorAny = false;
+ 	_rgfxScissorCurrent = {};
+ 	std::vector<RgfxScissorRectElem> elems(count);
+ 	for (NSUInteger i = 0; i < count; i++) {
+@@ -4918,8 +4988,8 @@ - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)c
+ 			    std::min<uint64_t>(uint64_t(scissorRects[i].x) + scissorRects[i].width, UINT32_MAX));
+ 			const uint32_t y1 = static_cast<uint32_t>(
+ 			    std::min<uint64_t>(uint64_t(scissorRects[i].y) + scissorRects[i].height, UINT32_MAX));
+-			if (!_rgfxScissorCurrent.any) {
+-				_rgfxScissorCurrent.any = true;
++			if (!_rgfxScissorAny) {
++				_rgfxScissorAny = true;
+ 				_rgfxScissorCurrent.x0 = x0;
+ 				_rgfxScissorCurrent.y0 = y0;
+ 				_rgfxScissorCurrent.x1 = x1;
+diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
+index 38b627ae81ee475b98a7818716d40fef15f39e0e..b7614c2c15dedda77c34a2288927de543734a0e0 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.h
++++ b/guest/bundle/src/RgfxRotatedSurface.h
+@@ -28,18 +28,30 @@
+ 
+ #include <stdint.h>
+ 
+-/// Bounding box drawn into a rotated pass's drawing target (in drawn-texture pixel coordinates).
+-struct RgfxRotatedDirty {
+-	bool full = false;
+-	bool any = false;
++/// One drawn rectangle `[x0, x1) x [y0, y1)` in drawn-texture pixel coordinates.
++struct RgfxDirtyRect {
+ 	uint32_t x0 = 0;
+ 	uint32_t y0 = 0;
+ 	uint32_t x1 = 0;
+ 	uint32_t y1 = 0;
+ };
+ 
++static constexpr uint32_t kRgfxMaxDirtyRects = 4;
++
++/// Bounding rectangles drawn into a rotated pass's drawing target (in drawn-texture pixel coords).
++struct RgfxRotatedDirty {
++	bool full = false;
++	uint8_t count = 0;
++	RgfxDirtyRect rects[kRgfxMaxDirtyRects];
++};
++
+ NS_ASSUME_NONNULL_BEGIN
+ 
++/// Records `[x0, x1) x [y0, y1)` into `dirty`, coalescing contained or nearby rectangles so
++/// disjoint dirty regions stay separate up to `kRgfxMaxDirtyRects`.
++void rgfxRotatedDirtyAdd(RgfxRotatedDirty *dirty, uint32_t x0, uint32_t y0, uint32_t x1,
++                         uint32_t y1);
++
+ /// Whether any rotated IOSurface texture has been created in this process.
+ bool rgfxHasRotatedTextures();
+ 
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index 16e3ba225ddf0c8e21133218197eec6387e28b37..8d438ccb0bc72be1616973d20320cc0c9bb28af7 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -13,6 +13,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <climits>
+ #include <mutex>
+ #include <unordered_map>
+ #include <vector>
+@@ -38,15 +39,11 @@ @interface RgfxRotatedState : NSObject
+ @implementation RgfxRotatedState
+ @end
+ 
+-// A deferred rotated store pending on a command buffer (drawn coordinates `[x0, x1) x [y0, y1)`).
++// A deferred rotated store pending on a command buffer (drawn-texture dirty rectangles).
+ @interface RgfxRotatedPending : NSObject
+ @property(nonatomic, strong) RgfxTexture *root;
+ @property(nonatomic, assign) uint32_t surfaceId;
+-@property(nonatomic, assign) bool full;
+-@property(nonatomic, assign) uint32_t x0;
+-@property(nonatomic, assign) uint32_t y0;
+-@property(nonatomic, assign) uint32_t x1;
+-@property(nonatomic, assign) uint32_t y1;
++@property(nonatomic, assign) RgfxRotatedDirty dirty;
+ @end
+ 
+ @implementation RgfxRotatedPending
+@@ -342,36 +339,171 @@ static bool hasPendingRoot(NSMutableArray *pending, RgfxTexture *root)
+ 	return false;
+ }
+ 
+-static void enqueuePending(NSMutableArray *pending, RgfxTexture *root, bool full, uint32_t x0,
+-                           uint32_t y0, uint32_t x1, uint32_t y1)
++static inline uint64_t dirtyRectArea(RgfxDirtyRect r)
+ {
+-	if (!full && (x1 <= x0 || y1 <= y0))
++	return r.x1 > r.x0 && r.y1 > r.y0
++	           ? static_cast<uint64_t>(r.x1 - r.x0) * static_cast<uint64_t>(r.y1 - r.y0)
++	           : 0;
++}
++
++static inline RgfxDirtyRect dirtyRectUnion(RgfxDirtyRect a, RgfxDirtyRect b)
++{
++	return RgfxDirtyRect{
++	    std::min(a.x0, b.x0),
++	    std::min(a.y0, b.y0),
++	    std::max(a.x1, b.x1),
++	    std::max(a.y1, b.y1),
++	};
++}
++
++static inline bool dirtyRectContains(RgfxDirtyRect outer, RgfxDirtyRect inner)
++{
++	return outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 &&
++	       outer.y1 >= inner.y1;
++}
++
++// Coalesce two dirty rects when their bounding box adds at most ~362x362 wasted pixels so nearby
++// widgets merge into a single turn pass while opposite-edge regions stay separate.
++static constexpr uint64_t kDirtyMergeSlack = 131072ULL;
++
++static void coalesceDirtyRects(RgfxRotatedDirty *dirty)
++{
++	bool merged = true;
++	while (merged && dirty->count > 1) {
++		merged = false;
++		for (uint8_t i = 0; i < dirty->count && !merged; ++i) {
++			for (uint8_t j = i + 1; j < dirty->count; ++j) {
++				const RgfxDirtyRect u = dirtyRectUnion(dirty->rects[i], dirty->rects[j]);
++				const uint64_t sum =
++				    dirtyRectArea(dirty->rects[i]) + dirtyRectArea(dirty->rects[j]);
++				if (dirtyRectArea(u) <= sum + kDirtyMergeSlack) {
++					dirty->rects[i] = u;
++					for (uint8_t k = j + 1; k < dirty->count; ++k)
++						dirty->rects[k - 1] = dirty->rects[k];
++					--dirty->count;
++					merged = true;
++					break;
++				}
++			}
++		}
++	}
++}
++
++void rgfxRotatedDirtyAdd(RgfxRotatedDirty *dirty, uint32_t x0, uint32_t y0, uint32_t x1,
++                         uint32_t y1)
++{
++	if (dirty == nullptr || dirty->full || x1 <= x0 || y1 <= y0)
++		return;
++	const RgfxDirtyRect cand{x0, y0, x1, y1};
++	const uint64_t candArea = dirtyRectArea(cand);
++	for (uint8_t i = 0; i < dirty->count; ++i) {
++		if (dirtyRectContains(dirty->rects[i], cand))
++			return;
++	}
++	for (uint8_t i = 0; i < dirty->count; ++i) {
++		const RgfxDirtyRect u = dirtyRectUnion(dirty->rects[i], cand);
++		if (dirtyRectArea(u) <= dirtyRectArea(dirty->rects[i]) + candArea + kDirtyMergeSlack) {
++			dirty->rects[i] = u;
++			coalesceDirtyRects(dirty);
++			return;
++		}
++	}
++	if (dirty->count < kRgfxMaxDirtyRects) {
++		dirty->rects[dirty->count++] = cand;
+ 		return;
++	}
++	// All slots full: merge the pair among the `kRgfxMaxDirtyRects + 1` rects with least area waste.
++	RgfxDirtyRect all[kRgfxMaxDirtyRects + 1];
++	for (uint8_t i = 0; i < kRgfxMaxDirtyRects; ++i)
++		all[i] = dirty->rects[i];
++	all[kRgfxMaxDirtyRects] = cand;
++	uint8_t bestI = 0, bestJ = 1;
++	int64_t bestWaste = INT64_MAX;
++	for (uint8_t i = 0; i <= kRgfxMaxDirtyRects; ++i) {
++		for (uint8_t j = i + 1; j <= kRgfxMaxDirtyRects; ++j) {
++			const uint64_t uArea = dirtyRectArea(dirtyRectUnion(all[i], all[j]));
++			const uint64_t sum = dirtyRectArea(all[i]) + dirtyRectArea(all[j]);
++			const int64_t waste =
++			    uArea >= sum ? static_cast<int64_t>(uArea - sum)
++			                 : -static_cast<int64_t>(sum - uArea);
++			if (waste < bestWaste) {
++				bestWaste = waste;
++				bestI = i;
++				bestJ = j;
++			}
++		}
++	}
++	all[bestI] = dirtyRectUnion(all[bestI], all[bestJ]);
++	uint8_t out = 0;
++	for (uint8_t i = 0; i <= kRgfxMaxDirtyRects; ++i) {
++		if (i == bestJ)
++			continue;
++		dirty->rects[out++] = all[i];
++	}
++	dirty->count = out;
++	coalesceDirtyRects(dirty);
++}
++
++static void enqueuePending(NSMutableArray *pending, RgfxTexture *root, bool full,
++                           const RgfxRotatedDirty *dirty)
++{
++	if (!full && (dirty == nullptr || (!dirty->full && dirty->count == 0)))
++		return;
++	const bool isFull = full || (dirty != nullptr && dirty->full);
+ 	for (RgfxRotatedPending *p in pending) {
+ 		if (p.root != root)
+ 			continue;
+-		if (full) {
+-			p.full = true;
+-		} else if (!p.full) {
+-			p.x0 = std::min(p.x0, x0);
+-			p.y0 = std::min(p.y0, y0);
+-			p.x1 = std::max(p.x1, x1);
+-			p.y1 = std::max(p.y1, y1);
++		RgfxRotatedDirty merged = p.dirty;
++		if (isFull) {
++			merged.full = true;
++		} else if (!merged.full && dirty != nullptr) {
++			for (uint8_t i = 0; i < dirty->count; ++i) {
++				const RgfxDirtyRect r = dirty->rects[i];
++				rgfxRotatedDirtyAdd(&merged, r.x0, r.y0, r.x1, r.y1);
++			}
+ 		}
++		p.dirty = merged;
+ 		return;
+ 	}
+ 	RgfxRotatedPending *entry = [RgfxRotatedPending new];
+ 	entry.root = root;
+ 	IOSurfaceRef surf = root.iosurface;
+ 	entry.surfaceId = surf != nullptr ? IOSurfaceGetID(surf) : 0;
+-	entry.full = full;
+-	entry.x0 = x0;
+-	entry.y0 = y0;
+-	entry.x1 = x1;
+-	entry.y1 = y1;
++	RgfxRotatedDirty d = {};
++	if (isFull) {
++		d.full = true;
++	} else if (dirty != nullptr) {
++		for (uint8_t i = 0; i < dirty->count; ++i) {
++			const RgfxDirtyRect r = dirty->rects[i];
++			rgfxRotatedDirtyAdd(&d, r.x0, r.y0, r.x1, r.y1);
++		}
++	}
++	entry.dirty = d;
+ 	[pending addObject:entry];
+ }
+ 
++static MTLScissorRect rotateDirtyScissor(RgfxDirtyRect r, uint32_t w, uint32_t h, NSUInteger rot)
++{
++	uint32_t sx0 = r.x0, sy0 = r.y0, sx1 = r.x1, sy1 = r.y1;
++	if (rot == 1) {
++		sx0 = h - r.y1;
++		sx1 = h - r.y0;
++		sy0 = r.x0;
++		sy1 = r.x1;
++	} else if (rot == 3) {
++		sx0 = r.y0;
++		sx1 = r.y1;
++		sy0 = w - r.x1;
++		sy1 = w - r.x0;
++	} else if (rot == 2) {
++		sx0 = w - r.x1;
++		sx1 = w - r.x0;
++		sy0 = h - r.y1;
++		sy1 = h - r.y0;
++	}
++	return MTLScissorRect{sx0, sy0, sx1 - sx0, sy1 - sy0};
++}
++
+ static void flushPendingEntry(id<RgfxTurnBuffer> buffer, RgfxRotatedPending *entry)
+ {
+ 	RgfxTexture *root = entry.root;
+@@ -383,33 +515,45 @@ static void flushPendingEntry(id<RgfxTurnBuffer> buffer, RgfxRotatedPending *ent
+ 	const NSUInteger r = root.rotation;
+ 	const uint32_t sw = (r & 1) ? h : w;
+ 	const uint32_t sh = (r & 1) ? w : h;
+-	if (!entry.full) {
+-		const uint32_t tx0 = std::min(entry.x0, w);
+-		const uint32_t ty0 = std::min(entry.y0, h);
+-		const uint32_t tx1 = std::min(entry.x1, w);
+-		const uint32_t ty1 = std::min(entry.y1, h);
+-		if (tx1 <= tx0 || ty1 <= ty0)
+-			return;
+-		uint32_t sx0 = 0, sy0 = 0, sx1 = sw, sy1 = sh;
+-		if (r == 1) {
+-			sx0 = h - ty1;
+-			sx1 = h - ty0;
+-			sy0 = tx0;
+-			sy1 = tx1;
+-		} else if (r == 3) {
+-			sx0 = ty0;
+-			sx1 = ty1;
+-			sy0 = w - tx1;
+-			sy1 = w - tx0;
+-		} else if (r == 2) {
+-			sx0 = w - tx1;
+-			sx1 = w - tx0;
+-			sy0 = h - ty1;
+-			sy1 = h - ty0;
++	const RgfxRotatedDirty dirty = entry.dirty;
++	if (!dirty.full) {
++		RgfxDirtyRect clamped[kRgfxMaxDirtyRects];
++		uint8_t k = 0;
++		uint64_t sumArea = 0;
++		RgfxDirtyRect bbox{};
++		for (uint8_t i = 0; i < dirty.count; ++i) {
++			const uint32_t tx0 = std::min(dirty.rects[i].x0, w);
++			const uint32_t ty0 = std::min(dirty.rects[i].y0, h);
++			const uint32_t tx1 = std::min(dirty.rects[i].x1, w);
++			const uint32_t ty1 = std::min(dirty.rects[i].y1, h);
++			if (tx1 <= tx0 || ty1 <= ty0)
++				continue;
++			const RgfxDirtyRect c{tx0, ty0, tx1, ty1};
++			clamped[k] = c;
++			bbox = (k == 0) ? c : dirtyRectUnion(bbox, c);
++			sumArea += dirtyRectArea(c);
++			++k;
+ 		}
+-		if (sx0 > 0 || sy0 > 0 || sx1 < sw || sy1 < sh) {
+-			const MTLScissorRect scissor = {sx0, sy0, sx1 - sx0, sy1 - sy0};
+-			turn(buffer, root, false, &scissor);
++		if (k == 0)
++			return;
++		const uint64_t fullArea = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
++		const uint64_t unionArea = dirtyRectArea(bbox);
++		if (k == 1 || unionArea <= sumArea + 262144ULL) {
++			const MTLScissorRect sc = rotateDirtyScissor(bbox, w, h, r);
++			if (sc.x > 0 || sc.y > 0 || sc.x + sc.width < sw || sc.y + sc.height < sh) {
++				turn(buffer, root, false, &sc);
++				goto done;
++			}
++		} else if (sumArea * 4 < fullArea * 3) {
++			for (uint8_t i = 0; i < k; ++i) {
++				const MTLScissorRect sc = rotateDirtyScissor(clamped[i], w, h, r);
++				if (sc.x > 0 || sc.y > 0 || sc.x + sc.width < sw || sc.y + sc.height < sh)
++					turn(buffer, root, false, &sc);
++				else {
++					turn(buffer, root, false, nullptr);
++					break;
++				}
++			}
+ 			goto done;
+ 		}
+ 	}
+@@ -773,20 +917,19 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, NSMutableArray *pending,
+ 						state.drawnValid = true;
+ 						state.drawnSeed = seed;
+ 					}
+-					id<MTLTexture> drawn = root.rgfxRotatedTarget;
+ 					const bool full =
+ 					    ((startsFullMask >> i) & 1u) != 0 || dirty == nullptr || dirty->full;
+ 					if (pending != nil) {
+-						if (full) {
+-							enqueuePending(pending, root, true, 0, 0,
+-							               static_cast<uint32_t>(drawn.width),
+-							               static_cast<uint32_t>(drawn.height));
+-						} else if (dirty->any) {
+-							enqueuePending(pending, root, false, dirty->x0, dirty->y0,
+-							               dirty->x1, dirty->y1);
+-						}
+-					} else if (full || dirty->any) {
+-						turn(buffer, root, false);
++						enqueuePending(pending, root, full, dirty);
++					} else if (full || (dirty != nullptr && dirty->count > 0)) {
++						RgfxRotatedPending *immediate = [RgfxRotatedPending new];
++						immediate.root = root;
++						immediate.surfaceId = surf != nullptr ? IOSurfaceGetID(surf) : 0;
++						RgfxRotatedDirty d = dirty != nullptr ? *dirty : RgfxRotatedDirty{};
++						if (full)
++							d.full = true;
++						immediate.dirty = d;
++						flushPendingEntry(buffer, immediate);
+ 					}
+ 				} else {
+ 					// DontCare or Unknown: drawing target may have been modified/discarded
+@@ -812,11 +955,8 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, NSMutableArray *pending,
+ 					state.drawnValid = true;
+ 					state.drawnSeed = seed;
+ 				}
+-				id<MTLTexture> drawn = root.rgfxRotatedTarget;
+ 				if (pending != nil) {
+-					enqueuePending(pending, root, true, 0, 0,
+-					               static_cast<uint32_t>(drawn.width),
+-					               static_cast<uint32_t>(drawn.height));
++					enqueuePending(pending, root, true, nullptr);
+ 				} else {
+ 					turn(buffer, root, false);
+ 				}
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index c22beb9f3fa8d800d12a77c3cea80540204dfa28..299c56c15e4ad7e43e3ed942008606aa2c1e0b3d 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -41,6 +41,7 @@
+ #import "RgfxHeap.h"
+ #import "RgfxSampler.h"
+ #import "RgfxTexture.h"
++#import "RgfxRotatedSurface.h"
+ #import "RgfxArgumentEncoder.h"
+ #import "RgfxBinaryArchive.h"
+ #import "RgfxBlockCall.h"
+@@ -26316,9 +26317,61 @@ void test_separate_depth_stencil_failures()
+ 	}
+ }
+ 
++static void test_rotated_dirty_rects()
++{
++	// Empty / degenerate rects are ignored.
++	RgfxRotatedDirty d = {};
++	rgfxRotatedDirtyAdd(&d, 10, 10, 10, 20);
++	rgfxRotatedDirtyAdd(&d, 20, 10, 10, 20);
++	CHECK(!d.full && d.count == 0);
++
++	// Two opposite-edge disjoint rects (e.g. Today View left + Dock right on 2853x2007) stay
++	// separate instead of inflating to a full-screen bounding box.
++	rgfxRotatedDirtyAdd(&d, 0, 100, 600, 700);
++	rgfxRotatedDirtyAdd(&d, 2600, 1200, 2853, 1800);
++	CHECK(!d.full && d.count == 2);
++
++	// Contained rect is a no-op.
++	rgfxRotatedDirtyAdd(&d, 50, 150, 400, 500);
++	CHECK(d.count == 2);
++
++	// Nearby rect within merge slack coalesces into the left rect, keeping count == 2.
++	rgfxRotatedDirtyAdd(&d, 600, 100, 720, 700);
++	CHECK(d.count == 2);
++	CHECK(d.rects[0].x0 == 0 && d.rects[0].x1 == 720 && d.rects[0].y0 == 100 && d.rects[0].y1 == 700);
++
++	// Up to kRgfxMaxDirtyRects (4) far-apart rects stay distinct.
++	rgfxRotatedDirtyAdd(&d, 0, 1400, 400, 1900);
++	rgfxRotatedDirtyAdd(&d, 2400, 0, 2800, 400);
++	CHECK(d.count == kRgfxMaxDirtyRects);
++
++	// A 5th distinct rect merges the lowest-waste pair while preserving count <= 4 and covering all.
++	rgfxRotatedDirtyAdd(&d, 1300, 900, 1500, 1100);
++	CHECK(d.count <= kRgfxMaxDirtyRects);
++	auto covered = [&](uint32_t x, uint32_t y) {
++		for (uint8_t i = 0; i < d.count; ++i)
++			if (x >= d.rects[i].x0 && x < d.rects[i].x1 && y >= d.rects[i].y0 && y < d.rects[i].y1)
++				return true;
++		return false;
++	};
++	CHECK(covered(100, 200) && covered(2700, 1500) && covered(200, 1600) && covered(2600, 200) &&
++	      covered(1400, 1000));
++
++	// Once full, further adds leave full set.
++	d.full = true;
++	const uint8_t prev = d.count;
++	rgfxRotatedDirtyAdd(&d, 1, 2, 3, 4);
++	CHECK(d.full && d.count == prev);
++}
++
+ int main(int argc, char **argv)
+ {
+ 	g_self = argv[0];
++	if (argc == 2 && std::strcmp(argv[1], "--rotated-dirty") == 0) {
++		@autoreleasepool { test_rotated_dirty_rects(); }
++		std::printf("rotated dirty: OK (%d checks)\n", g_checks.load());
++		return 0;
++	}
+ 	if (argc == 2 && std::strcmp(argv[1], "--viewport-transform") == 0) {
+ 		@autoreleasepool { test_viewport_transform_selector(); }
+ 		std::printf("viewport transform: OK (%d checks)\n", g_checks.load());
+@@ -26589,6 +26642,7 @@ int main(int argc, char **argv)
+ 		test_block_call();
+ 		test_separate_depth_stencil_transfers();
+ 		test_separate_depth_stencil_failures();
++		test_rotated_dirty_rects();
+ 		test_log_lines_stay_off_stderr();
+ 		rgfxProtocolTests(argv[0]); // tests/protocol_tests.mm
+ 		rgfxArchiveTests();  // tests/archive_tests.mm

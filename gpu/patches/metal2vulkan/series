@@ -121,3 +121,5 @@ Runtime-track-cross-pass-shadow-cleanliness-on-heap-.patch
 Runtime-scale-image-only-placement-blocks-to-128-MiB.patch
 Runtime-raise-KernelMap-LRU-cap-from-1024-to-4096.patch
 Runtime-keep-small-and-event-announced-host-memory-t.patch
+Runtime-raise-queue-IN_FLIGHT-to-8-and-GROUP_RUN-to-.patch
+Runtime-recycle-retired-Bind-Pooled-VkImages-shadows.patch
