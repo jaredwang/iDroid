@@ -60,3 +60,7 @@ bundle-store-y-inverted-colour-attachments-bottom-up.patch
 bundle-resolve-OpenGL-ES-s-multisampled-drawables-la.patch
 bundle-retain-command-buffer-handlers-via-_Block_cop.patch
 Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
+bundle-cache-rotated-surface-backing-state-coalesce-.patch
+decode-split-staged-straight-downloads-across-row-al.patch
+rt_swapchain-drain-previous-presented-frame-before-W.patch
+bundle-defer-rotated-surface-stores-across-unrelated.patch

@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 09:22:22 +0800
+Subject: [PATCH] decode: split staged straight downloads across row-aligned
+ staging pieces
+
+Extend SurfaceCache::straight_out to partition dirty shape rows across
+up to ROUND_PIECES (2) non-overlapping TEXEL_MOST-aligned staging pieces
+via pack_apart, so shapes larger than one 16 MiB staging piece (such as
+2007x2853 RGBA8 22.9 MiB foldable inner-screen surfaces) copy directly
+from their dirty shapes into the kept staging pieces without allocating
+the deferred cache buffer or issuing an extra shape->buffer write-back
+blit.
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ .../src/graphics/decode/surface_cache.rs      | 100 ++++++++++++++----
+ .../src/graphics/decode/surface_shapes.rs     |  72 +++++++++++++
+ 2 files changed, 153 insertions(+), 19 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 411add216df893996afa998cc361a5406a6b432d..ed63c91a96db35c449c9c3f703b819fa8df920ba 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -1482,11 +1482,13 @@ impl<P: Platform> SurfaceCache<P> {
+     /// The bytes a copy of the cache out to its pages moves where it goes straight from its dirty
+     /// shapes, with none through its buffer (the module doc, "Straight downloads"): the rows of
+     /// the dirty shapes, sorted and apart, which the pages take; and the bytes of the surface the
+-    /// GPU's copies write, which a copy through pieces of `piece` bytes lays in one piece: the
+-    /// shapes' extent from 16 bytes below its first byte. `None` where the copy goes through the
+-    /// buffer: no shape is dirty, the buffer may hold a byte the pages lack beyond their writes,
+-    /// a dirty shape owes a fill or lies outside the texels, a row of one would start inside a
+-    /// texel of the piece, or the extent is longer than a piece.
++    /// GPU's copies write, which a copy through pieces of `piece` bytes splits at row boundaries
++    /// into at most [`ROUND_PIECES`] non-overlapping chunks (each up to `piece` bytes, aligned to
++    /// `TEXEL_MOST` so every row starts on a texel boundary relative to its chunk and lies whole
++    /// in one piece). `None` where the copy goes through the buffer: no shape is dirty, the buffer
++    /// may hold a byte the pages lack beyond their writes, a dirty shape owes a fill or lies
++    /// outside the texels, a row of one would start inside a texel of the piece, or the dirty rows
++    /// cannot be partitioned into at most [`ROUND_PIECES`] non-overlapping row-aligned pieces.
+     fn straight_out(&self, piece: u64) -> Option<StraightOut> {
+         // The largest texel's bytes: a piece's bytes from a multiple of it keep every shape's
+         // rows whole texels from the piece's first byte.
+@@ -1538,24 +1540,55 @@ impl<P: Platform> SurfaceCache<P> {
+             });
+         }
+         let extent = extent?;
+-        rows.sort_by_key(|r| r.start);
++        rows.sort_by_key(|r| (r.start, r.end));
+         let mut cpu: Vec<Range<u64>> = Vec::with_capacity(rows.len());
++        let mut groups: Vec<Range<u64>> = Vec::with_capacity(rows.len());
+         for row in rows {
+             match cpu.last_mut() {
+                 Some(last) if row.start <= last.end => last.end = last.end.max(row.end),
+-                _ => cpu.push(row),
++                _ => cpu.push(row.clone()),
++            }
++            // Merge only strictly overlapping rows into indivisible groups; touching rows can
++            // still split cleanly onto the next staging piece.
++            match groups.last_mut() {
++                Some(last) if row.start < last.end => last.end = last.end.max(row.end),
++                _ => groups.push(row),
+             }
+         }
+         let gpu = match copied {
+             true => {
+-                let start = extent.start - extent.start % TEXEL_MOST;
+-                let gpu = start..extent.end.min(self.length);
+-                if gpu.end - gpu.start > piece {
++                let mut chunks: Vec<Range<u64>> = Vec::new();
++                let mut cur: Option<Range<u64>> = None;
++                for group in groups {
++                    let end = group.end.min(self.length);
++                    if let Some(c) = cur.as_mut() {
++                        if end - c.start <= piece {
++                            c.end = c.end.max(end);
++                            continue;
++                        }
++                        chunks.push(c.clone());
++                        if chunks.len() >= ROUND_PIECES {
++                            return None;
++                        }
++                    }
++                    let start = group.start - group.start % TEXEL_MOST;
++                    if chunks.last().is_some_and(|prev| start < prev.end) {
++                        return None;
++                    }
++                    if end - start > piece {
++                        return None;
++                    }
++                    cur = Some(start..end);
++                }
++                if let Some(c) = cur {
++                    chunks.push(c);
++                }
++                if chunks.is_empty() {
+                     return None;
+                 }
+-                gpu
++                chunks
+             }
+-            false => extent,
++            false => vec![extent],
+         };
+         Some(StraightOut { cpu, gpu })
+     }
+@@ -1565,8 +1598,9 @@ impl<P: Platform> SurfaceCache<P> {
+ struct StraightOut {
+     /// The dirty shapes' rows, sorted and apart: what the pages take.
+     cpu: Vec<Range<u64>>,
+-    /// The surface's bytes the GPU's copies lie in: through pieces, those one piece holds.
+-    gpu: Range<u64>,
++    /// The surface's bytes the GPU's copies write: one range for a view, or up to
++    /// [`ROUND_PIECES`] row-aligned chunks for staged pieces.
++    gpu: Vec<Range<u64>>,
+ }
+ 
+ /// A copy of a cache into its pages on the transfer queue ([`SurfaceCaches::write_back`]): the
+@@ -13545,6 +13579,29 @@ fn pack(ranges: impl IntoIterator<Item = Range<u64>>, piece: u64) -> Packed {
+     Packed { lens, places }
+ }
+ 
++/// Lays `ranges`, each at most `piece` bytes long, one to a piece from offset 0 so no range is
++/// split across a piece boundary (used by multi-piece straight downloads whose chunks are aligned
++/// to shape rows).
++fn pack_apart(ranges: &[Range<u64>], piece: u64) -> Packed {
++    let mut places = Vec::with_capacity(ranges.len());
++    let mut lens = Vec::with_capacity(ranges.len());
++    for (of, range) in ranges.iter().enumerate() {
++        if range.start >= range.end {
++            continue;
++        }
++        let index = lens.len();
++        let bytes = range.end - range.start;
++        places.push(Place {
++            bytes: range.clone(),
++            piece: index,
++            at: 0,
++            of,
++        });
++        lens.push(bytes.next_multiple_of(PIECE_GRANULE).min(piece));
++    }
++    Packed { lens, places }
++}
++
+ /// Of `spans`, ascending and apart, the parts that lie in each of `places`, in their order, as
+ /// [`pack`] made them: each with the place's piece and the offset there of its first byte, and
+ /// the index in `spans` of the span it is of.
+@@ -14686,7 +14743,7 @@ fn copy_on<P: Platform>(
+         // ([`SurfaceCache::past_in_place`]).
+         let out = match (&cache.pages, way) {
+             (Some(CachePages::Copied(_)), Way::Out) => match straight {
+-                Some(_) => (cache.straight_out(spares.piece)).map(|o| (o.cpu, Some(vec![o.gpu]))),
++                Some(_) => (cache.straight_out(spares.piece)).map(|o| (o.cpu, Some(o.gpu))),
+                 None => Some(cache.out_bytes(counts, timed)),
+             },
+             _ => None,
+@@ -14698,15 +14755,20 @@ fn copy_on<P: Platform>(
+         moved |= nothing;
+         // The bytes the copy moves, laid back to back in pieces of at most rt's unit ([`pack`]):
+         // a fill's, all of the surface's; a copy out's the record narrows, the record's alone,
+-        // else all of them. Each piece is one reserved for the block or an idle kept one, else
+-        // one made, unzeroed: what its CPU copy reads of it, its GPU copy writes first, and the
+-        // other way round.
++        // else all of them. A straight download lays each row-aligned chunk in its own piece so
++        // no row crosses a piece boundary ([`pack_apart`]). Each piece is one reserved for the
++        // block or an idle kept one, else one made, unzeroed: what its CPU copy reads of it, its
++        // GPU copy writes first, and the other way round.
+         let first = !cache.staged;
+         let packed = match (&cache.pages, way, &cache.carried) {
+             // A straight download whose shapes no longer go straight copies nothing: refused.
+             (Some(CachePages::Copied(_)), Way::Out, _) if straight.is_some() && out.is_none() => {
+                 None
+             }
++            (Some(CachePages::Copied(_)), Way::Out, _) if !nothing && straight.is_some() => out
++                .as_ref()
++                .and_then(|(_, gpu)| gpu.as_deref())
++                .map(|spans| pack_apart(spans, spares.piece)),
+             (Some(CachePages::Copied(_)), _, _) if !nothing => {
+                 match out.as_ref().and_then(|(_, gpu)| gpu.as_deref()) {
+                     Some(spans) => Some(pack(spans.iter().cloned(), spares.piece)),
+@@ -14722,7 +14784,7 @@ fn copy_on<P: Platform>(
+         // A copy out longer than the pieces it circulates takes those alone ([`Rounds`]).
+         let mut rounds = match (rounds_on, &packed, &cache.pages, way) {
+             (Some(queues), Some(packed), Some(CachePages::Copied(_)), Way::Out)
+-                if packed.lens.len() > ROUND_PIECES =>
++                if straight.is_none() && packed.lens.len() > ROUND_PIECES =>
+             {
+                 rounds::<P>(device, queues)?
+             }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 35cb244f094135fe993a32aa9f498807695e2901..59083fc825b741687765481f5302ab37b2643781 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -8164,4 +8164,76 @@ mod tests {
+         let counts = r.dec.caches().counts();
+         assert_eq!((counts.synchronized, counts.buffer_refills), (1, 1));
+     }
++
++    /// A staged straight download whose dirty shape exceeds one staging piece splits cleanly on
++    /// row boundaries across up to two pieces (never bisecting a row and never allocating the
++    /// deferred cache buffer); when more than two pieces would be required it falls back to
++    /// writing back through the buffer.
++    #[test]
++    fn a_staged_download_splits_a_dirty_shape_across_row_aligned_pieces() {
++        let mut r = shaped_staged();
++        // 8 rows of 128 bytes at pitch 256 -> extent 1920 bytes; piece = 1200 does not divide
++        // pitch 256, so rows 0..5 land in piece 0 (0..1024+128 = 1152 <= 1200) and rows 5..8 in
++        // piece 1 (1280..1792+128 = 1920, length 640 <= 1200).
++        r.dec.surface_caches.set_staging_piece(1200);
++        let cache = cache_id(&r);
++        let length = 2 * r.page;
++        let shape = writable_pitched(&mut r, 25, 0, 256);
++        let before = ram_bytes(&r, 1, length, None);
++
++        shader_writes(&mut r, 0x100, 25);
++        complete_staged(&r);
++        let mark = r.p.call_log().mark();
++        let done = download(&r, BLOCK);
++        let calls = r.p.call_log().since(mark);
++        assert!(
++            copies_out(&calls, cache).is_empty(),
++            "none out of the buffer"
++        );
++        let back = written_back(&calls);
++        assert_eq!(back.len(), 2, "two row-aligned piece copies: {back:?}");
++        assert_eq!(back[0].0, shape);
++        assert_eq!(back[1].0, shape);
++        assert_ne!(back[0].1, cache);
++        assert_ne!(back[1].1, cache);
++        assert_ne!(back[0].1, back[1].1, "two distinct staging pieces");
++        assert_eq!((back[0].2, back[1].2), (0, 0), "each chunk starts at offset 0");
++        assert!(
++            !r.dec.caches().buffer(BLOCK).unwrap().memory_made(),
++            "deferred cache buffer stays unallocated"
++        );
++        buffer_bytes(&r, back[0].1, Some(0xa5));
++        buffer_bytes(&r, back[1].1, Some(0x5a));
++        complete_staged(&r);
++        assert!(done.load(Ordering::SeqCst), "answered");
++        let pages = ram_bytes(&r, 1, length, None);
++        for row in 0..8u64 {
++            let start = (row * 256) as usize;
++            let expected = if row < 5 { 0xa5 } else { 0x5a };
++            assert!(
++                pages[start..start + 128].iter().all(|&b| b == expected),
++                "row {row} texels"
++            );
++            assert_eq!(
++                pages[start + 128..start + 256],
++                before[start + 128..start + 256],
++                "row {row} padding untouched"
++            );
++        }
++        assert_eq!(pages[2048..], before[2048..], "tail untouched");
++        let shapes = r.dec.caches().counts().shapes;
++        assert_eq!((shapes.written_back, shapes.downloaded), (0, 1));
++
++        // Requiring > ROUND_PIECES (2) pieces falls back to writing back through the buffer.
++        r.dec.surface_caches.set_staging_piece(512);
++        shader_writes(&mut r, 0x101, 25);
++        complete_staged(&r);
++        let mark = r.p.call_log().mark();
++        let done = download(&r, BLOCK);
++        let calls = r.p.call_log().since(mark);
++        assert_eq!(written_back(&calls), [(shape, cache, 0)], "fell back to buffer");
++        complete_staged(&r);
++        assert!(done.load(Ordering::SeqCst), "answered");
++        assert_eq!(r.dec.caches().counts().shapes.written_back, 1);
++    }
+ }

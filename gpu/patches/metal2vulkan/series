@@ -117,3 +117,5 @@ Runtime-widen-non-coherent-host-pointer-imports-acro.patch
 Runtime-re-import-non-coherent-host-pages-for-explic.patch
 Runtime-pool-optimal-textures-in-image-compatible-de.patch
 Runtime-cache-whole-block-sibling-host-imports-on-me.patch
+Runtime-track-cross-pass-shadow-cleanliness-on-heap-.patch
+Runtime-scale-image-only-placement-blocks-to-128-MiB.patch

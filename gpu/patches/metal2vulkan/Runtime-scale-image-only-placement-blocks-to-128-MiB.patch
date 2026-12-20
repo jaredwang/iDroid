@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 09:49:15 +0800
+Subject: [PATCH] Runtime: scale image-only placement blocks to 128 MiB and 1
+ GiB idle budget on large heaps
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/places.rs | 80 ++++++++++++++++-------
+ 1 file changed, 57 insertions(+), 23 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 68815abc58ae1bc2407d6359b7b63c0646f471fe..72f9a972871ca4c482c8c5ed8395f33057ae7ea9 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -30,26 +30,36 @@ use std::sync::Mutex;
+ const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+ 
+ /// Standard block length for image-only placement blocks on devices whose optimal images and
+-/// buffers use disjoint device-local memory types: 64 MiB allows multiple 11–24 MiB full-screen
+-/// color/depth/RGBA16F render targets to share one reusable block without oversized-block churn.
++/// buffers use disjoint device-local memory types: 64 MiB on smaller heaps, or 128 MiB on devices
++/// with >= 4 GiB device-local memory so transient oversized targets (e.g. 4032x3776 ~68–120 MiB
++/// after AFBC/alignment on unfolded foldable screens) pool cleanly without oversized-block churn.
+ const IMAGE_BLOCK_LEN: u64 = 64 << 20;
++const IMAGE_BLOCK_LEN_LARGE: u64 = 128 << 20;
++const LARGE_IMAGE_HEAP_THRESHOLD: u64 = 4 << 30;
+ 
+-/// Granularity for oversized (`> IMAGE_BLOCK_LEN`) image-only placement blocks.
++/// Granularity for oversized (`> unit_len`) image-only placement blocks.
+ const LONG_BLOCK_GRANULE: u64 = 4 << 20;
+ 
+ /// Maximum extra slack allowed when reusing a slightly larger idle oversized block.
+-const LONG_BLOCK_SLACK: u64 = 16 << 20;
++const LONG_BLOCK_SLACK: u64 = 32 << 20;
+ 
+ /// Upper bound on empty image-only placement blocks retained idle for immediate reuse on
+-/// split-memory-type devices (512 MiB on high-RAM devices, scaled down to 1/16 of heap size on
++/// split-memory-type devices (up to 1 GiB on high-RAM devices, scaled to 1/16 of heap size on
+ /// smaller devices in [`idle_image_budget`]). Excess blocks are evicted LRU asynchronously via
+ /// `Loose::TextureBlock`, and all cached idle blocks are dropped immediately on OOM or teardown.
+-const IDLE_IMAGE_BYTES_MAX: u64 = 512 << 20;
++const IDLE_IMAGE_BYTES_MAX: u64 = 1024 << 20;
+ const IDLE_IMAGE_BYTES_MIN: u64 = 64 << 20;
+ 
+-/// Effective standard block length for image-only placement blocks, clamped by `max_block_len`.
+-fn image_unit_len(max_block_len: u64) -> u64 {
+-    IMAGE_BLOCK_LEN.min(max_block_len).max(BLOCK_LEN)
++/// Effective standard block length for image-only placement blocks: 128 MiB on devices whose
++/// device-local image heap is at least [`LARGE_IMAGE_HEAP_THRESHOLD`], else 64 MiB, clamped by
++/// `max_block_len` and at least [`BLOCK_LEN`].
++fn image_unit_len(max_block_len: u64, device_local_bytes: u64) -> u64 {
++    let base = if device_local_bytes >= LARGE_IMAGE_HEAP_THRESHOLD {
++        IMAGE_BLOCK_LEN_LARGE
++    } else {
++        IMAGE_BLOCK_LEN
++    };
++    base.min(max_block_len).max(BLOCK_LEN)
+ }
+ 
+ /// Effective idle cache budget for image-only placement blocks: 1/16 of the device's
+@@ -249,7 +259,7 @@ impl Places {
+         let split_image_type = core.image_private_memory_type();
+         let use_image_blocks = split_image_type != core.memory_type(MemoryClass::Private);
+         let unit_len = match use_image_blocks {
+-            true => image_unit_len(core.max_block_len),
++            true => image_unit_len(core.max_block_len, core.image_private_heap_bytes),
+             false => BLOCK_LEN,
+         };
+         // A place no longer than the unit length goes in a block of that length; a longer one
+@@ -559,6 +569,20 @@ mod image_idle_tests {
+         }
+     }
+ 
++    #[test]
++    fn image_unit_len_scales_with_heap_and_clamps() {
++        // Below 4 GiB keeps 64 MiB standard unit blocks.
++        assert_eq!(image_unit_len(u64::MAX, 2 << 30), IMAGE_BLOCK_LEN);
++        assert_eq!(image_unit_len(u64::MAX, (4 << 30) - 1), IMAGE_BLOCK_LEN);
++        // At or above 4 GiB uses 128 MiB standard unit blocks.
++        assert_eq!(image_unit_len(u64::MAX, 4 << 30), IMAGE_BLOCK_LEN_LARGE);
++        assert_eq!(image_unit_len(u64::MAX, 16 << 30), IMAGE_BLOCK_LEN_LARGE);
++        // Respects max_block_len upper bound and BLOCK_LEN lower bound.
++        assert_eq!(image_unit_len(96 << 20, 16 << 30), 96 << 20);
++        assert_eq!(image_unit_len(48 << 20, 2 << 30), 48 << 20);
++        assert_eq!(image_unit_len(BLOCK_LEN / 2, 16 << 30), BLOCK_LEN);
++    }
++
+     #[test]
+     fn image_block_len_buckets_oversized_blocks_to_4_mib() {
+         let unit = IMAGE_BLOCK_LEN;
+@@ -567,32 +591,42 @@ mod image_idle_tests {
+         assert_eq!(image_block_len(unit, unit), unit);
+         assert_eq!(image_block_len(unit + 1, unit), unit + (4 << 20));
+         assert_eq!(image_block_len(81_562_688, unit), 80 << 20);
+-        assert_eq!(idle_image_budget(16 << 30), 512 << 20);
++
++        let large_unit = IMAGE_BLOCK_LEN_LARGE;
++        assert_eq!(image_block_len(81_562_688, large_unit), large_unit);
++        assert_eq!(image_block_len(120 << 20, large_unit), large_unit);
++        assert_eq!(image_block_len(large_unit, large_unit), large_unit);
++        assert_eq!(image_block_len(large_unit + 1, large_unit), large_unit + (4 << 20));
++
++        assert_eq!(idle_image_budget(32 << 30), 1024 << 20);
++        assert_eq!(idle_image_budget(16 << 30), 1024 << 20);
++        assert_eq!(idle_image_budget(8 << 30), 512 << 20);
+         assert_eq!(idle_image_budget(4 << 30), 256 << 20);
+         assert_eq!(idle_image_budget(512 << 20), 64 << 20);
+     }
+ 
+     #[test]
+     fn pick_idle_index_prefers_exact_standard_and_best_fit_oversized() {
+-        let unit = IMAGE_BLOCK_LEN;
++        let unit = IMAGE_BLOCK_LEN_LARGE;
+         let idle = vec![
+             fake_block(1, unit),
+-            fake_block(2, 128 << 20),
+-            fake_block(3, 80 << 20),
++            fake_block(2, 224 << 20),
++            fake_block(3, 144 << 20),
+             fake_block(4, unit),
+-            fake_block(5, 88 << 20),
++            fake_block(5, 168 << 20),
+         ];
+-        // Standard <= 64 MiB picks most recent 64 MiB block.
++        // Standard <= 128 MiB (including 78–120 MiB large render targets) picks most recent 128 MiB block.
+         assert_eq!(pick_idle_index(&idle, 4096, unit), Some(3));
+-        assert_eq!(pick_idle_index(&idle, 23_805_952, unit), Some(3));
++        assert_eq!(pick_idle_index(&idle, 81_562_688, unit), Some(3));
++        assert_eq!(pick_idle_index(&idle, 120 << 20, unit), Some(3));
+         assert_eq!(pick_idle_index(&idle, unit, unit), Some(3));
+-        // Oversized 77.8 MiB picks smallest fitting block (80 MiB, index 2).
+-        assert_eq!(pick_idle_index(&idle, 81_562_688, unit), Some(2));
+-        // Oversized 82 MiB skips 80 MiB and picks 88 MiB (index 4).
+-        assert_eq!(pick_idle_index(&idle, 82 << 20, unit), Some(4));
+-        // Oversized 65 MiB (bucket 68 MiB, slack +16 MiB = 84 MiB) will not take 128 MiB.
++        // Oversized 140 MiB (bucket 140 MiB, slack +32 MiB = 172 MiB) picks smallest fitting block (144 MiB, index 2).
++        assert_eq!(pick_idle_index(&idle, 140 << 20, unit), Some(2));
++        // Oversized 146 MiB (bucket 148 MiB, slack +32 MiB = 180 MiB) skips 144 MiB and picks 168 MiB (index 4).
++        assert_eq!(pick_idle_index(&idle, 146 << 20, unit), Some(4));
++        // Oversized 129 MiB (bucket 132 MiB, slack +32 MiB = 164 MiB) will not take 224 MiB.
+         assert_eq!(
+-            pick_idle_index(&[fake_block(2, 128 << 20)], 65 << 20, unit),
++            pick_idle_index(&[fake_block(2, 224 << 20)], 129 << 20, unit),
+             None
+         );
+     }

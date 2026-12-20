@@ -524,6 +524,7 @@ class Host {
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
+    reclaimer_ = std::thread([this] { reclaim_loop(); });
     if (shared_pipelines_ && (taken_ & RGFX_FEATURE_PIPELINE_ANSWERS))
       seed_shared_pipelines();
     RgfxDeviceInfo info;
@@ -1194,7 +1195,8 @@ class Host {
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE) {
-            if (present_answered(h.seqno, plain ? complete.status : status_of(bytes))) continue;
+            const uint32_t st = plain ? complete.status : status_of(bytes);
+            if (present_answered(h.seqno, st) || release_answered(h.seqno, st)) continue;
             if (plain) {
               bytes.resize(sizeof complete);
               memcpy(bytes.data(), &complete, sizeof complete);
@@ -1622,6 +1624,9 @@ class Host {
     const uint32_t status = status_of(reply);
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
+    // Drain any async block/surface releases posted for this context before retrying unheld
+    // surfaces or reusing the context slot.
+    wait_releases_for_context(c.context);
     // Before its slot is another's: the releases name the context.
     surfaces_release_unheld(c);
     // Once the device has answered, OpenContext and ResourceIds can reuse the slots
@@ -1953,27 +1958,8 @@ class Host {
             queue_waiters_.removed();
           }
         }
-        // Given out again once the device has answered its release OK.
-        RgfxBlockRelease release = {};
-        release.header.type = RGFX_CMD_BLOCK_RELEASE;
-        release.context = c.context;
-        release.offset = in[0];
-        release.size = bytes;
-        std::vector<uint8_t> reply;
-        // The device answers once nothing uses the block, and the display uses the block of the
-        // surface it shows until it is told another: a release that waits while one is shown has
-        // the display show none (the framebuffer's surfaces go as the panel is turned off).
-        bool asked = false;
-        post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
-          if (!asked) asked = present_none("a block's release waits", release.offset);
-          return false;
-        });
-        if (status_of(reply) != RGFX_STATUS_OK) {
-          say("context %u: the release of the block at %#llx was answered %u; it stays held",
-              c.context, (unsigned long long)in[0], status_of(reply));
-          return kIOReturnSuccess;
-        }
-        reclaim_block(in[0], bytes);
+        // Post BLOCK_RELEASE in ring-0 FIFO order and finish waiting/zeroing off the client thread.
+        post_async_release(c.context, in[0], bytes, bytes, 0);
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodQueueCreate: {
@@ -3266,7 +3252,7 @@ class Host {
     // Wait for any in-flight CPU lock sync before releasing and reclaiming the block.
     while (b.syncing) surface_changed_.wait(hold);
     hold.unlock();
-    surface_release(c, surface, offset);
+    post_async_release(c.context, offset, kSurfaceTotal, kSurfaceTaken, surface);
   }
 
   // The release of surface `surface`'s block, which nobody holds and which is marked `releasing`.
@@ -3942,6 +3928,170 @@ class Host {
   const uint64_t batch_features_ = g_batch ? kRgfxKextFeatureSubmitBatch | kRgfxKextFeatureQueuePublish : 0;
   uint64_t produced_ = 0;
   uint64_t seqno_ = 0;
+
+  bool release_answered(uint64_t seqno, uint32_t status) {
+    bool matched = false;
+    {
+      std::lock_guard<std::mutex> hold(release_lock_);
+      auto it = pending_releases_.find(seqno);
+      if (it != pending_releases_.end()) {
+        it->second.done = true;
+        it->second.status = status;
+        matched = true;
+      }
+    }
+    if (matched) release_changed_.notify_all();
+    return matched;
+  }
+
+  void post_async_release(uint32_t context, uint64_t offset, uint64_t release_size,
+                          uint64_t reclaim_bytes, uint32_t surface) {
+    {
+      std::lock_guard<std::mutex> hold(blocks_lock_);
+      ++reclaiming_;
+    }
+    RgfxBlockRelease release = {};
+    release.header.type = RGFX_CMD_BLOCK_RELEASE;
+    release.context = context;
+    release.offset = offset;
+    release.size = release_size;
+    const auto now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> posting(post_lock_);
+      const uint64_t seqno = ++seqno_;
+      const uint64_t pad = wait_ring0_room(sizeof release);
+      write_ring0_record(bytes_of(release), seqno, pad);
+      {
+        std::lock_guard<std::mutex> hold(release_lock_);
+        pending_releases_.emplace(
+            seqno, PendingRelease{seqno, context, offset, reclaim_bytes, surface, false, 0, false, now});
+        ++active_release_contexts_[context];
+      }
+      publish_ring0();
+    }
+    release_changed_.notify_all();
+  }
+
+  void wait_releases_for_context(uint32_t context) {
+    std::unique_lock<std::mutex> hold(release_lock_);
+    release_changed_.wait(hold, [&] { return active_release_contexts_.count(context) == 0; });
+  }
+
+  void reclaim_loop() {
+    pthread_setname_np(pthread_self(), "gpu-reclaim");
+    constexpr auto kPresentNoneDelay = std::chrono::milliseconds(200);
+    for (;;) {
+      std::vector<PendingRelease> ready;
+      std::vector<std::pair<uint64_t, uint32_t>> stalled;
+      {
+        std::unique_lock<std::mutex> hold(release_lock_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = pending_releases_.begin(); it != pending_releases_.end();) {
+          if (it->second.done) {
+            ready.push_back(it->second);
+            it = pending_releases_.erase(it);
+          } else {
+            if (!it->second.asked_none && now - it->second.posted_at >= kPresentNoneDelay) {
+              it->second.asked_none = true;
+              stalled.emplace_back(it->second.offset, it->second.surface);
+            }
+            ++it;
+          }
+        }
+        if (ready.empty() && stalled.empty()) {
+          if (pending_releases_.empty()) {
+            release_changed_.wait(hold, [&] { return !pending_releases_.empty(); });
+          } else {
+            release_changed_.wait_for(hold, std::chrono::milliseconds(50));
+          }
+          continue;
+        }
+      }
+      for (const auto& [offset, surface] : stalled) {
+        present_none(surface ? "a surface block's release waits" : "a block's release waits", offset);
+      }
+      for (const PendingRelease& r : ready) {
+        if (r.surface == 0) {
+          if (r.status == RGFX_STATUS_OK) {
+            zero_block(r.offset, r.bytes);
+            {
+              std::lock_guard<std::mutex> hold(blocks_lock_);
+              give_block(r.offset, r.bytes);
+              --reclaiming_;
+            }
+            blocks_changed_.notify_all();
+          } else {
+            say("context %u: the release of the block at %#llx was answered %u; it stays held",
+                r.context, (unsigned long long)r.offset, r.status);
+            {
+              std::lock_guard<std::mutex> hold(blocks_lock_);
+              --reclaiming_;
+            }
+            blocks_changed_.notify_all();
+          }
+        } else {
+          if (r.status == RGFX_STATUS_OK) {
+            {
+              std::lock_guard<std::mutex> hold(surface_lock_);
+              surfaces_by_offset_.erase(r.offset);
+              auto it = surfaces_.find(r.surface);
+              if (it != surfaces_.end() && it->second.offset == r.offset) {
+                surface_writes_.forget(it->second.writes);
+                surfaces_.erase(it);
+              }
+            }
+            surface_changed_.notify_all();
+            zero_block(r.offset, r.bytes);
+            {
+              std::lock_guard<std::mutex> hold(blocks_lock_);
+              give_block(r.offset, r.bytes);
+              --reclaiming_;
+            }
+            blocks_changed_.notify_all();
+          } else {
+            {
+              std::lock_guard<std::mutex> hold(surface_lock_);
+              auto it = surfaces_.find(r.surface);
+              if (it != surfaces_.end() && it->second.offset == r.offset)
+                it->second.releasing = false;
+              VERBOSE("surface %u: the release of its block at %#llx was answered %u; asked again at a context's close",
+                      r.surface, (unsigned long long)r.offset, r.status);
+            }
+            surface_changed_.notify_all();
+            {
+              std::lock_guard<std::mutex> hold(blocks_lock_);
+              --reclaiming_;
+            }
+            blocks_changed_.notify_all();
+          }
+        }
+        {
+          std::lock_guard<std::mutex> hold(release_lock_);
+          auto it = active_release_contexts_.find(r.context);
+          if (it != active_release_contexts_.end() && --it->second == 0)
+            active_release_contexts_.erase(it);
+        }
+        release_changed_.notify_all();
+      }
+    }
+  }
+
+  struct PendingRelease {
+    uint64_t seqno = 0;
+    uint32_t context = 0;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    uint32_t surface = 0;
+    bool done = false;
+    uint32_t status = 0;
+    bool asked_none = false;
+    std::chrono::steady_clock::time_point posted_at;
+  };
+  std::mutex release_lock_;
+  std::condition_variable release_changed_;
+  std::map<uint64_t, PendingRelease> pending_releases_;
+  std::map<uint32_t, uint32_t> active_release_contexts_;
+  std::thread reclaimer_;
 
   // Reclaiming pages can take milliseconds. Keep it off the completion thread's lock_.
   // Take blocks_lock_ before lock_, and never wait for it while holding surface_lock_.

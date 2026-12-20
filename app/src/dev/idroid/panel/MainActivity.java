@@ -173,6 +173,16 @@ public final class MainActivity extends Activity {
         // vendor thermal caps while ignoring idle LTPO dips when frames are not flowing.
         android.view.Display.Mode mode = d.getMode();
         float modeHz = mode != null ? mode.getRefreshRate() : 0f;
+        if (mode != null && Build.VERSION.SDK_INT >= 31) {
+            // Android 15+ ARR (FLAG_ARR_RENDER_RATE) can switch Display.getMode() itself to a
+            // lower render-rate mode in the same seamless group while idle. Take the group's
+            // ceiling rate as modeHz while keeping Display.getRefreshRate() as liveHz so native
+            // display_choose_refresh_hz() ignores idle ARR dips yet still latches thermal,
+            // power-save, or silent vendor caps once frames flow.
+            for (float alt : mode.getAlternativeRefreshRates()) {
+                if (alt > modeHz) modeHz = alt;
+            }
+        }
         float liveHz = d.getRefreshRate();
         if (!(modeHz > 0f || liveHz > 0f)) return;
         int displayId = d.getDisplayId();

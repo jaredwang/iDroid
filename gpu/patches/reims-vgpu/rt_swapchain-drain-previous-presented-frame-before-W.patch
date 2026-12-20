@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sun, 20 Dec 2026 09:49:15 +0800
+Subject: [PATCH] rt_swapchain: drain previous presented frame before WSI and
+ queue lock
+
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+---
+ .../src/rt_platform/swapchain.rs              | 32 ++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..f93f8ab0370fbc88129985d4d716eb71c8eb331e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -311,6 +311,11 @@ pub struct RtSwapchain {
+     /// ([`RtSwapchain::wait_idle`]), made at the first such wait; unsignalled, with nothing
+     /// pending on it, between waits.
+     drained: Option<vk::Fence>,
++    /// The command buffer of the most recently presented frame. Waited for before the next
++    /// frame's `vkQueuePresentKHR` (outside [`WSI`] and rt's queue lock) so Android/Mali WSI does
++    /// not stall inside `vkQueuePresentKHR` holding `core.queue` when GPU queue depth exceeds one
++    /// frame.
++    last_presented: Option<rt::CommandBuffer>,
+ }
+ 
+ impl std::fmt::Debug for RtSwapchain {
+@@ -426,6 +431,7 @@ impl RtSwapchain {
+             told: None,
+             settling: None,
+             drained: None,
++            last_presented: None,
+         })
+     }
+ 
+@@ -810,8 +816,26 @@ impl RtSwapchain {
+         }
+         if self.device.is_lost() {
+             // Lost since the take: nothing is presented (the module doc, "A lost device").
++            self.last_presented = None;
+             return false;
+         }
++        // Drain the previous presented frame's command buffer before taking WSI and rt's queue
++        // lock so WSI back-pressure does not block inside `vkQueuePresentKHR` while holding
++        // `core.queue` and starving `vkQueueSubmit` threads. The current frame (`raw`) is NOT
++        // waited on here so its acquire fence stays unsignalled for SurfaceFlinger latch-unsignaled.
++        if let Some(prev) = self.last_presented.take()
++            && !matches!(
++                prev.status(),
++                rt::CommandBufferStatus::Completed | rt::CommandBufferStatus::Error
++            )
++        {
++            let prev_wait = long_waits::begin();
++            let _ = prev.wait_until_completed();
++            prev_wait.end("window-prev-present");
++            if self.device.is_lost() {
++                return false;
++            }
++        }
+         let waits = [image.ready];
+         let chains = [chain.raw];
+         let indices = [index];
+@@ -875,7 +899,12 @@ impl RtSwapchain {
+             fences.presented(image.presented, fence, presented);
+         }
+         match presented {
+-            Ok(suboptimal) => self.stale |= suboptimal,
++            Ok(suboptimal) => {
++                self.stale |= suboptimal;
++                if !self.device.is_lost() {
++                    self.last_presented = Some(raw);
++                }
++            }
+             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
+             Err(e) => {
+                 self.note("vkQueuePresentKHR", e);
+@@ -927,6 +956,7 @@ impl RtSwapchain {
+     /// home run ([`RtSwapchain::settle_acquired`]), waiting on nothing else; its images' textures
+     /// and semaphores stay until [`RtSwapchain::destroy`].
+     fn retire(&mut self) -> Option<Chain> {
++        self.last_presented = None;
+         let mut chain = self.chain.take()?;
+         for image in &mut chain.images {
+             if let Some(last) = image.last.take() {

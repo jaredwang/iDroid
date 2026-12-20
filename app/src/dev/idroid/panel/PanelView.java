@@ -1625,10 +1625,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
                 boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
-                if (best == null || (enough && !bestEnough)
-                        || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
-                                                            : m.getRefreshRate() > best.getRefreshRate())))
-                    best = m;
+                boolean better = best == null || (enough && !bestEnough);
+                if (!better && enough == bestEnough) {
+                    float diff = m.getRefreshRate() - best.getRefreshRate();
+                    if (Math.abs(diff) < 0.5f) {
+                        // Prefer a non-ARR / fixed-rate mode over an ARR group at the same rate so
+                        // OEM compositors (e.g. HyperOS) do not drop to 60 Hz between gestures.
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                                && m.getAlternativeRefreshRates().length < best.getAlternativeRefreshRates().length)
+                            better = true;
+                    } else if (enough ? diff < 0 : diff > 0) {
+                        better = true;
+                    }
+                }
+                if (better) best = m;
             }
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
