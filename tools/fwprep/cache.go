@@ -415,6 +415,20 @@ var codePatchesX1 = []codePatch{
 	// QuartzCore query_displays: 40 s for its retries, not five (codePatches, #1847). chronod,
 	// started with the system, asks before the display server is ready and aborted at every boot.
 	{addr: 0x184360738, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
+	// QuartzCore get_display_info: the apps are told of the display's extended colours (P3), and
+	// the window server's own flag stays off, as in codePatches. Without it an app that asks for
+	// a picture there is for P3 alone gets nil: Journal ended as it opened.
+	{addr: 0x184363F0C, sum: "8714623e3f17da9f3d6fa1091a8f07e2f3e8afef6ea551aee478ea6ac0fe2ecb",
+		words: []uint32{0xF9415909, 0xB27D0129, 0xF9114E89, 0xD503201F}},
+	// _FBSSnapshot: standard gamut for its snapshots, now that the display has P3 (codePatches).
+	{addr: 0x1A7C6C770, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+		words: []uint32{0x52800002}},
+	// ChronoServices IconStore: PNG, not HEIC, which has no encoder here, for the cache's type and
+	// the ImageIO destination (codePatches). Every icon chronod kept was an empty file.
+	{addr: 0x18BE3E0B4, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
+		words: []uint32{branch(0x18BE3E0B4, 0x18BE3E108)}},
+	{addr: 0x18BEBCD40, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
+		words: []uint32{branch(0x18BEBCD40, 0x18BEBCD7C)}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
 	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
 	// editingInteractionConfiguration] (mov x0, #0; ret).
@@ -1522,7 +1536,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-islands-2\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget
+	phoneCachePatchVersion = "phone-11-islands-3\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons
 )
 
 func refreshCachePatches(root string) error {

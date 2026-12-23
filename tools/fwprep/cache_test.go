@@ -927,26 +927,29 @@ func TestPhoneAndPadDisplayPatches(t *testing.T) {
 	}
 }
 
-// Every display client asks QuartzCore's query_displays first, chronod before the display server
-// is up: the iPhone's cache and an arm64e_x1 one both get its longer retry budget.
-func TestDisplayQueryRetryBudget(t *testing.T) {
-	was := []byte{0x15, 0x00, 0x13, 0x8B} // add x21, x0, x19: the start and five seconds
-	for _, c := range []struct {
-		name    string
-		patches []codePatch
-		addr    uint64
-	}{{"iPhone", codePatches, 0x1843D6800}, {"arm64e_x1", codePatchesX1, 0x184360738}} {
-		i := slices.IndexFunc(c.patches, func(p codePatch) bool { return p.addr == c.addr })
+// The arm64e_x1 cache's own list has these of the iPhone's patches at its addresses: the same
+// instructions there, so the same words (a branch goes as far) in place of the same bytes.
+func TestX1PatchesAreTheIPhones(t *testing.T) {
+	at := func(patches []codePatch, addr uint64) codePatch {
+		i := slices.IndexFunc(patches, func(p codePatch) bool { return p.addr == addr })
 		if i < 0 {
-			t.Errorf("%s: no patch at %#x", c.name, c.addr)
-			continue
+			t.Fatalf("no patch at %#x", addr)
 		}
-		p := c.patches[i]
-		if sum := sha256.Sum256(was); p.sum != hex.EncodeToString(sum[:]) {
-			t.Errorf("%s: replaces %s, want %x", c.name, p.sum, sum)
-		}
-		if !slices.Equal(p.words, []uint32{0x8B000E75}) { // add x21, x19, x0, lsl #3
-			t.Errorf("%s: words %#x", c.name, p.words)
+		return patches[i]
+	}
+	for _, c := range []struct {
+		name      string
+		phone, x1 uint64
+	}{
+		{"display query retry budget", 0x1843D6800, 0x184360738},
+		{"display gamut", 0x1843DA054, 0x184363F0C},
+		{"snapshot gamut", 0x1A88B49DC, 0x1A7C6C770},
+		{"widget icon type", 0x18BFF7CAC, 0x18BE3E0B4},
+		{"widget icon destination", 0x18C07A738, 0x18BEBCD40},
+	} {
+		phone, x1 := at(codePatches, c.phone), at(codePatchesX1, c.x1)
+		if x1.sum == "" || x1.sum != phone.sum || !slices.Equal(x1.words, phone.words) {
+			t.Errorf("%s: %#x has %s %#x, the iPhone's %s %#x", c.name, c.x1, x1.sum, x1.words, phone.sum, phone.words)
 		}
 	}
 }
