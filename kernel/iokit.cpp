@@ -3865,7 +3865,7 @@ void enqueue_key(HidService& d, uint32_t usage_page, uint32_t usage, bool down, 
 
 // How far the phone is open: the hinge's angle sensor, and the device pose the motion
 // coprocessor makes of it and the accelerometer (a vendor-defined report; what its fields mean
-// was read off CoreMotion's descriptions of them). The phone is taken for upright.
+// was read off CoreMotion's descriptions of them).
 
 struct PoseEvent {
   HidEventHeader h;
@@ -3896,6 +3896,7 @@ struct HingeEvent {
 
 // Forward-declared helpers for host orientation tracking and per-panel mount rotation.
 uint32_t current_host_orientation();
+uint32_t current_upright_orientation();
 void sync_panel_orientation(int panel, uint64_t time_ns, bool emit_pose);
 
 PoseEvent pose_event(HidService& d, uint64_t time_ns = 0) {
@@ -3914,7 +3915,10 @@ PoseEvent pose_event(HidService& d, uint64_t time_ns = 0) {
   const uint8_t hinge = cur_posture == 0 ? 1 : cur_posture == 1 ? 2 : 3;  // closed, partially, flat
   const uint8_t table = cur_posture == 0 ? 0 : cur_posture == 1 ? 3 : 10;
   const uint8_t orient = static_cast<uint8_t>(current_host_orientation());
-  const uint8_t report[8] = {2, orient, 1, 1, hinge, table, 1, 0};
+  // The device's orientation, then the cover's and the inner panel's: SpringBoard turns what a
+  // panel shows by the panel's, which keeps the last upright one while the phone lies flat.
+  const uint8_t upright = static_cast<uint8_t>(current_upright_orientation());
+  const uint8_t report[8] = {2, orient, upright, upright, hinge, table, 1, 0};
   memcpy(q.e.report, report, sizeof report);
   return q;
 }
@@ -5176,6 +5180,7 @@ struct ButtonReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
   std::atomic<uint32_t> orientation;  // latest UIDeviceOrientation (1..6, 0=unset -> 1)
+  std::atomic<uint32_t> upright;      // the latest of them that is not face up or down (1..4, 0=unset -> 1)
   uint32_t head, count;
   ButtonReport pending[32];
   hostlink::DeviceInfo display;
@@ -5201,6 +5206,13 @@ uint32_t rotate_orientation(uint32_t orient, int turns) {
   return kUpright[(q + (turns & 3)) & 3];
 }
 
+// Makes orient (1..6) the guest's orientation, for every process. True if it is another one.
+bool set_guest_orientation(uint32_t orient) {
+  if (!g_buttons) return false;
+  if (orient <= 4) g_buttons->upright.store(orient, std::memory_order_release);
+  return g_buttons->orientation.exchange(orient, std::memory_order_acq_rel) != orient;
+}
+
 // Lock held (g_hid_lock). Applies the panel's hardware mount rotation to the host orientation
 // before fold/pose delivery so a newly woken panel renders upright on its first frame.
 void sync_panel_orientation(int panel, uint64_t time_ns, bool emit_pose) {
@@ -5208,7 +5220,7 @@ void sync_panel_orientation(int panel, uint64_t time_ns, bool emit_pose) {
   const uint32_t base = g_host_upright_orientation;
   const uint32_t guest_orient = rotate_orientation(base, panel_at(panel).turns);
   g_orient_panel = panel;
-  const bool changed = g_buttons && g_buttons->orientation.exchange(guest_orient, std::memory_order_acq_rel) != guest_orient;
+  const bool changed = set_guest_orientation(guest_orient);
   if (changed) {
     if (HidService* d = hid_service_for(kUsagePageSensor, kUsageDeviceOrientation))
       orientation_from_host(*d, guest_orient, time_ns);
@@ -5222,6 +5234,11 @@ void sync_panel_orientation(int panel, uint64_t time_ns, bool emit_pose) {
 uint32_t current_host_orientation() {
   uint32_t orient = g_buttons ? g_buttons->orientation.load(std::memory_order_acquire) : 1;
   return (orient >= 1 && orient <= 6) ? orient : 1;
+}
+
+uint32_t current_upright_orientation() {
+  const uint32_t orient = g_buttons ? g_buttons->upright.load(std::memory_order_acquire) : 1;
+  return (orient >= 1 && orient <= 4) ? orient : 1;
 }
 
 // Under g_hid_lock. The ringer is a persistent switch, handled separately.
@@ -5530,8 +5547,7 @@ void input_from_host(const hostlink::Input& in) {
         g_orient_panel = wanted;
         const uint32_t orient = synthetic ? raw_orient : rotate_orientation(raw_orient, panel_at(wanted).turns);
         bool orient_changed = false;
-        if (!synthetic && orient >= 1 && orient <= 6 && g_buttons)
-          orient_changed = g_buttons->orientation.exchange(orient, std::memory_order_acq_rel) != orient;
+        if (!synthetic && orient >= 1 && orient <= 6) orient_changed = set_guest_orientation(orient);
         if (!seed_only) {
           if (HidService* d = hid_service_for(m.page, m.usage))
             orientation_from_host(*d, orient, in.time_ns);

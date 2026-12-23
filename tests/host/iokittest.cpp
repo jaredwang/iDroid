@@ -874,6 +874,39 @@ static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const 
   return out.ports[0] - 0x4000;
 }
 
+// A foldable's device pose says how the device is held and how each panel is: SpringBoard turns
+// its picture by the panel's, which stays as it was last upright while the phone lies flat.
+static void test_pose_orientation() {
+  std::string match;
+  putCStr(match, "<dict><key>IONameMatch</key><string>devicepose</string></dict>");
+  uint64_t conn = 0;
+  const uint32_t* pose = open_hid_queue(ask_port(2873, mig::Kobj::kIoObject, 0, match), conn);
+  if (!pose || !hostlink::deliver_input || hid_request(2818, mig::Kobj::kIoConnect, conn).ret) {
+    expect("open and arm the device pose queue", 0, 1);
+    return;
+  }
+  // What the pose says after the host's orientation: the device's, the cover's, the inner
+  // panel's, a digit each; 0 where nothing was sent.
+  auto held = [&](float orientation) {
+    const uint32_t offset = pose[2];
+    hostlink::deliver_input({.kind = hostlink::Input::kSensor, .a = hostlink::kOrientation, .x = orientation});
+    if (pose[2] == offset) return 0;
+    // A size word, a 28-byte header, 28 bytes of the event's own, then the 8-byte report.
+    const auto* entry = reinterpret_cast<const uint8_t*>(pose + 3) + offset;
+    uint32_t size = 0;
+    memcpy(&size, entry, sizeof size);
+    if (size != 28 + 28 + 8 || pose[2] != offset + 4 + size) return -1;
+    const uint8_t* report = entry + 4 + 28 + 28;
+    return report[1] * 100 + report[2] * 10 + report[3];
+  };
+  expect("device pose: landscape turns both panels", held(3), 333);
+  expect("device pose: the same again is not sent", held(3), 0);
+  expect("device pose: face up keeps the panels turned", held(5), 533);
+  expect("device pose: the other landscape", held(4), 444);
+  expect("device pose: face down keeps the panels turned", held(6), 644);
+  expect("device pose: upright again", held(1), 111);
+}
+
 static void putInband(std::string& o, const void* p, size_t n) {
   put32(o, static_cast<uint32_t>(n));
   if (n) o.append(reinterpret_cast<const char*>(p), n);
@@ -2325,7 +2358,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk, hid_node("buttons", 22, 0x0C, 1), apfs, fb2})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk, hid_node("buttons", 22, 0x0C, 1), apfs, fb2, hid_node("devicepose", 25, 0xFF0C, 0x1D)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -2525,6 +2558,7 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+  test_pose_orientation();
   test_carplay_touch();
   test_interrupted_carplay_detach();
   test_keystore();
