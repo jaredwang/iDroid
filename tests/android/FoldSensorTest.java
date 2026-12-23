@@ -81,5 +81,22 @@ public final class FoldSensorTest {
         FoldSensor.Sample liveResume = zeroOpen.onHingeAngle(160f, 2_200_000_000L);
         checkSample(liveResume, FoldSensor.POSTURE_FLAT, 160f, FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true,
                 "zeroOpen resumes live streaming");
+
+        // 7. A hinge that reads 178-179 with the phone all the way open is open: 180, and stays so
+        // as it wavers, until it is really being closed.
+        FoldSensor.State full = new FoldSensor.State();
+        full.onScreenChanged(false, 3_000_000_000L);
+        check(full.onHingeAngle(179f, 3_050_000_000L) == null, "full cover ignores 179 deg");
+        checkSample(full.onScreenChanged(true, 3_100_000_000L), FoldSensor.POSTURE_FLAT, 180f, FoldSensor.FLAG_LIVE, true,
+                "full unfold at 179 deg is 180");
+        check(full.onHingeAngle(178f, 3_200_000_000L) == null, "full ignores 178 deg");
+        check(full.onHingeAngle(179f, 3_300_000_000L) == null, "full ignores 179 deg");
+        check(full.onHingeAngle(174f, 3_400_000_000L) == null, "full ignores 174 deg");
+        checkSample(full.onHingeAngle(173f, 3_500_000_000L), FoldSensor.POSTURE_FLAT, 173f,
+                FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, true, "full closing at 173 deg");
+        checkSample(full.onHingeAngle(176f, 3_600_000_000L), FoldSensor.POSTURE_FLAT, 176f,
+                FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, false, "full not again at 176 deg");
+        checkSample(full.onHingeAngle(177f, 3_700_000_000L), FoldSensor.POSTURE_FLAT, 180f,
+                FoldSensor.FLAG_LIVE | FoldSensor.FLAG_MOVING, false, "full again at 177 deg");
     }
 }

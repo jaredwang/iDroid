@@ -51,6 +51,11 @@ final class FoldSensor implements SensorEventListener {
         static final float FLAT_ENTER_DEG = 135f;
         static final float FLAT_EXIT_DEG = 115f;
         static final float OPEN_MIN_DEG = 15f;
+        // A phone opened all the way does not read 180: one's hinge goes between 178 and 179 as it
+        // lies there. iOS takes that for a phone a little closed and moves what it shows away from
+        // the fold, the Home Screen's two pages apart, which then jump with every drag.
+        static final float OPEN_FULL_ENTER_DEG = 177f;
+        static final float OPEN_FULL_EXIT_DEG = 174f;
         static final float DEADBAND_DEG = 0.5f;
         static final long MIN_INTERVAL_NS = 16_000_000L;
         static final float MAX_VELOCITY_DEG_S = 720f;
@@ -103,6 +108,8 @@ final class FoldSensor implements SensorEventListener {
         Sample onHingeAngle(float rawAngleDeg, long nanos) {
             if (!Float.isFinite(rawAngleDeg)) return null;
             float clamped = Math.max(0f, Math.min(180f, rawAngleDeg));
+            boolean wasFull = hasAngle && lastRawAngle == 180f;
+            if (clamped >= (wasFull ? OPEN_FULL_EXIT_DEG : OPEN_FULL_ENTER_DEG)) clamped = 180f;
             if (hasAngle && nanos > lastRawNs) {
                 float dt = (nanos - lastRawNs) * 1e-9f;
                 if (dt >= 0.001f && dt <= 0.5f) {
