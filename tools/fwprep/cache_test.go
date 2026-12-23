@@ -927,6 +927,30 @@ func TestPhoneAndPadDisplayPatches(t *testing.T) {
 	}
 }
 
+// Every display client asks QuartzCore's query_displays first, chronod before the display server
+// is up: the iPhone's cache and an arm64e_x1 one both get its longer retry budget.
+func TestDisplayQueryRetryBudget(t *testing.T) {
+	was := []byte{0x15, 0x00, 0x13, 0x8B} // add x21, x0, x19: the start and five seconds
+	for _, c := range []struct {
+		name    string
+		patches []codePatch
+		addr    uint64
+	}{{"iPhone", codePatches, 0x1843D6800}, {"arm64e_x1", codePatchesX1, 0x184360738}} {
+		i := slices.IndexFunc(c.patches, func(p codePatch) bool { return p.addr == c.addr })
+		if i < 0 {
+			t.Errorf("%s: no patch at %#x", c.name, c.addr)
+			continue
+		}
+		p := c.patches[i]
+		if sum := sha256.Sum256(was); p.sum != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s: replaces %s, want %x", c.name, p.sum, sum)
+		}
+		if !slices.Equal(p.words, []uint32{0x8B000E75}) { // add x21, x19, x0, lsl #3
+			t.Errorf("%s: words %#x", c.name, p.words)
+		}
+	}
+}
+
 func TestCPUOverlay(t *testing.T) {
 	dir := t.TempDir()
 	main := filepath.Join(dir, "dyld_shared_cache_arm64e")

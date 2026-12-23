@@ -412,6 +412,9 @@ var codePatchesX1 = []codePatch{
 	{addr: 0x1842D8058, expect: []uint32{0xF9400290}, words: []uint32{branch(0x1842D8058, 0x1842D80A0)}},
 	// The phone's software-rendering patches (codePatches), at this cache's addresses; each
 	// says what it is there.
+	// QuartzCore query_displays: 40 s for its retries, not five (codePatches, #1847). chronod,
+	// started with the system, asks before the display server is ready and aborted at every boot.
+	{addr: 0x184360738, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
 	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
 	// editingInteractionConfiguration] (mov x0, #0; ret).
@@ -1519,7 +1522,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-islands\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go)
+	phoneCachePatchVersion = "phone-11-islands-2\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget
 )
 
 func refreshCachePatches(root string) error {

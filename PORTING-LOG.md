@@ -148,7 +148,8 @@
 - 未改动的 `9d15185` 上同样失败，尚未排查。
 
 ### 3. 启用小组件后的零星崩溃（低优先级）
-- 每次开机 `WorldClockWidget` 崩溃约 3 次后停止，`chronod` 崩溃 1 次后由 launchd 重启；未见持续重启，桌面小组件照常显示。`PassbookWidgetsExtension` / `ScreenTimeWidgetExtension` 会被系统以 signal 9 结束。
+- 每次开机 `WorldClockWidget` 崩溃约 3 次后停止；未见持续重启，桌面小组件照常显示。`PassbookWidgetsExtension` / `ScreenTimeWidgetExtension` 会被系统以 signal 9 结束。
+- `chronod` 每次开机崩溃 1 次：已修复（2026-12-23）。QuartzCore `query_displays()` 在显示服务就绪前只重试 5 秒就 `abort`；上游 #1964 把期限放宽到 40 秒，但只覆盖 iPhone14,7 / iPad 的缓存，现在 `codePatchesX1` 也补上。
 
 ### 4. 展开横屏时打开 App 仍卡（GPU 负载）
 - iOS 横屏铺满展开内屏时，过渡期间 `backboardd` 每秒约 1800 个 render pass、600–800 ms GPU 时间，打开 App 15–28 fps、返回桌面约 45 fps。
