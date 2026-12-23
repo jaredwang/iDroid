@@ -33,7 +33,8 @@ final class PanelLink {
     private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     private static final int FOLD = 0x44464449;   // 'IDFD'
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
-    private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
+    private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
     private static final int CURSOR_IMAGE = 0x42434449;   // 'IDCB'
     private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
@@ -216,14 +217,21 @@ final class PanelLink {
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
     void resyncOrientation() {
-        resyncOrientation(false);
+        resyncOrientation(false, null);
     }
 
-    /** Re-emits display orientation, forcing a pulse when a rotated foldable inner panel is active. */
-    void resyncOrientation(boolean force) {
+    /**
+     * Re-emits display orientation, forcing a pulse when a rotated foldable inner panel is active;
+     * {@code afterDispatch} runs once it is on its way.
+     */
+    void resyncOrientation(boolean force, Runnable afterDispatch) {
         MotionSensors ms;
         synchronized (this) { ms = sensors; }
-        if (ms != null) ms.resyncOrientation(force);
+        if (ms != null) {
+            ms.resyncOrientation(force, afterDispatch);
+        } else if (afterDispatch != null) {
+            afterDispatch.run();
+        }
     }
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
@@ -237,6 +245,14 @@ final class PanelLink {
         if (!running || socket == null) return;
         if (outbox.isEmpty()) notifyAll();
         outbox.reading(nanos, sensor, x, y, z);
+    }
+
+    /** 9-axis compass device motion: NWU attitude, rate, userAccel, magRaw, magBias, heading, accuracy, calFlags. */
+    synchronized void compassMotion(long nanos, float[] m, int calFlags) {
+        if (!running || socket == null || outbox.full()) return;
+        ByteBuffer b = motionSample(nanos, COMPASS_MOTION);
+        for (int i = 0; i < 18; ++i) b.putFloat(m[i]);
+        b.putInt(calFlags);
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
@@ -322,10 +338,24 @@ final class PanelLink {
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
     void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
+        send(keys(page, first, firstDown, second, secondDown));
+    }
+
+    private static ByteBuffer keys(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
         pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
         pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
-        send(pair);
+        return pair;
+    }
+
+    /**
+     * Presses a consumer key where no panel is on the screen, on a connection of its own: one kept
+     * open would be sent every picture. The server reads what was sent before it sees the end.
+     */
+    static void tap(File path, int usage) throws IOException {
+        try (HostSocket s = HostSocket.connect(path)) {
+            s.getOutputStream().write(keys(PAGE_CONSUMER, usage, true, usage, false).array());
+        }
     }
 
     void tapReturn() {
@@ -497,7 +527,7 @@ final class PanelLink {
                     packet(COLOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
                 }
                 sendRinger();
-                sensors.seedHostOnly();
+                sensors.seedHostOnly(displayQuarterTurns);
                 sayFold();
                 sensors.seedHostOrientation();
                 keyboard.connected();

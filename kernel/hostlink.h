@@ -30,10 +30,10 @@
 //     not the phone's main panel (a foldable's inner one); u32 0, u32 0. Sent before the
 //     power message when it changes, never by a server with one panel;
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
-//     4 device motion, 5 orientation, 6 ambient light, 7 barometer, 8 proximity), u32
-//     microseconds between the samples iOS wants of it, 0: none (sensor off), u32 0. A sensor
-//     that reports on change (ambient light, proximity) is on at any rate but 0. Sent when it changes and, for the sensors that are on, to
-//     a client that connects.
+//     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion, 8 proximity,
+//     9 barometer), u32 microseconds between the samples iOS wants of it, 0: none (sensor off),
+//     u32 0. A sensor that reports on change (ambient light, proximity) is on at any rate but 0.
+//     Sent when it changes and, for the sensors that are on, to a client that connects.
 //   a hardware cursor image: u32 'IDCB', u32 width, u32 height, u32 sequence, then
 //     width * height * 4 bytes of RGBA8888 (sent when the cursor pixels change);
 //   a hardware cursor position: u32 'IDCP', u32 (x_i16 | y_i16 << 16),
@@ -89,6 +89,13 @@
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
 //     gravity, as the accelerometer's), u32 0;
+//   a 9-axis compass device motion sample, 80 bytes on the wire (expanding to the 108-byte
+//     kernel CompassMotionReport v2 / 164-byte HidCompassMotionEvent): u32 'IDCM',
+//     f32 attitude[4] (NWU quaternion x, y, z, w), f32 rotation rate[3] (rad/s),
+//     f32 user acceleration[3] (g), f32 mag_raw[3] (uT), f32 mag_bias[3] (uT),
+//     f32 heading_deg ([0, 360)), f32 heading_accuracy_deg (-1 if invalid),
+//     u32 cal_flags (bits 0..7 calibration level 0..5; bit 8 / 0x100 gyro sample valid,
+//     setting gyroCalibration bit 9 in CompassMotionReport::status only when true);
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again;
@@ -151,10 +158,17 @@ extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 // The host's sensors, by their number in 'IDSR' and 'IDSN'. The ambient light sensor's samples
 // are the light's CIE XYZ, Y in lux.
 enum Sensor : int {
-  kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMotion = 4, kOrientation = 5,
-  kAmbientLight = 6, kBarometer = 7, kProximity = 8
+  kAccelerometer = 1,
+  kGyro = 2,
+  kMagnetometer = 3,
+  kDeviceMotion = 4,
+  kOrientation = 5,
+  kAmbientLight = 6,
+  kCompassMotion = 7,
+  kProximity = 8,
+  kBarometer = 9,
 };
-inline constexpr int kSensors = 8;
+inline constexpr int kSensors = 9;
 
 // Flags in 'IDFD' (Input::b for kFold).
 inline constexpr uint32_t kFoldLive = 1u << 0;    // live hinge sensor sample (vs discrete screen switch)
@@ -185,16 +199,17 @@ void keyboard_leds(unsigned slot, int source, uint32_t mask);
 
 struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kGamepad, kMouse,
-                         kMouseDevice, kKeyboard, kKeyboardKey, kGamepadDevice, kPadSensor, kPadTouch, kPointer, kFold } kind;
+                         kMouseDevice, kKeyboard, kKeyboardKey, kGamepadDevice, kPadSensor, kPadTouch, kPointer,
+                         kCompassMotion, kFold } kind;
   unsigned slot;
   const DeviceInfo* device;  // device inventory, valid for the synchronous sink call
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; gamepad: buttons; pointer: buttons, flags; fold: posture, flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; stylus: phase, flags; sensor: Sensor; gamepad: buttons; pointer: buttons, flags; compass: 0, cal_flags; fold: posture, flags
   float x, y, z;  // touch / stylus: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z; fold: hinge angle (x), angular velocity deg/s (y)
   float pressure;  // stylus tip pressure (0..1)
   float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)
   float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
-  float motion[10];  // device motion, gamepad or mouse axes in wire order
+  float motion[18];  // device motion [0..9], gamepad/mouse axes, or compass motion [0..17]
   uint64_t time_ns;  // host monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
@@ -245,6 +260,10 @@ struct TorchSession {
   void shutdown();
 };
 
+// Allocates shared sensor-rate table before the first fork so child processes (e.g. locationd)
+// immediately wake the panel server (backboardd) when setting ReportInterval.
+void init();
+
 // The panel is switched on or off (it starts on).
 void power(bool on);
 // CoreBrightness's 16.16 slider (DisplayBrightnessSliderPosition). Guest IOKit runs in
@@ -259,6 +278,9 @@ void panel_shape(uint32_t width, uint32_t height, uint32_t turns, bool other = f
 
 // How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
 void sensor_interval(Sensor sensor, uint32_t us);
+// True once the guest has explicitly configured ReportInterval for `sensor`, storing the
+// latest interval (microseconds, 0: off) in *out_us.
+bool sensor_interval_of(Sensor sensor, uint32_t* out_us);
 void gamepad_owner(unsigned slot, int source, uint32_t generation = 0);
 void gamepad_color(unsigned slot, uint32_t rgb);
 void gamepad_motion(unsigned slot, bool enabled);

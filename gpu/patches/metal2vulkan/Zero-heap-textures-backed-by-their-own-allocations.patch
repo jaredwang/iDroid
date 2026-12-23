@@ -16,10 +16,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  1 file changed, 10 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index c0cbc9689d768c2aa16dd6db0e13d899b43e6607..7f784d976b8f57e7c9803ee0a9784244685cea5e 100644
+index 57eb371f24163cff6c6d9014215143918f69658b..d5fabf69181daf9b1290bfe0d28d909e56bf49fd 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2412,7 +2412,7 @@ impl Device {
+@@ -2809,7 +2809,7 @@ impl Device {
                      }
                      _ => Bind::Pooled,
                  };
@@ -28,7 +28,7 @@ index c0cbc9689d768c2aa16dd6db0e13d899b43e6607..7f784d976b8f57e7c9803ee0a9784244
                  Some(second_plane(core, &d, &shape, &second, bind, zeroed)?)
              }
              None => None,
-@@ -2463,9 +2463,9 @@ impl Device {
+@@ -2896,9 +2896,9 @@ impl Device {
              }
          };
          let (mut named, mut first, mut home) = (named, first, home);
@@ -41,7 +41,7 @@ index c0cbc9689d768c2aa16dd6db0e13d899b43e6607..7f784d976b8f57e7c9803ee0a9784244
          // Over an import in place, the import's buffer and the image's offset in it, and, for an
          // explicit `DRM_FORMAT_MOD_LINEAR` image, the bytes from there its move home acquires.
          let mut acquired = None;
-@@ -5983,6 +5983,12 @@ enum Source<'a> {
+@@ -6789,6 +6789,12 @@ enum Source<'a> {
      Over(&'a Buffer, u64, u64, Unplaced),
  }
  

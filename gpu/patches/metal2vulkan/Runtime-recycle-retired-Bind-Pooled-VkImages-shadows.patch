@@ -9,14 +9,14 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  crates/metal2vulkan-runtime/src/memory.rs  |   5 +
  crates/metal2vulkan-runtime/src/places.rs  | 271 ++++++++++++++++++++-
  crates/metal2vulkan-runtime/src/reaper.rs  |  56 +++++
- crates/metal2vulkan-runtime/src/texture.rs | 192 +++++++++++++--
- 4 files changed, 498 insertions(+), 26 deletions(-)
+ crates/metal2vulkan-runtime/src/texture.rs | 198 +++++++++++++--
+ 4 files changed, 501 insertions(+), 29 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index beecf87ee5c49496f337ff97c353c1ff321f506f..fd0d685297d211c18f4a51487aa1154730ec501c 100644
+index 0ff7fb4b1bdc3afc259c69f4f5e6de556d3fdde8..a61124e7ea96c31c0e75413a09a9efc0944fa478 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -3779,6 +3779,11 @@ fn idle_step<'a>(
+@@ -3683,6 +3683,11 @@ fn idle_step<'a>(
          // spans retire in a retirement round, which wakes the thread where `held` is set: stored
          // before the region's look at the completed work, as `ripe` stores it.
          drop(state);
@@ -363,10 +363,10 @@ index 72f9a972871ca4c482c8c5ed8395f33057ae7ea9..62d4fb31ed08efe320ed73d6083af8a1
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
-index 369d2e077c8597249b4e8f3f260123d0a8ca44cf..cf451a31da899d6955be976053711006f77017af 100644
+index 551a62fcfa0dc223d6f25e8390b9875781ee8554..ba46dc15fd413f38714c975fda557dd57c1c9ced 100644
 --- a/crates/metal2vulkan-runtime/src/reaper.rs
 +++ b/crates/metal2vulkan-runtime/src/reaper.rs
-@@ -82,6 +82,12 @@ pub(crate) enum Free {
+@@ -91,6 +91,12 @@ pub(crate) enum Free {
          /// `Block::drop` / `free_own` cannot free cached sibling memory or run the host
          /// deallocator prematurely.
          hold: Option<Arc<crate::memory::Block>>,
@@ -379,7 +379,7 @@ index 369d2e077c8597249b4e8f3f260123d0a8ca44cf..cf451a31da899d6955be976053711006
      },
      /// A dropped texture view's image views; the textures gauge falls with them.
      Views([Option<vk::ImageView>; 3]),
-@@ -96,7 +102,9 @@ pub(crate) enum Free {
+@@ -105,7 +111,9 @@ pub(crate) enum Free {
      Shadow {
          image: vk::Image,
          backing: Backing,
@@ -389,7 +389,7 @@ index 369d2e077c8597249b4e8f3f260123d0a8ca44cf..cf451a31da899d6955be976053711006
      },
      /// A dropped texture's view of its image's shadow.
      ShadowView(vk::ImageView),
-@@ -303,13 +311,40 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -327,13 +335,40 @@ pub(crate) fn free(core: &Core, object: Free) {
              image,
              backing,
              hold,
@@ -430,7 +430,7 @@ index 369d2e077c8597249b4e8f3f260123d0a8ca44cf..cf451a31da899d6955be976053711006
                  // A drawable's image is the consumer's swapchain's, which destroys it.
                  if !matches!(backing, Backing::Drawable) {
                      device.destroy_image(image, None);
-@@ -344,8 +379,29 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -368,8 +403,29 @@ pub(crate) fn free(core: &Core, object: Free) {
          Free::Shadow {
              image,
              backing,
@@ -461,10 +461,10 @@ index 369d2e077c8597249b4e8f3f260123d0a8ca44cf..cf451a31da899d6955be976053711006
              // its image until it retired, and every view of it went before it (each texture's
              // goes before the image its texture holds).
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e42797a7b752 100644
+index 597e00a77eda55c6cbf4cff09398bf08686dfb09..f435451f03cc81bdf7c7dc0fb4efd79f6fd980d3 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -537,6 +537,9 @@ pub(crate) struct AttachmentView {
+@@ -748,6 +748,9 @@ pub(crate) struct AttachmentView {
      /// A view of the image's second plane ([`TextureObject::plane_attachment`]).
      plane: bool,
      view: vk::ImageView,
@@ -474,7 +474,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
  }
  
  impl crate::kept::Handle for Arc<AttachmentView> {
-@@ -840,6 +843,10 @@ pub(crate) struct Image {
+@@ -1061,6 +1064,10 @@ pub(crate) struct Image {
      /// place (`crate::over`): the counters count its copies until it goes
      /// ([`Counters::copied_over_made`](crate::counters::Counters::copied_over_made)).
      copied_over: bool,
@@ -485,7 +485,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
      /// What holds the memory the image lies in, where it is not the image's own, while anything
      /// holds the image.
      _under: Option<Under>,
-@@ -1442,8 +1449,8 @@ impl Image {
+@@ -1740,8 +1747,8 @@ impl Image {
          let (d, shape, plan) = &shadowing.made;
          // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
          // its image format query for the shape (`plan`).
@@ -496,7 +496,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
                  .map_err(|unmade| unmade.error(d))?;
          core.counters.rise(Gauge::Shadows);
          core.counters.rise_by(Gauge::ShadowBytes, bytes);
-@@ -1474,6 +1481,8 @@ impl Image {
+@@ -1773,6 +1780,8 @@ impl Image {
              drawable: None,
              plane: None,
              copied_over: false,
@@ -505,7 +505,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
              _under: None,
          });
          core.work.home(core, &made)?;
-@@ -1505,13 +1514,21 @@ impl Drop for Image {
+@@ -1804,13 +1813,21 @@ impl Drop for Image {
              true => Free::Shadow {
                  image: self.image,
                  backing: self.backing,
@@ -514,7 +514,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
 +                made_usage: self.made_usage,
              },
              false => Free::Texture {
-                 views: [self.sampled, self.storage],
+                 views: [self.sampled, self.storage, self.raw_sampled],
                  image: self.image,
                  backing: self.backing,
                  hold,
@@ -527,7 +527,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
              },
          };
          self.core.pool.release_marked(&self.core, free, released);
-@@ -1570,12 +1587,33 @@ impl Drop for TextureInner {
+@@ -1869,12 +1886,33 @@ impl Drop for TextureInner {
              count.fetch_sub(1, Ordering::Relaxed);
          }
          let core = &self.core;
@@ -563,7 +563,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
          if self.view.is_none() && self.emulation == FormatEmulation::ChromaPairs {
              core.counters.fall(Gauge::ChromaTextures);
          }
-@@ -2261,6 +2299,8 @@ impl Device {
+@@ -2652,6 +2690,8 @@ impl Device {
              }),
              plane: None,
              copied_over: false,
@@ -572,16 +572,29 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
              _under: None,
          });
          // The texture's elements of set 1, written as it takes its index; a refusal frees the
-@@ -2551,7 +2591,7 @@ impl Device {
-             // SAFETY: the device is live, and `plan` was checked against its image format query
-             // (a retry's without the usages its query was asked with first); a heap's or a
-             // buffer's block is the device's, and the texture holds it.
--            unsafe { make(core, &d, &shape, plan, bind) }
-+            unsafe { make_recycled(core, &d, &shape, plan, bind) }
-         });
+@@ -2989,9 +3029,9 @@ impl Device {
+             Some(t) => match try_transient_then_ordinary(
+                 // SAFETY: the device is live, and `t` and `plan` were checked against their image
+                 // format queries; a heap's or a buffer's block is the device's, and the texture
+-                // holds it.
+-                || unsafe { make(core, &d, &shape, &t, Bind::Transient) },
+-                || unsafe { make(core, &d, &shape, &plan, bind) },
++                // holds it. A transient image has memory of its own, which nothing recycles.
++                || unsafe { make_recycled(core, &d, &shape, &t, Bind::Transient) },
++                || unsafe { make_recycled(core, &d, &shape, &plan, bind) },
+             ) {
+                 Ok((objects, true)) => {
+                     (home, plan, is_transient) = (t.home(), t, true);
+@@ -3004,7 +3044,7 @@ impl Device {
+                 // SAFETY: the device is live, and `plan` was checked against its image format query
+                 // (a retry's without the usages its query was asked with first); a heap's or a
+                 // buffer's block is the device's, and the texture holds it.
+-                unsafe { make(core, &d, &shape, plan, bind) }
++                unsafe { make_recycled(core, &d, &shape, plan, bind) }
+             }),
+         };
          // Where the device's linear image does not take the texture's layout, an image of its own
-         // that the submissions copy the bytes into and back, or, asked in place alone, none.
-@@ -2564,9 +2604,9 @@ impl Device {
+@@ -3018,9 +3058,9 @@ impl Device {
              block = None;
              acquired = None;
              // SAFETY: as above.
@@ -593,7 +606,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
              made.map_err(|unmade| unmade.error(&d))?;
          // The import's range the image's memory is: its bytes from its place.
          let imported = acquired.map(|(buffer, offset)| Imported {
-@@ -2688,6 +2728,10 @@ impl Device {
+@@ -3144,6 +3184,10 @@ impl Device {
              plane,
              copied_over: (named.as_ref())
                  .is_some_and(|named| matches!(named.form, Form::Copied(_))),
@@ -602,9 +615,9 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
 +                .map(Box::new),
 +            attachment: Mutex::new(recycled_attachment),
              _under: block,
-         });
-         if image.copied_over {
-@@ -5167,7 +5211,31 @@ unsafe fn make(
+         };
+         if d.pixel_format == PixelFormat::BGR10XRSRGB && plan.read && sampled.is_some() {
+@@ -5930,7 +5974,31 @@ unsafe fn make(
  ) -> Result<Objects, Unmade> {
      let mut made = Made::default();
      // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
@@ -637,7 +650,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
      if objects.is_err() {
          // SAFETY: nothing else holds what was made: no descriptor and no command names it.
          unsafe { made.destroy(core) };
-@@ -5258,6 +5326,8 @@ fn second_plane(
+@@ -6022,6 +6090,8 @@ fn second_plane(
          drawable: None,
          plane: None,
          copied_over: false,
@@ -646,7 +659,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
          _under: None,
      });
      Ok(plane)
-@@ -6494,7 +6564,15 @@ impl Made {
+@@ -7312,7 +7382,15 @@ impl Made {
          shape: &Shape,
          plan: &Plan,
          bind: Bind<'_>,
@@ -662,9 +675,9 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
 +    > {
          let device = &core.device;
          let mut list = plan.format_list();
-         let mut info = image_info(d, shape, plan, &mut list);
-@@ -6528,6 +6606,55 @@ impl Made {
-                 info.usage = try_usage;
+         let mut compression =
+@@ -7353,6 +7431,55 @@ impl Made {
+                 }
              }
          }
 +        let recycle_key = if try_recycle
@@ -719,7 +732,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
          let mut external = vk::ExternalMemoryImageCreateInfo::default();
          let planes = explicit_planes(bind);
          let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
-@@ -6714,7 +6841,11 @@ impl Made {
+@@ -7549,7 +7676,11 @@ impl Made {
          // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
          let usage = info.usage;
          let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
@@ -732,7 +745,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
      }
  
      /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
-@@ -9318,23 +9449,38 @@ pub(crate) trait TextureObject {
+@@ -10307,23 +10438,38 @@ pub(crate) trait TextureObject {
                      1 => vk::ImageViewType::TYPE_2D,
                      _ => vk::ImageViewType::TYPE_2D_ARRAY,
                  };
@@ -782,7 +795,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
                  core.counters.rise(Gauge::AttachmentViews);
                  let held = Arc::new(AttachmentView {
                      level: level_in_image,
-@@ -9342,6 +9488,7 @@ pub(crate) trait TextureObject {
+@@ -10331,6 +10477,7 @@ pub(crate) trait TextureObject {
                      layers,
                      plane: false,
                      view,
@@ -790,7 +803,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
                  });
                  kept.views.push((Arc::clone(&held), take));
                  held
-@@ -9429,6 +9576,7 @@ pub(crate) trait TextureObject {
+@@ -10418,6 +10565,7 @@ pub(crate) trait TextureObject {
                      layers,
                      plane: true,
                      view,
@@ -798,7 +811,7 @@ index bf40b90045fcc94eb126003db0b8cdd3030f6ee7..437f51ac8317cb6a18665435f598e427
                  });
                  kept.views.push((Arc::clone(&held), take));
                  held
-@@ -11480,6 +11628,8 @@ impl Device {
+@@ -12706,6 +12854,8 @@ impl Device {
              drawable: None,
              plane: None,
              copied_over: false,

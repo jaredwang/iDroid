@@ -34,10 +34,10 @@ index 605c519afebe323986fb4d8680f783da5cfe9cbb..725e9fe23b4fc86f3c3beb5385bf3d51
 +    fn host_buffers_frozen(&self) {}
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-index 7b8993caa6cd23fc666902a1108ffa27fc7d5c79..3acb6199ec346725858673454cfa9d60973db282 100644
+index 496c0b2baaf203270bd71e45a3e91d273d89446f..1841bfb8406fa5e48b9411dec0cdb11a1dc268dc 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-@@ -601,6 +601,9 @@ pub struct RtCommandBuffer {
+@@ -606,6 +606,9 @@ pub struct RtCommandBuffer {
      /// Pure read-only [`Kind::Merges`] chunks already synced by earlier committed parts of the
      /// same guest command buffer, shared across [`Self::next_part`] and cleared on event waits.
      part_synced: super::copied::PartSynced,
@@ -47,7 +47,7 @@ index 7b8993caa6cd23fc666902a1108ffa27fc7d5c79..3acb6199ec346725858673454cfa9d60
  }
  
  /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
-@@ -937,6 +940,7 @@ impl RtCommandBuffer {
+@@ -942,6 +945,7 @@ impl RtCommandBuffer {
              parts: Arc::default(),
              cut: AtomicBool::new(false),
              part_synced: super::copied::PartSynced::default(),
@@ -55,7 +55,7 @@ index 7b8993caa6cd23fc666902a1108ffa27fc7d5c79..3acb6199ec346725858673454cfa9d60
          }
      }
  
-@@ -1042,6 +1046,10 @@ impl RtCommandBuffer {
+@@ -1047,6 +1051,10 @@ impl RtCommandBuffer {
                  if let Some(work) = self.failure.work.get() {
                      let _ = part.failure.work.set(Arc::clone(work));
                  }
@@ -66,7 +66,7 @@ index 7b8993caa6cd23fc666902a1108ffa27fc7d5c79..3acb6199ec346725858673454cfa9d60
                  Some(RtObj::new(part))
              }
              Err(error) => {
-@@ -1961,6 +1969,11 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+@@ -1966,6 +1974,11 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
      fn names_work(&self, names: &Arc<WorkNames>) {
          let _ = self.failure.work.set(Arc::clone(names));
      }
@@ -79,10 +79,10 @@ index 7b8993caa6cd23fc666902a1108ffa27fc7d5c79..3acb6199ec346725858673454cfa9d60
  
  #[cfg(test)]
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index 063597ca7c84a39e2ed2d80158a2cc572f66db26..bf021d905b3d6326463520dcb15e085276329386 100644
+index afaa7fc52f6665e7f67fd802d9b931813c20419a..29d13d404061a09d0c7a65b5c95c75b2669bfb42 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -2298,6 +2298,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2299,6 +2299,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          // it in flight ([`WorkNames`]).
          let work_names = Arc::new(WorkNames::new(m.cb_obj_id));
          cb.names_work(&work_names);

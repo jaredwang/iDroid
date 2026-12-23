@@ -15,14 +15,14 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
-index bd316f922aa9dc8aaeee81ff941f1289ab574d5e..026b9b3c7958f7e19629a7e67fb381820425098c 100644
+index 918a94665508f8b46389b2b8f4d6ee5a82c27041..3a2e20a458fc0a4113d0629ec913476ecee60928 100644
 --- a/crates/metal2vulkan-runtime/src/kernel_map.rs
 +++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
 @@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
  /// The entries the map holds at most.
--pub(crate) const KERNEL_ENTRIES: usize = 1024;
+-pub(crate) const KERNEL_ENTRIES: usize = 2048;
 +pub(crate) const KERNEL_ENTRIES: usize = 4096;
  
  /// What a pipeline state compiles: the translator's key of its descriptor

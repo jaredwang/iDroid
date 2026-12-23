@@ -44,7 +44,8 @@ namespace gpulink=idroid::gpulink;
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnBadArgument=-3;
 #define logf(...) ((void)0)
 bool frame_info_untold(){return false;}
-void frame_info_tell(uint32_t,uint64_t,uint64_t){}
+void frame_info_tell(int,uint32_t,uint64_t,uint64_t){}
+std::atomic<int> g_active_panel{0};
 constexpr unsigned kSwapWaitMs=100;
 static int32_t answer_status=0;
 static uint64_t answer_value=0;
@@ -81,7 +82,7 @@ bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0
 KERNEL_END = r"""
 }
 struct SwapEvent{uint64_t name,value;};
-struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
+struct Swap { int panel=0; uint64_t queued_ns=0,work_start_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
 struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; }g_front;
 std::atomic<bool> g_front_on_host{false};
 thread_local uint32_t t_front_read=0;

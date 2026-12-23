@@ -46,11 +46,11 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  create mode 100644 crates/metal2vulkan-runtime/src/mip_bound.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
-index db3da5885cd27fc53488d82bd621ae92fe698a30..c631b0fd15ddff10d164624363ffb3a4ab6af431 100644
+index 9fed6e7260113dfacad15e19177f308c22c68ecf..e9074a5e5d9cb7770620b4f4c8aca40284ce4c28 100644
 --- a/crates/metal2vulkan-runtime/src/arrays.rs
 +++ b/crates/metal2vulkan-runtime/src/arrays.rs
 @@ -1525,6 +1525,12 @@ impl Arrays {
-         counters.fall(Gauge::LevelElements);
+         lock(&self.grants).fetches.len()
      }
  
 +    /// Whether sampled-image descriptors placed past `2 * TEXTURES` (`place_fetched`) are directly
@@ -59,14 +59,14 @@ index db3da5885cd27fc53488d82bd621ae92fe698a30..c631b0fd15ddff10d164624363ffb3a4
 +        self.occupancy.is_none() && self.fetch_elements > 0
 +    }
 +
-     /// Places an unswizzled fetch view in the fetch tail (`# Safety`: `s.0` live of `dev` in `s.1`).
-     pub(crate) unsafe fn place_fetched(&self, dev: &ash::Device, s: Sampled) -> Option<u32> {
-         let mut grants = lock(&self.grants);
+     /// Places an unswizzled fetch view in the fetch tail.
+     ///
+     /// # Safety
 diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
-index 825e597a06ac01620b1edf244b603ec0fbc747dc..a0d92f60ce11c27c2c940b611a72be184af8fb8e 100644
+index 8266a0f7d539ae337b05fefb73a85968306e4a94..afb2620860d00fa31f5f88febbf3ae140845c811 100644
 --- a/crates/metal2vulkan-runtime/src/blit.rs
 +++ b/crates/metal2vulkan-runtime/src/blit.rs
-@@ -1427,7 +1427,7 @@ impl BlitCommandEncoder {
+@@ -1435,7 +1435,7 @@ impl BlitCommandEncoder {
              // Marked after `ordered_command`, as a copy into a Shared buffer is. The copy writes
              // the block of its bytes, which the host reads (`crate::coherence`).
              building.wrote_host();
@@ -76,10 +76,10 @@ index 825e597a06ac01620b1edf244b603ec0fbc747dc..a0d92f60ce11c27c2c940b611a72be18
                  held.wrote(crate::coherence::Range::of_block(
                      &block.memory,
 diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
-index bbf9eca4a6e059cbdd81c597e5698acf2315e748..65b7ef26d5868183ea0c7ac7fdb5ec0f636a86cf 100644
+index 5e687f4c3c12ca8fd870a84624e7a39b0d0af498..d58fc106b1ce9685253300397e08b1bd9cbc84a5 100644
 --- a/crates/metal2vulkan-runtime/src/buffer.rs
 +++ b/crates/metal2vulkan-runtime/src/buffer.rs
-@@ -690,6 +690,38 @@ pub(crate) trait BufferObject {
+@@ -697,6 +697,38 @@ pub(crate) trait BufferObject {
          self.is_shared().then(|| self.object().block.memory.id)
      }
  
@@ -119,10 +119,10 @@ index bbf9eca4a6e059cbdd81c597e5698acf2315e748..65b7ef26d5868183ea0c7ac7fdb5ec0f
      /// its end.
      fn shared_span(&self, offset: u64, len: u64, atom: u64) -> Option<crate::coherence::Range> {
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb63364c7464c5 100644
+index c114c48d0231d3db94ee74446a2143e9f1464ac6..1fe5fc9893d673e7082ba6f5d9599341a31c60be 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -391,6 +391,36 @@ pub(crate) struct Building {
+@@ -406,6 +406,36 @@ pub(crate) struct Building {
      /// image at this point in the command buffer, keyed by `hazard_id` along with the texture's
      /// heap placement (if any) so overlapping alias writes invalidate only affected entries.
      shadow_clean: Vec<(u32, Option<Arc<Placement>>, Vec<crate::shadow::Area>)>,
@@ -159,7 +159,7 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
  }
  
  /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
-@@ -518,6 +548,8 @@ pub(crate) struct Gpu {
+@@ -537,6 +567,8 @@ pub(crate) struct Gpu {
      /// The first of its commands that may reach a resource past what it keeps
      /// ([`Building::reaches_unbound`]); None where every command reaches only what it keeps.
      pub(crate) unbound: Option<Unbound>,
@@ -168,7 +168,7 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
  }
  
  /// What makes a command buffer reach a resource past the objects it keeps ([`Gpu::kept`],
-@@ -702,6 +734,7 @@ impl CommandBuffer {
+@@ -727,6 +759,7 @@ impl CommandBuffer {
                              coherence,
                              invalid_resource: false,
                              unbound: None,
@@ -176,16 +176,16 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
                          },
                          handlers: Handlers {
                              scheduled: Vec::new(),
-@@ -730,6 +763,8 @@ impl CommandBuffer {
-                         presents: Vec::new(),
+@@ -758,6 +791,8 @@ impl CommandBuffer {
                          marks: None,
+                         render_tables: None,
                          shadow_clean: Vec::new(),
 +                        written_shared_blocks: Vec::new(),
 +                        host_buffers_frozen: false,
                      })),
                      ended: None,
                      times: Times::default(),
-@@ -989,6 +1024,17 @@ impl CommandBuffer {
+@@ -1128,6 +1163,17 @@ impl CommandBuffer {
              .is_none_or(|building| building.writes_unbound)
      }
  
@@ -203,7 +203,7 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
      /// No Metal counterpart: whether a command recorded so far may write block `id`, on every
      /// device, whether or not its Shared memory is host-coherent. A command writes the block of
      /// each Shared buffer it writes, of the Shared buffer under each texture over one it writes,
-@@ -1107,8 +1153,34 @@ impl CommandBuffer {
+@@ -1246,8 +1292,34 @@ impl CommandBuffer {
              handlers,
              stamps,
              presents,
@@ -238,7 +238,7 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
          state.times.kernel_start = times::host_time();
          if let Some(trace) = &mut gpu.trace {
              trace.committed = state.times.kernel_start;
-@@ -2619,11 +2691,27 @@ impl Building {
+@@ -2807,11 +2879,27 @@ impl Building {
          self.shadow_invalidate_all();
      }
  
@@ -269,7 +269,7 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
          }
      }
  
-@@ -2632,10 +2720,12 @@ impl Building {
+@@ -2820,10 +2908,12 @@ impl Building {
      /// host-coherent (`crate::coherence`). A buffer with no Shared block takes nothing: it has no
      /// such range either.
      pub(crate) fn wrote_shared_buffer(&mut self, buffer: &impl BufferObject) {
@@ -284,7 +284,7 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
          if let Some(held) = self.coherence() {
              held.wrote(buffer.shared_range(held.atom));
          }
-@@ -2646,10 +2736,12 @@ impl Building {
+@@ -2834,10 +2924,12 @@ impl Building {
      /// Shared type is not host-coherent (`TextureObject::shared_range`, `crate::coherence`). A
      /// texture with no Shared block takes nothing: it has no such range either.
      pub(crate) fn wrote_shared_texture(&mut self, texture: &impl TextureObject) {
@@ -299,7 +299,7 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
          if let Some(held) = self.coherence() {
              held.wrote(texture.shared_range(held.atom));
          }
-@@ -3274,11 +3366,13 @@ pub(crate) fn retire(
+@@ -3512,11 +3604,13 @@ pub(crate) fn retire(
          coherence: _,
          invalid_resource: _,
          unbound: _,
@@ -314,10 +314,10 @@ index 063ac1b5f9553f718d5e5e735a49d98663d34d10..b524c68f52deb16e787779582beb6336
          blocks,
          read_blocks,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index c759918bddfe972e787c672d0c58ed6068502d1f..e1b65518b8ba1986bf2300b1b083d313986d7c2c 100644
+index d40fced4c552c82523aced11aae147e67c731968..1a5a2ad7c4b5f84de45413e025836c7fba13f6b7 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -629,6 +629,8 @@ pub(crate) struct Core {
+@@ -656,6 +656,8 @@ pub(crate) struct Core {
      /// The live textures over a buffer in an image of their own (`crate::over`): while there are
      /// any, the commands track what they write.
      pub(crate) copied_overs: AtomicUsize,
@@ -326,7 +326,7 @@ index c759918bddfe972e787c672d0c58ed6068502d1f..e1b65518b8ba1986bf2300b1b083d313
      /// The device's compute limits.
      pub(crate) limits: EncoderLimits,
      /// A kernel the runtime lowers reads its constant-space arguments through uniform buffers of
-@@ -1431,6 +1433,7 @@ impl Device {
+@@ -1524,6 +1526,7 @@ impl Device {
              format_features_cache: Mutex::new(HashMap::new()),
              texels,
              copied_overs: AtomicUsize::new(0),
@@ -335,7 +335,7 @@ index c759918bddfe972e787c672d0c58ed6068502d1f..e1b65518b8ba1986bf2300b1b083d313
              constant_views,
              ring: Ring::new(
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..85586069056b6a9eb4c40bfa12e2f8a26a3a3806 100644
+index 10b00ebb35bffdf15a7dd03686549a03904fed8b..6d4c0f6b66e4cb7a6c63da8f2b5d0d74e1be8d33 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -50,6 +50,7 @@ mod kept;
@@ -347,46 +347,46 @@ index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..85586069056b6a9eb4c40bfa12e2f8a2
  mod own;
  mod pass;
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index fd0d685297d211c18f4a51487aa1154730ec501c..17cdafe282db6b6f36bb692574b131517a287570 100644
+index a61124e7ea96c31c0e75413a09a9efc0944fa478..b1f6411aa6f022d6b8a4421a1402dd3921a2805d 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -795,6 +795,8 @@ pub(crate) struct Block {
+@@ -800,6 +800,8 @@ pub(crate) struct Block {
+     /// Of a Shared block whose host writes the consumer announces
+     /// ([`crate::Block::announce_host_writes`]): set once, from then on.
      pub(crate) announced: AtomicBool,
-     /// Live indexed textures and views in this heap block, by padded plane format.
-     pub(crate) padded_planes: [AtomicUsize; 2],
 +    /// Committed command buffers not yet retired that may write this Shared block on the GPU.
 +    pub(crate) gpu_writes_in_flight: AtomicUsize,
  }
  
  impl Block {
-@@ -814,6 +816,7 @@ impl Block {
+@@ -819,6 +821,7 @@ impl Block {
              dma_buf: None,
-             announced: AtomicBool::new(false),
              padded_planes: Default::default(),
+             announced: AtomicBool::new(false),
 +            gpu_writes_in_flight: AtomicUsize::new(0),
          }
      }
  
-@@ -851,6 +854,7 @@ impl Block {
+@@ -856,6 +859,7 @@ impl Block {
              dma_buf: None,
-             announced: AtomicBool::new(false),
              padded_planes: Default::default(),
+             announced: AtomicBool::new(false),
 +            gpu_writes_in_flight: AtomicUsize::new(0),
          }
      }
  
-@@ -879,6 +883,7 @@ impl Block {
+@@ -884,6 +888,7 @@ impl Block {
              dma_buf: None,
-             announced: AtomicBool::new(false),
              padded_planes: Default::default(),
+             announced: AtomicBool::new(false),
 +            gpu_writes_in_flight: AtomicUsize::new(0),
          }
      }
  
-@@ -4529,6 +4534,7 @@ pub(crate) fn sparse_block(
+@@ -4432,6 +4437,7 @@ pub(crate) fn sparse_block(
          dma_buf: None,
-         announced: AtomicBool::new(false),
          padded_planes: Default::default(),
+         announced: AtomicBool::new(false),
 +        gpu_writes_in_flight: AtomicUsize::new(0),
      }
  }
@@ -1856,10 +1856,10 @@ index 727d3c5550db76d6a04cd77f4ea29820c63a997d..00fcc1455d0f499d8825e3fac0192770
 +    f32::from_le_bytes(bytes)
 +}
 diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
-index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070926ca605 100644
+index ba46dc15fd413f38714c975fda557dd57c1c9ced..d2184a48597b44643d2b1ffa5d8aca633d084920 100644
 --- a/crates/metal2vulkan-runtime/src/reaper.rs
 +++ b/crates/metal2vulkan-runtime/src/reaper.rs
-@@ -86,6 +86,8 @@ pub(crate) enum Free {
+@@ -95,6 +95,8 @@ pub(crate) enum Free {
          recycle: Option<Box<crate::places::ImageRecycleKey>>,
          /// Cached base attachment `VkImageView` carried alongside a recyclable image.
          attachment: Option<crate::places::RecycledAttachment>,
@@ -1868,7 +1868,7 @@ index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070
          bytes: u64,
          made_usage: vk::ImageUsageFlags,
      },
-@@ -118,6 +120,8 @@ pub(crate) enum Free {
+@@ -127,6 +129,8 @@ pub(crate) enum Free {
      LevelViews(Vec<vk::ImageView>),
      /// A dropped swizzled target's fetch-tail element and unswizzled attachment-fetch view.
      Fetched(u32, vk::ImageView),
@@ -1877,7 +1877,7 @@ index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070
      /// A dropped texture's resolve image (`crate::texture`'s `Resolved`), its attachment views
      /// and its memory of `bytes`, freed as a texture's are; the resolve images gauges fall with
      /// it.
-@@ -313,12 +317,13 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -337,12 +341,13 @@ pub(crate) fn free(core: &Core, object: Free) {
              hold,
              recycle,
              attachment,
@@ -1892,7 +1892,7 @@ index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070
                          core,
                          *key,
                          crate::places::RecycledImage {
-@@ -329,10 +334,16 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -353,10 +358,16 @@ pub(crate) fn free(core: &Core, object: Free) {
                              sampled: views[0],
                              storage: views[1],
                              attachment,
@@ -1911,7 +1911,7 @@ index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070
                      }
                  }
              }
-@@ -345,6 +356,9 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -369,6 +380,9 @@ pub(crate) fn free(core: &Core, object: Free) {
                  if let Some((_, _, view)) = attachment {
                      device.destroy_image_view(view, None);
                  }
@@ -1921,7 +1921,7 @@ index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070
                  // A drawable's image is the consumer's swapchain's, which destroys it.
                  if !matches!(backing, Backing::Drawable) {
                      device.destroy_image(image, None);
-@@ -384,19 +398,24 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -408,19 +422,24 @@ pub(crate) fn free(core: &Core, object: Free) {
              made_usage,
          } => {
              if let (Some(key), Backing::Placed(place)) = (recycle, backing) {
@@ -1959,7 +1959,7 @@ index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070
                      core.counters.fall(Gauge::Shadows);
                      core.counters.fall_by(Gauge::ShadowBytes, bytes);
                      return;
-@@ -436,6 +455,10 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -460,6 +479,10 @@ pub(crate) fn free(core: &Core, object: Free) {
              core.arrays.vacate_fetched(device, el);
              device.destroy_image_view(view, None);
          },
@@ -1971,10 +1971,10 @@ index cf451a31da899d6955be976053711006f77017af..475d91774be409a725118a95a6b0e070
              views,
              image,
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index f120d0e4a39d11c88422627b84d2cfed12dcf30d..3736f4afe414f4af5c0ea9cecffc22376f5890b9 100644
+index 96e7a93a5316a0d98462f1178fe7e7962d2a0411..53c65c133214e3d4503045c5cb9d5a79f6e5f3ae 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -385,6 +385,9 @@ pub(crate) struct Draws {
+@@ -391,6 +391,9 @@ pub(crate) struct Draws {
      /// (`StageModule::own_pixel_textures`), sorted: what a draw copies of an attachment it reads
      /// through one on a device without the attachment feedback loop (`crate::shadow`).
      pub(crate) own_pixel: Vec<u32>,
@@ -1984,7 +1984,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..3736f4afe414f4af5c0ea9cecffc2237
      /// The colour attachments the fragment function reads at its own pixel (`[[color(n)]]`)
      /// through the element a draw pushes for each (`PushField::FetchedColor`), sorted: each an
      /// attachment read of the pass through its texture's second element, ordered after every
-@@ -959,7 +962,14 @@ impl Bare {
+@@ -963,7 +966,14 @@ impl Bare {
              .enabled()
              .features
              .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
@@ -2000,7 +2000,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..3736f4afe414f4af5c0ea9cecffc2237
          let agree = !of_bare.inputs
              && of_bare.buffers == own.buffers
              && of_bare.textures == own.textures
-@@ -1609,6 +1619,7 @@ fn draws(
+@@ -1703,6 +1713,7 @@ fn draws(
      arrays: u8,
      mesh: bool,
      occupancy: bool,
@@ -2008,7 +2008,7 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..3736f4afe414f4af5c0ea9cecffc2237
  ) -> Result<(Draws, Numbering), Error> {
      let translated = &pipeline.interface;
      if !pipeline
-@@ -1988,6 +1999,28 @@ fn draws(
+@@ -2093,6 +2104,28 @@ fn draws(
      let vertex_writes = translated.writes_unbound_resources
          || (buffers.iter().chain(&textures))
              .any(|&(table, _, access)| table != FRAGMENT && access.writes());
@@ -2037,15 +2037,15 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..3736f4afe414f4af5c0ea9cecffc2237
      let draws = Draws {
          buffers,
          textures,
-@@ -1996,6 +2029,7 @@ fn draws(
-         storage_reads,
+@@ -2103,6 +2136,7 @@ fn draws(
+         rows,
          formatless,
          own_pixel,
 +        bounded_mip_textures,
          fetched,
          planes_fetched,
          in_place_colors,
-@@ -2713,6 +2747,7 @@ impl RenderCompiled {
+@@ -2864,6 +2898,7 @@ impl RenderCompiled {
              content.made_for.0,
              mesh.is_some(),
              occupancy,
@@ -2054,18 +2054,18 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..3736f4afe414f4af5c0ea9cecffc2237
          // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
          // makes such a texture.
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b55ca74a5 100644
+index 9a75de30178adc38b74b7201f28faa2d83f97839..a12e02159d07462af5b135ef5620bc734d422981 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -128,6 +128,7 @@
+@@ -134,6 +134,7 @@
  //! carries [`PrecisionNote::DepthDenormals`].
  
  use crate::alias::{self, Placement};
 +use crate::arrays::ResourceId;
  use crate::buffer::{Buffer, BufferInner, BufferObject};
  use crate::command::{Building, CommandBuffer, Unbound};
- use crate::counters::{Gauge, Metric, home_moves};
-@@ -563,8 +564,10 @@ struct AttachmentReads {
+ use crate::counters::{home_moves, Gauge, Metric};
+@@ -571,8 +572,10 @@ struct AttachmentReads {
      /// Without the feedback loop: each texture that reads a shadow, and what the draw reads
      /// through it.
      shadow_reads: Vec<ShadowRead>,
@@ -2078,7 +2078,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
      /// What the draw reads in place: through input attachments, or through tile images.
      in_place: InPlace,
      /// It reads, through the feedback loop, what the attachment holds other than at its
-@@ -628,6 +631,35 @@ fn update_offset(bound: &mut u64, offset: u64, dirty: &mut u32, slot: usize) {
+@@ -652,6 +655,35 @@ fn update_offset(bound: &mut u64, offset: u64, dirty: &mut u32, slot: usize) {
      }
  }
  
@@ -2114,7 +2114,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
  /// What a buffer slot holds. A binding carries the stride its call bound it with, the
  /// `attributeStride` (0 for a plain bind, as plain Metal reads a vertex layout of
  /// `MTLBufferLayoutStrideDynamic` bound so), which such a layout at the slot fetches at.
-@@ -640,8 +672,9 @@ enum Bound {
+@@ -664,8 +696,9 @@ pub(crate) enum Bound {
          offset: u64,
          stride: u64,
      },
@@ -2126,7 +2126,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
  }
  
  /// One function's argument tables: their objects borrowed from what the command buffer keeps
-@@ -693,7 +726,7 @@ impl Tables {
+@@ -739,7 +772,7 @@ impl Tables {
      /// The stride buffer slot `slot`'s binding carries, 0 where nothing is bound.
      fn stride(&self, slot: u32) -> u64 {
          match self.buffers.get(slot as usize) {
@@ -2135,7 +2135,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
              Some(Bound::Empty) | None => 0,
          }
      }
-@@ -723,7 +756,7 @@ impl Tables {
+@@ -769,7 +802,7 @@ impl Tables {
              Some(Bound::Buffer { buffer, offset, .. }) => {
                  crate::encoder::bounds(buffer.length(), *offset)
              }
@@ -2144,7 +2144,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
              Some(Bound::Empty) | None => [0; 8],
          }
      }
-@@ -1077,8 +1110,9 @@ pub struct RenderCommandEncoder {
+@@ -1194,8 +1227,9 @@ pub struct RenderCommandEncoder {
      moved: Vec<Moved>,
      /// The images the pass's draws read through their shadows, without the feedback loop.
      shadowed: Vec<Shadowed>,
@@ -2156,7 +2156,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
      /// What the draw being recorded reads in place, without the feedback loop
      /// ([`AttachmentReads`]'s `in_place`).
      in_place: InPlace,
-@@ -2228,7 +2262,8 @@ impl RenderCommandEncoder {
+@@ -2392,7 +2426,8 @@ impl RenderCommandEncoder {
          let slot = slot(index)?;
          let length = crate::encoder::bytes_length(bytes)?;
          let placed = self.building().write_ring_placed(bytes)?;
@@ -2166,8 +2166,8 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
          self.changed();
          Ok(())
      }
-@@ -5922,6 +5957,23 @@ impl RenderCommandEncoder {
-                 }));
+@@ -6173,6 +6208,23 @@ impl RenderCommandEncoder {
+                 return Err(attachment_read(cause));
              }
              if !texture.looped() {
 +                // If this read-only fragment slot is provably restricted to mip levels strictly
@@ -2189,8 +2189,8 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
 +                }
                  // A shadow holds what one layer of its attachment rendered, and no depth plane of
                  // a 3D texture's: its copies are of layers at the plane 0 (`region`).
-                 if a.layers > 1
-@@ -5939,7 +5991,7 @@ impl RenderCommandEncoder {
+                 if a.layers > 1 {
+@@ -6189,7 +6241,7 @@ impl RenderCommandEncoder {
                      areas: texture.read_areas(own),
                      own_pixel: own.is_some(),
                  });
@@ -2199,7 +2199,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
                  continue;
              }
              found.reads |= reaches;
-@@ -6075,6 +6127,121 @@ impl RenderCommandEncoder {
+@@ -6333,6 +6385,121 @@ impl RenderCommandEncoder {
          Ok(found)
      }
  
@@ -2318,10 +2318,10 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
 +        texture.prefix_resource_id(prefix_levels)
 +    }
 +
-     /// The colour of the pass a texture slot of `draws` reads in place, on a device without the
-     /// feedback loop: a slot of the fragment function it reads only at its own pixel, through
+     /// The colour of the pass a texture slot of `draws` reads in place: a slot of the
+     /// fragment function it reads only at its own pixel, through
      /// the input attachment of the colour its word names where the word says so
-@@ -7493,7 +7660,12 @@ fn fill_push(
+@@ -7783,7 +7950,12 @@ fn fill_push(
          [u64; 3],
      ),
      [alpha_test, viewports, near, span]: [u32; 4],
@@ -2335,7 +2335,7 @@ index ea15ae2566ad1e882610b1887df1facf757d27de..a2173162797bdb264c6afae9c6ecc15b
      state: &RenderPipelineState,
  ) {
      let draws = &state.inner.compiled.draws;
-@@ -7531,8 +7703,15 @@ fn fill_push(
+@@ -7821,8 +7993,15 @@ fn fill_push(
                          id.index = in_place_word(id.index, color);
                          return id.to_bits();
                      }
@@ -2374,11 +2374,11 @@ index d1575f419bb9cd0cfed9016ede995bf2583926de..36aef3b1f3c209f0140e530b6c146a0f
  
  impl Drop for SamplerInner {
 diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
-index 0d2ca17d062c87b4fed5524e2ce028e43902f6d7..23ac7f80799ad22b309c6a3315bcbabad7b58f8c 100644
+index a3a977b1e5925cd16f626a6ea132bcbe3eade537..561861773a9d06c5ee34284ccf3be8bc8d68a397 100644
 --- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
-@@ -101,6 +101,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
-         storage_reads: Vec::new(),
+@@ -103,6 +103,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+         rows: Vec::new(),
          formatless: Vec::new(),
          own_pixel: Vec::new(),
 +        bounded_mip_textures: Vec::new(),
@@ -2386,10 +2386,10 @@ index 0d2ca17d062c87b4fed5524e2ce028e43902f6d7..23ac7f80799ad22b309c6a3315bcbaba
          planes_fetched: Vec::new(),
          in_place_colors: 0,
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e45ec49c6 100644
+index f435451f03cc81bdf7c7dc0fb4efd79f6fd980d3..b3fd206f55c78d26f0ca7483e8c147a3df48f7f9 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -280,6 +280,10 @@ pub(crate) struct TextureInner {
+@@ -284,6 +284,10 @@ pub(crate) struct TextureInner {
      /// mapping and range, and the view once a draw read through it, which its second element
      /// names.
      shadow: Option<ShadowView>,
@@ -2400,7 +2400,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
      /// Its run of set 1's level elements ([`TextureObject::hold_levels`]), once a dispatch or a
      /// draw bound it to a slot written or read at a level other than the constant 0, and given
      /// back with it.
-@@ -847,6 +851,9 @@ pub(crate) struct Image {
+@@ -1068,6 +1072,9 @@ pub(crate) struct Image {
      recycle: Option<Box<crate::places::ImageRecycleKey>>,
      /// Cached base attachment `VkImageView` recycled across transient `Bind::Pooled` textures.
      attachment: Mutex<Option<crate::places::RecycledAttachment>>,
@@ -2410,7 +2410,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
      /// What holds the memory the image lies in, where it is not the image's own, while anything
      /// holds the image.
      _under: Option<Under>,
-@@ -1449,7 +1456,7 @@ impl Image {
+@@ -1747,7 +1754,7 @@ impl Image {
          let (d, shape, plan) = &shadowing.made;
          // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
          // its image format query for the shape (`plan`).
@@ -2419,7 +2419,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              unsafe { make_recycled(core, d, shape, plan, Bind::Pooled) }
                  .map_err(|unmade| unmade.error(d))?;
          core.counters.rise(Gauge::Shadows);
-@@ -1483,6 +1490,7 @@ impl Image {
+@@ -1782,6 +1789,7 @@ impl Image {
              copied_over: false,
              recycle: recycle.map(Box::new),
              attachment: Mutex::new(None),
@@ -2427,7 +2427,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              _under: None,
          });
          core.work.home(core, &made)?;
-@@ -1527,6 +1535,11 @@ impl Drop for Image {
+@@ -1826,6 +1834,11 @@ impl Drop for Image {
                  attachment: (self.attachment.get_mut())
                      .unwrap_or_else(std::sync::PoisonError::into_inner)
                      .take(),
@@ -2439,7 +2439,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
                  bytes: self.bytes,
                  made_usage: self.made_usage,
              },
-@@ -1686,6 +1699,17 @@ impl Drop for TextureInner {
+@@ -1997,6 +2010,17 @@ impl Drop for TextureInner {
          if let Some((el, v)) = fetched {
              core.pool.release(core, Free::Fetched(el, v));
          }
@@ -2457,7 +2457,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
          // Its run's elements go null before its views go.
          let levels = (self.levels.get_mut())
              .unwrap_or_else(std::sync::PoisonError::into_inner)
-@@ -2301,6 +2325,7 @@ impl Device {
+@@ -2692,6 +2716,7 @@ impl Device {
              copied_over: false,
              recycle: None,
              attachment: Mutex::new(None),
@@ -2465,7 +2465,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              _under: None,
          });
          // The texture's elements of set 1, written as it takes its index; a refusal frees the
-@@ -2348,6 +2373,7 @@ impl Device {
+@@ -2739,6 +2764,7 @@ impl Device {
              emulation: plan.emulation,
              attachments: Mutex::default(),
              shadow: None,
@@ -2473,7 +2473,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              levels: Mutex::new(None),
              two_plane: false,
              normalized_color,
-@@ -2606,8 +2632,12 @@ impl Device {
+@@ -3060,8 +3086,12 @@ impl Device {
              // SAFETY: as above.
              made = unsafe { make_recycled(core, &d, &shape, &plan, Bind::Pooled) };
          }
@@ -2488,15 +2488,15 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
          // The import's range the image's memory is: its bytes from its place.
          let imported = acquired.map(|(buffer, offset)| Imported {
              buffer,
-@@ -2732,6 +2762,7 @@ impl Device {
+@@ -3188,6 +3218,7 @@ impl Device {
                  .filter(|_| matches!(backing, Backing::Placed(_)))
                  .map(Box::new),
              attachment: Mutex::new(recycled_attachment),
 +            prefix_views: Mutex::new(recycled_prefixes),
              _under: block,
-         });
-         if image.copied_over {
-@@ -2859,6 +2890,7 @@ impl Device {
+         };
+         if d.pixel_format == PixelFormat::BGR10XRSRGB && plan.read && sampled.is_some() {
+@@ -3352,6 +3383,7 @@ impl Device {
              emulation: plan.emulation,
              attachments: Mutex::default(),
              shadow,
@@ -2504,7 +2504,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              levels: Mutex::new(None),
              two_plane,
              normalized_color,
-@@ -5216,7 +5248,7 @@ unsafe fn make(
+@@ -5979,7 +6011,7 @@ unsafe fn make(
          // SAFETY: nothing else holds what was made: no descriptor and no command names it.
          unsafe { made.destroy(core) };
      }
@@ -2513,7 +2513,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
  }
  
  unsafe fn make_recycled(
-@@ -5230,6 +5262,7 @@ unsafe fn make_recycled(
+@@ -5993,6 +6025,7 @@ unsafe fn make_recycled(
          Objects,
          Option<crate::places::ImageRecycleKey>,
          Option<crate::places::RecycledAttachment>,
@@ -2521,7 +2521,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
      ),
      Unmade,
  > {
-@@ -5328,6 +5361,7 @@ fn second_plane(
+@@ -6092,6 +6125,7 @@ fn second_plane(
          copied_over: false,
          recycle: None,
          attachment: Mutex::new(None),
@@ -2529,7 +2529,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
          _under: None,
      });
      Ok(plane)
-@@ -6570,6 +6604,7 @@ impl Made {
+@@ -7388,6 +7422,7 @@ impl Made {
              Objects,
              Option<crate::places::ImageRecycleKey>,
              Option<crate::places::RecycledAttachment>,
@@ -2537,7 +2537,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
          ),
          Unmade,
      > {
-@@ -6649,6 +6684,7 @@ impl Made {
+@@ -7474,6 +7509,7 @@ impl Made {
                      ),
                      Some(key),
                      hit.attachment,
@@ -2545,7 +2545,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
                  ));
              }
              Some(key)
-@@ -6845,6 +6881,7 @@ impl Made {
+@@ -7680,6 +7716,7 @@ impl Made {
              (image, backing, requirements.size, usage, sampled, storage),
              recycle_key.filter(|_| matches!(backing, Backing::Placed(_))),
              None,
@@ -2553,7 +2553,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
          ))
      }
  
-@@ -8301,6 +8338,7 @@ impl Texture {
+@@ -9179,6 +9216,7 @@ impl Texture {
              emulation: plan.emulation,
              attachments: Mutex::default(),
              shadow,
@@ -2561,7 +2561,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              levels: Mutex::new(None),
              two_plane,
              normalized_color,
-@@ -8926,6 +8964,101 @@ pub(crate) trait TextureObject {
+@@ -9955,6 +9993,101 @@ pub(crate) trait TextureObject {
          Ok((s != 0).then_some(s))
      }
  
@@ -2663,7 +2663,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
      /// Its image's shadow, and its own view of it at its second element, each made where it has
      /// none yet (`crate::shadow`): what a draw reads an attachment through on a device without
      /// the attachment feedback loop. The element is written where the texture still owns its
-@@ -10087,6 +10220,18 @@ pub(crate) trait TextureObject {
+@@ -11098,6 +11231,18 @@ pub(crate) trait TextureObject {
          None
      }
  
@@ -2682,7 +2682,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
      /// Whether the host reads the GPU's writes to it with no copy: a texture in place over a
      /// Shared buffer.
      fn host_reads(&self) -> bool {
-@@ -11370,6 +11515,7 @@ impl Device {
+@@ -12582,6 +12727,7 @@ impl Device {
              emulation: FormatEmulation::Direct,
              attachments: Mutex::default(),
              shadow: None,
@@ -2690,7 +2690,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              levels: Mutex::new(None),
              two_plane: false,
              normalized_color,
-@@ -11630,6 +11776,7 @@ impl Device {
+@@ -12856,6 +13002,7 @@ impl Device {
              copied_over: false,
              recycle: None,
              attachment: Mutex::new(None),
@@ -2698,7 +2698,7 @@ index 437f51ac8317cb6a18665435f598e42797a7b752..864172932136701c700f98c2d68f1b2e
              _under: Some(Under::Surface {
                  _block: made.block,
                  d3d11: general,
-@@ -11686,6 +11833,7 @@ impl Device {
+@@ -12912,6 +13059,7 @@ impl Device {
              emulation: plan.emulation,
              attachments: Mutex::default(),
              shadow,

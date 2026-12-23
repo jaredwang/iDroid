@@ -39,7 +39,7 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  5 files changed, 563 insertions(+), 62 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..ee97d83431b651dc1d06d133605c531c48e019df 100644
+index 57a4c40751f38f0cd969dc70c1054fb279b97896..f48ae1116e865a306dee6ecc5081d9d11a780772 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -269,6 +269,13 @@ pub(crate) struct Core {
@@ -56,10 +56,10 @@ index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..ee97d83431b651dc1d06d133605c531c
      /// The flushes and invalidates of Shared memory where its type is not host-coherent: the
      /// device's atom, and the command buffers in flight that may write Shared memory
      /// (`crate::coherence`). `None` where the Shared type is host-coherent, decided at the make:
-@@ -1264,6 +1271,14 @@ impl Device {
-                     .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+@@ -1345,6 +1352,14 @@ impl Device {
              })
              .fold(0, |bits, (index, _)| bits | 1 << index);
+         let lazily_allocated = crate::texture::lazily_allocated_memory_types(&capabilities.memory);
 +        // SAFETY: `device` was created with the floor's features.
 +        let image_bits = unsafe { floor::optimal_image_memory_bits(&device) };
 +        let image_private =
@@ -71,7 +71,7 @@ index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..ee97d83431b651dc1d06d133605c531c
  
          let work = Work::new();
          let alignment = memory::buffer_alignment(&device);
-@@ -1287,6 +1302,8 @@ impl Device {
+@@ -1373,6 +1388,8 @@ impl Device {
              consumer_features,
              queue,
              memory_types,
@@ -79,8 +79,8 @@ index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..ee97d83431b651dc1d06d133605c531c
 +            image_private_heap_bytes,
              coherence,
              device_local,
-             unified_memory,
-@@ -2511,6 +2528,10 @@ impl Core {
+             lazily_allocated,
+@@ -2616,6 +2633,10 @@ impl Core {
          }
      }
  
@@ -92,10 +92,10 @@ index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..ee97d83431b651dc1d06d133605c531c
      /// called: the device tests' stand-in for a full device, which only they set. A Private one
      /// fails out of device memory while [`fail_private`](Self::fail_private) counts, a Shared one
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index f1affea99ed24dee9b2fb47f385a820d554a416c..f8b0ab456f25972b999ad689eb03d1daf75d2ffe 100644
+index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..05bf5d6fcc68a4e6452ad0b6277d85b2d852d196 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -2297,6 +2297,65 @@ pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
+@@ -2308,6 +2308,65 @@ pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
      answer.memory_requirements.memory_type_bits
  }
  
@@ -161,7 +161,7 @@ index f1affea99ed24dee9b2fb47f385a820d554a416c..f8b0ab456f25972b999ad689eb03d1da
  /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
  /// Shared storage's the first of them that is host-coherent too where one is, or a
  /// [`Missing::MemoryType`] for each that has none.
-@@ -2525,3 +2584,47 @@ pub(crate) fn vulkan_name(member: &str) -> String {
+@@ -2541,3 +2600,47 @@ pub(crate) fn vulkan_name(member: &str) -> String {
      }
      name
  }
@@ -210,7 +210,7 @@ index f1affea99ed24dee9b2fb47f385a820d554a416c..f8b0ab456f25972b999ad689eb03d1da
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2db26524ca 100644
+index bc5b386c50b1f0bbc4c30000c5d21b3644a22eac..6c8a5db94baa1a1c0183ab064ed50b141121ca00 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -379,6 +379,11 @@ impl AllocationId {
@@ -225,7 +225,7 @@ index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2d
  }
  
  /// Nearest Metal counterpart: the memory of a placement `MTLHeap`, which the consumer places
-@@ -1330,6 +1335,13 @@ pub(crate) enum Loose {
+@@ -1264,6 +1269,13 @@ pub(crate) enum Loose {
          memory: vk::DeviceMemory,
          _hold: Option<Arc<Block>>,
      },
@@ -239,7 +239,7 @@ index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2d
      /// An idle preprocess region of `bytes`, its buffer and memory (`crate::indirect::Region`).
      Preprocess {
          buffer: vk::Buffer,
-@@ -1353,6 +1365,7 @@ impl Loose {
+@@ -1287,6 +1299,7 @@ impl Loose {
          match self {
              Loose::Texture { bytes, .. }
              | Loose::SurfaceImport { bytes, .. }
@@ -247,7 +247,7 @@ index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2d
              | Loose::Preprocess { bytes, .. }
              | Loose::RingBlock { bytes, .. } => *bytes,
              // Its pages are the dma-buf import's, counted there.
-@@ -3882,8 +3895,9 @@ pub(crate) unsafe fn allocate_spilling(
+@@ -3785,8 +3798,9 @@ pub(crate) unsafe fn allocate_spilling(
          // The device tests' gate between the failure and the pass, where they set one.
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          meet(&core.pool.failed);
@@ -258,7 +258,7 @@ index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2d
              core.counters.count(Metric::AllocationRetries);
              result = call(info, false);
              if result.is_ok() {
-@@ -4743,6 +4757,56 @@ fn bound(_: &Core, _: &Memory) -> bool {
+@@ -4657,6 +4671,56 @@ fn bound(_: &Core, _: &Memory) -> bool {
      true
  }
  
@@ -315,7 +315,7 @@ index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2d
  /// Frees memory of its own another thread's object held ([`Loose`]): the buffer, then the memory,
  /// then its gauges fall. On the block-maker thread, the free is in its form of every free
  /// ([`free`]), and the submissions made during it are counted.
-@@ -4783,6 +4847,12 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
+@@ -4697,6 +4761,12 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
              // references them.
              drop(_hold);
          }
@@ -328,7 +328,7 @@ index 7e73af1c4a0eb0a3ed7d8d5ddaf2e24e4d599912..9e12e39ed1a9b06aa1f15e04416aed2d
          Loose::Preprocess {
              buffer,
              memory,
-@@ -4883,6 +4953,9 @@ pub(crate) fn free_all(core: &mut Core) {
+@@ -4797,6 +4867,9 @@ pub(crate) fn free_all(core: &mut Core) {
          core.counters.fall(Gauge::ReleasesWaiting);
          crate::reaper::free(core, object);
      }
@@ -857,10 +857,10 @@ index c7543d8afed8826dfcf50b8f2dc3a22ee84c40fb..68815abc58ae1bc2407d6359b7b63c06
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 3fbbc48b469bfacdb102b6b3f2b2d9f7459f8a69..933723a8a98101fccd5b419b5a679e0f4a4f10b0 100644
+index 67395f90e371f9c4e00f7401551ad572192c0ad3..80a7ba58c3270b80e5d227f111da547e04f7e5f6 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -6446,7 +6446,7 @@ impl Made {
+@@ -7269,7 +7269,7 @@ impl Made {
          // does not require an allocation of its own for it (preferring one is no reason): one of
          // its own length where it is longer than a block.
          let placed = dedicated.requires_dedicated_allocation == vk::FALSE
@@ -869,7 +869,7 @@ index 3fbbc48b469bfacdb102b6b3f2b2d9f7459f8a69..933723a8a98101fccd5b419b5a679e0f
          // Where the device-local memory has no texture block left, memory of its own.
          let pooled = match placed && matches!(bind, Bind::Pooled) {
              true => match (core.places).place(core, requirements.size, requirements.alignment) {
-@@ -6524,12 +6524,8 @@ impl Made {
+@@ -7347,12 +7347,8 @@ impl Made {
              let fit = heap_fit(core, d, class, &requirements, dedicated)?;
              let at = heap_place(heap, offset, fit, base, block_len)?;
              (Backing::InBlock, memory, at)
@@ -882,5 +882,5 @@ index 3fbbc48b469bfacdb102b6b3f2b2d9f7459f8a69..933723a8a98101fccd5b419b5a679e0f
 +        } else if let Some((place, memory, base)) = pooled {
 +            (Backing::Placed(place), memory, base + place.offset)
          } else {
-             // Vulkan gives every image of no external handle type a device-local type.
-             let local = bits & core.device_local;
+             let is_transient = matches!(bind, Bind::Transient);
+             let (memory_type, allowed) = if is_transient {

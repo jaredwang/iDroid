@@ -32,7 +32,7 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  2 files changed, 165 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..729f11894f379927ad1f1e94b231e572932a1042 100644
+index 089abbd6960ef1cd56573f7efdf600f20fad9746..03c5cc3443b0b45cd8c4a14446cc8637ebcf4550 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -99,6 +99,12 @@ pub(crate) struct Imports {
@@ -64,7 +64,7 @@ index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..729f11894f379927ad1f1e94b231e572
              #[cfg(unix)]
              dma_buf_types,
          }
-@@ -588,6 +596,53 @@ pub(crate) fn dma_buf_type(
+@@ -699,6 +707,53 @@ pub(crate) fn dma_buf_type(
      (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
  }
  
@@ -118,7 +118,7 @@ index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..729f11894f379927ad1f1e94b231e572
  /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
  /// requirements `listed` and that is one of the `coherent` types.
  pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32> {
-@@ -1065,11 +1120,19 @@ impl Device {
+@@ -1174,11 +1229,19 @@ impl Device {
          .map_err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT"))?;
          let needs = memory::import_requirements(core, len, handle.vk());
          let offered = properties.memory_type_bits;
@@ -140,7 +140,7 @@ index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..729f11894f379927ad1f1e94b231e572
              core.imports.non_coherent_host_import,
          )
 diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
-index c41822beeeed7f203eb090a9ec8db7e2042def6b..e98bf374385779d2dba0bd3c905f178c9e8a7473 100644
+index 5f65fb6ca58acce11c4b9c9f88c4d379b108f8e6..573cc614193f16d4374e685fb7871e49a3725d3f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/import.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/import.rs
 @@ -13,7 +13,7 @@

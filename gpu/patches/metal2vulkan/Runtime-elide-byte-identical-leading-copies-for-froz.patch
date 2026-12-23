@@ -41,10 +41,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  8 files changed, 846 insertions(+), 13 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
-index 65b7ef26d5868183ea0c7ac7fdb5ec0f636a86cf..f07f1c6c9509e993be81bc9be624efc4e90b2748 100644
+index d58fc106b1ce9685253300397e08b1bd9cbc84a5..2270af72847c220ca4f4cc6e2b77ff448a2cd33b 100644
 --- a/crates/metal2vulkan-runtime/src/buffer.rs
 +++ b/crates/metal2vulkan-runtime/src/buffer.rs
-@@ -280,9 +280,16 @@ impl Device {
+@@ -283,9 +283,16 @@ impl Device {
                      };
                      let nanos = crate::host_time() - started;
                      (self.core().counters).timed(Part::ZeroWrite, length - from, nanos, false);
@@ -127,10 +127,10 @@ index d910a9d4b12c0ebc717e55fda7ba45fafdfd2329..c8873d45db6c50c38c9f53c9dc4d60b4
              reach: None,
          })
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index b524c68f52deb16e787779582beb63364c7464c5..96c93f71e94e8a28fb74cdc1564cc4f7f659b56a 100644
+index 1fe5fc9893d673e7082ba6f5d9599341a31c60be..867b616b3f563e332fbcf76a2d8fbc4ac73e257f 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -550,6 +550,9 @@ pub(crate) struct Gpu {
+@@ -569,6 +569,9 @@ pub(crate) struct Gpu {
      pub(crate) unbound: Option<Unbound>,
      /// Armed on commit to hold in-flight Shared GPU write counts until retirement.
      pub(crate) shared_write_guard: Option<SharedWriteGuard>,
@@ -140,7 +140,7 @@ index b524c68f52deb16e787779582beb63364c7464c5..96c93f71e94e8a28fb74cdc1564cc4f7
  }
  
  /// What makes a command buffer reach a resource past the objects it keeps ([`Gpu::kept`],
-@@ -735,6 +738,7 @@ impl CommandBuffer {
+@@ -760,6 +763,7 @@ impl CommandBuffer {
                              invalid_resource: false,
                              unbound: None,
                              shared_write_guard: None,
@@ -148,7 +148,7 @@ index b524c68f52deb16e787779582beb63364c7464c5..96c93f71e94e8a28fb74cdc1564cc4f7
                          },
                          handlers: Handlers {
                              scheduled: Vec::new(),
-@@ -1155,8 +1159,10 @@ impl CommandBuffer {
+@@ -1294,8 +1298,10 @@ impl CommandBuffer {
              presents,
              mut written_shared_blocks,
              writes_unbound,
@@ -159,7 +159,7 @@ index b524c68f52deb16e787779582beb63364c7464c5..96c93f71e94e8a28fb74cdc1564cc4f7
          // A Shared heap block named with `use_heap` counts as written whole too.
          for block in &gpu.blocks {
              if block.memory.class == crate::memory::MemoryClass::Shared
-@@ -2915,6 +2921,11 @@ impl Building {
+@@ -3147,6 +3153,11 @@ impl Building {
          }
          if !copies.into.is_empty() {
              self.shadow_invalidate_all();
@@ -171,7 +171,7 @@ index b524c68f52deb16e787779582beb63364c7464c5..96c93f71e94e8a28fb74cdc1564cc4f7
          }
          let command = self.ordered_command()?;
          let core = Arc::clone(self.device.core());
-@@ -3367,6 +3378,7 @@ pub(crate) fn retire(
+@@ -3605,6 +3616,7 @@ pub(crate) fn retire(
          invalid_resource: _,
          unbound: _,
          shared_write_guard,
@@ -180,10 +180,10 @@ index b524c68f52deb16e787779582beb63364c7464c5..96c93f71e94e8a28fb74cdc1564cc4f7
      if let Some(trace) = trace {
          trace.retire(core, trace_scheduled, gpu_times, retiring);
 diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
-index 759a41419a16a426072d14ae55ac98a40bd18712..fd7a6cf8e10984ccc1185af160d79fd540ddd2f4 100644
+index a52321f510d92fb282b878a7fd61a906d48a4e1e..e000a022a316fa519a51d2ae82a5fefc2faeb824 100644
 --- a/crates/metal2vulkan-runtime/src/complete.rs
 +++ b/crates/metal2vulkan-runtime/src/complete.rs
-@@ -94,6 +94,9 @@ pub(crate) struct Done {
+@@ -97,6 +97,9 @@ pub(crate) struct Done {
      /// The highest progress value the completion thread has seen reached, or, at a loss, that
      /// the lost device's idle wait covered.
      completed: AtomicU64,
@@ -193,7 +193,7 @@ index 759a41419a16a426072d14ae55ac98a40bd18712..fd7a6cf8e10984ccc1185af160d79fd5
      /// For the device tests: the step of its round the completion thread last entered
      /// ([`Done::enter`], [`Done::stall`]).
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -358,6 +361,7 @@ impl Done {
+@@ -381,6 +384,7 @@ impl Done {
              #[cfg(any(target_os = "linux", target_os = "android"))]
              sync_wait: std::sync::OnceLock::new(),
              completed: AtomicU64::new(0),
@@ -201,7 +201,7 @@ index 759a41419a16a426072d14ae55ac98a40bd18712..fd7a6cf8e10984ccc1185af160d79fd5
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
              step: Mutex::new("none yet".to_owned()),
          })
-@@ -493,6 +497,12 @@ impl Done {
+@@ -516,6 +520,12 @@ impl Done {
          self.completed.load(Ordering::SeqCst)
      }
  
@@ -214,7 +214,7 @@ index 759a41419a16a426072d14ae55ac98a40bd18712..fd7a6cf8e10984ccc1185af160d79fd5
      /// When the device's first loss came, against the completion thread's last completion before
      /// it; None while the completion side has not learned of a loss
      /// ([`Device::loss_timing`](crate::Device::loss_timing)).
-@@ -1201,9 +1211,10 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1232,9 +1242,10 @@ pub(crate) fn run(core: Arc<Core>) {
          if newly_lost.is_some() || !retire.is_empty() || !fire.is_empty() {
              state.waiting = Waiting::Not;
              drop(state);
@@ -226,7 +226,7 @@ index 759a41419a16a426072d14ae55ac98a40bd18712..fd7a6cf8e10984ccc1185af160d79fd5
              if let Some(loss) = newly_lost {
                  #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                  done.enter(format!("the loss's fault report and work.lose ({loss:?})"));
-@@ -1338,6 +1349,10 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1351,6 +1362,10 @@ pub(crate) fn run(core: Arc<Core>) {
                      spans.push(span);
                  }
              }
@@ -238,10 +238,10 @@ index 759a41419a16a426072d14ae55ac98a40bd18712..fd7a6cf8e10984ccc1185af160d79fd5
              // Shared memory the command buffers in flight may write is settled
              // (`crate::coherence`).
 diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
-index 3d3e835dc2dbfb12addb1b19880af7f8915bad10..067ccf9e2e1ff3617ac7940c4aa0102cdf19d836 100644
+index 37313f0e1d0d48124062bfd3107782b92d6dfd77..9c1fbabe031596f21cfe0bc5f5e4b049e22810ca 100644
 --- a/crates/metal2vulkan-runtime/src/over.rs
 +++ b/crates/metal2vulkan-runtime/src/over.rs
-@@ -65,6 +65,7 @@ use crate::texture::{Image, OverCopy, TextureInner, TextureObject};
+@@ -67,6 +67,7 @@ use crate::texture::{Image, OverCopy, TextureInner, TextureObject};
  use ash::vk;
  use std::collections::{HashMap, HashSet};
  use std::hash::BuildHasherDefault;
@@ -249,7 +249,7 @@ index 3d3e835dc2dbfb12addb1b19880af7f8915bad10..067ccf9e2e1ff3617ac7940c4aa0102c
  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
  use std::sync::{Arc, Mutex, Weak};
  
-@@ -123,6 +124,16 @@ impl Written {
+@@ -125,6 +126,16 @@ impl Written {
          })
      }
  
@@ -266,7 +266,7 @@ index 3d3e835dc2dbfb12addb1b19880af7f8915bad10..067ccf9e2e1ff3617ac7940c4aa0102c
      fn extend(&mut self, other: &Written) {
          for (block, spans) in &other.blocks {
              self.blocks.entry(*block).or_default().extend(spans);
-@@ -821,6 +832,570 @@ impl PrivateOvers {
+@@ -860,6 +871,570 @@ impl PrivateOvers {
      }
  }
  
@@ -928,19 +928,19 @@ index 00fcc1455d0f499d8825e3fac01927707b69a3d2..d31f95fd49909a73ee800a28e0a7be1f
 +    true
 +}
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c718dbdde 100644
+index 306d2dcd68132a2a75c489e2ac1ba2413d2fe529..2f8dccec9d700f8f4967af8e956fd33585ed3457 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -84,7 +84,7 @@ use crate::fault::{self, Timed};
  use crate::fill;
  use crate::handed::{self, Hand, Handed, HandedList, Owed};
- use crate::memory::{Block, BlockId, Due, Pass, QUIET_NANOS, Wake};
+ use crate::memory::{Block, BlockId, Due, Pass, Wake, QUIET_NANOS};
 -use crate::over::{self, Leans, PrivateOvers};
 +use crate::over::{self, HostOvers, Leans, PrivateOvers};
  use crate::queue::QueueInner;
  use crate::record::{self, Reach, Recorder};
- use crate::staging::{At, BAND_LEN, Oldest, REGION_LEN, REGIONS, Region, Stage};
-@@ -315,6 +315,13 @@ pub(crate) struct WorkState {
+ use crate::staging::{At, Oldest, Region, Stage, BAND_LEN, REGIONS, REGION_LEN};
+@@ -319,6 +319,13 @@ pub(crate) struct WorkState {
      /// The textures over a buffer no host write reaches in an image of their own, and what each
      /// owes its copy in.
      private_overs: PrivateOvers,
@@ -954,7 +954,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
      /// For the device tests: the progress value of the last submission when the first loss came
      /// ([`Work::stall`]).
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -927,6 +934,9 @@ struct Batch {
+@@ -931,6 +938,9 @@ struct Batch {
      /// The first failed call recording a command buffer of moves that leads a segment of it
      /// (`crate::alias::stage`), which loses the device.
      lost: Option<DeviceLoss>,
@@ -964,8 +964,8 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
  }
  
  /// What a batch flushes before it is submitted, where the Shared type is not host-coherent
-@@ -1088,6 +1098,8 @@ impl Work {
-                 loss: None,
+@@ -1103,6 +1113,8 @@ impl Work {
+                 ended: false,
                  holds: 0,
                  private_overs: PrivateOvers::default(),
 +                host_overs: HostOvers::default(),
@@ -973,7 +973,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
                  #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                  lost_at: 0,
                  #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1149,6 +1161,30 @@ impl Work {
+@@ -1164,6 +1176,30 @@ impl Work {
          state.private_overs.owe(block, range, number);
      }
  
@@ -1004,7 +1004,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
      pub(crate) fn lock(&self) -> MutexGuard<'_, WorkState> {
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          let began = crate::times::host_time();
-@@ -1969,6 +2005,10 @@ impl Work {
+@@ -1984,6 +2020,10 @@ impl Work {
          self.fill(core, held, buffer, base + offset, base + end)?;
          if block.copies_on_events() {
              self.private_changed(block.memory.id, (offset, end));
@@ -1015,7 +1015,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
          }
          Ok(())
      }
-@@ -2320,6 +2360,20 @@ impl WorkState {
+@@ -2343,6 +2383,20 @@ impl WorkState {
          if taken.is_empty() {
              return taken;
          }
@@ -1036,7 +1036,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
          if self.sealed.is_empty() && self.upload.is_none() {
              released.store(0, Ordering::Relaxed);
          }
-@@ -2743,7 +2797,9 @@ impl WorkState {
+@@ -2767,7 +2821,9 @@ impl WorkState {
              handed: Vec::new(),
              flushes: None,
              lost: None,
@@ -1046,7 +1046,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
          if leads {
              group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
              group.starts.push(group.segments.len());
-@@ -2927,11 +2983,31 @@ impl WorkState {
+@@ -2973,11 +3029,31 @@ impl WorkState {
              }
          }
          // Over a block no host write reaches, a texture takes its copy in only where an event
@@ -1081,7 +1081,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
          self.private_overs.wrote(&batch.leans);
          // The copy-ins captured at or before the number of a command buffer that goes first in
          // it, each ahead of the first such one, and the copies back owed to the textures over
-@@ -2995,6 +3071,7 @@ impl WorkState {
+@@ -3041,6 +3117,7 @@ impl WorkState {
              true => first - 1,
              false => value,
          };
@@ -1089,7 +1089,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
          fifo.in_flight.push_back((value, batch.run));
          if batch.partial {
              if let Some(Entry {
-@@ -3468,6 +3545,7 @@ impl Batch {
+@@ -3524,6 +3601,7 @@ impl Batch {
              handed: Vec::new(),
              flushes: None,
              lost: None,
@@ -1097,7 +1097,7 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
          }
      }
  }
-@@ -4129,6 +4207,9 @@ fn submit(
+@@ -4191,6 +4269,9 @@ fn submit(
          let _ = sync_used;
          drop(queue);
      }
@@ -1108,10 +1108,10 @@ index 0eb93fb02ed4c5fb94193bcdeb5655d9e8836980..8dde2c2cddcf4c16cfee23752fc25a9c
      // timestamps wrote no query (`Pending::stamps_written`), at a loss too.
      for (_, pending, _) in &mut finished {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 864172932136701c700f98c2d68f1b2e45ec49c6..c3d88f06324ed40aeb2cddeef008ee910d9398b8 100644
+index b3fd206f55c78d26f0ca7483e8c147a3df48f7f9..5c8f0e0f6eb3f9754d4de18941e21556c8ad59a1 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2993,10 +2993,25 @@ impl Device {
+@@ -3494,10 +3494,25 @@ impl Device {
              (buffer.over_entries()).add(texture.inner.id, image, copy, copy.range);
          }
          // Over a block whose writes are all known, the submissions keep what changes its bytes
@@ -1141,7 +1141,7 @@ index 864172932136701c700f98c2d68f1b2e45ec49c6..c3d88f06324ed40aeb2cddeef008ee91
          }
          Ok(texture)
      }
-@@ -8600,6 +8615,12 @@ impl Texture {
+@@ -9546,6 +9561,12 @@ impl Texture {
                      .core
                      .work
                      .private_changed(block.memory.id, (at, at + span));
@@ -1154,7 +1154,7 @@ index 864172932136701c700f98c2d68f1b2e45ec49c6..c3d88f06324ed40aeb2cddeef008ee91
              }
              return named.buffer.did_modify_range(start, span);
          }
-@@ -10281,8 +10302,23 @@ pub(crate) trait TextureObject {
+@@ -11300,8 +11321,23 @@ pub(crate) trait TextureObject {
              + u64::from(d.height - 1) * place.bytes_per_row
              + u64::from(d.width) * u64::from(unit.bytes);
          let whole = named.buffer.span();
@@ -1178,7 +1178,7 @@ index 864172932136701c700f98c2d68f1b2e45ec49c6..c3d88f06324ed40aeb2cddeef008ee91
              image: image.image,
              home: image.home,
              into_layout: image.copy_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
-@@ -10299,6 +10335,7 @@ pub(crate) trait TextureObject {
+@@ -11318,6 +11354,7 @@ pub(crate) trait TextureObject {
              },
              bytes: u64::from(d.width) * u64::from(d.height) * u64::from(unit.bytes),
              shared: named.buffer.is_shared(),
@@ -1186,7 +1186,7 @@ index 864172932136701c700f98c2d68f1b2e45ec49c6..c3d88f06324ed40aeb2cddeef008ee91
              class: device_copy.is_none().then_some(block.memory.class),
              imported: device_copy.is_none() && block.memory.imported(),
              on_events: device_copy.is_none() && block.copies_on_events(),
-@@ -11535,6 +11572,8 @@ impl Device {
+@@ -12749,6 +12786,8 @@ impl Device {
  /// the buffer and its image (`crate::over`).
  #[derive(Clone, Copy)]
  pub(crate) struct OverCopy {
@@ -1195,7 +1195,7 @@ index 864172932136701c700f98c2d68f1b2e45ec49c6..c3d88f06324ed40aeb2cddeef008ee91
      pub(crate) image: vk::Image,
      /// The image's layout outside a copy.
      pub(crate) home: vk::ImageLayout,
-@@ -11557,6 +11596,10 @@ pub(crate) struct OverCopy {
+@@ -12771,6 +12810,10 @@ pub(crate) struct OverCopy {
      pub(crate) bytes: u64,
      /// The buffer is Shared: the host reads what a copy back writes.
      pub(crate) shared: bool,

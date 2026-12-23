@@ -219,7 +219,7 @@ index 38b627ae81ee475b98a7818716d40fef15f39e0e..b7614c2c15dedda77c34a2288927de54
  bool rgfxHasRotatedTextures();
  
 diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
-index 16e3ba225ddf0c8e21133218197eec6387e28b37..8d438ccb0bc72be1616973d20320cc0c9bb28af7 100644
+index 281dc79b72e5dc0741a8bbedba634dfc32f6a13d..434329be1ef16d7f6a52c9e805963869a8ac0a72 100644
 --- a/guest/bundle/src/RgfxRotatedSurface.mm
 +++ b/guest/bundle/src/RgfxRotatedSurface.mm
 @@ -13,6 +13,7 @@
@@ -552,7 +552,7 @@ index 16e3ba225ddf0c8e21133218197eec6387e28b37..8d438ccb0bc72be1616973d20320cc0c
  					turn(buffer, root, false);
  				}
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index c22beb9f3fa8d800d12a77c3cea80540204dfa28..299c56c15e4ad7e43e3ed942008606aa2c1e0b3d 100644
+index 9f8bfed371c901bce3fd26068bb1f25536f57270..acfc2d4e632fb7cce9e1cfbdab324b16388829c4 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
 @@ -41,6 +41,7 @@
@@ -563,7 +563,7 @@ index c22beb9f3fa8d800d12a77c3cea80540204dfa28..299c56c15e4ad7e43e3ed942008606aa
  #import "RgfxArgumentEncoder.h"
  #import "RgfxBinaryArchive.h"
  #import "RgfxBlockCall.h"
-@@ -26316,9 +26317,61 @@ void test_separate_depth_stencil_failures()
+@@ -26970,9 +26971,61 @@ void test_separate_depth_stencil_failures()
  	}
  }
  
@@ -625,7 +625,7 @@ index c22beb9f3fa8d800d12a77c3cea80540204dfa28..299c56c15e4ad7e43e3ed942008606aa
  	if (argc == 2 && std::strcmp(argv[1], "--viewport-transform") == 0) {
  		@autoreleasepool { test_viewport_transform_selector(); }
  		std::printf("viewport transform: OK (%d checks)\n", g_checks.load());
-@@ -26589,6 +26642,7 @@ int main(int argc, char **argv)
+@@ -27249,6 +27302,7 @@ int main(int argc, char **argv)
  		test_block_call();
  		test_separate_depth_stencil_transfers();
  		test_separate_depth_stencil_failures();

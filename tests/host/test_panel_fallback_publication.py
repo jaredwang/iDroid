@@ -22,7 +22,7 @@ public class PanelFrames {
  volatile boolean gpu, painting;
  final AtomicInteger copies=new AtomicInteger();
  Bitmap frame=new Bitmap(); long linkFrames; int externalWidth,externalHeight;
- Object externalHolder;
+ Object externalHolder; boolean panelSaid; float aspect;
  static class Bitmap {
   static PanelFrames owner;
   static Bitmap createBitmap(int w,int h,Config c){throw new AssertionError("unexpected allocation");}

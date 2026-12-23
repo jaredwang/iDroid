@@ -306,7 +306,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  		}
  		if (_rgfxSeparateDepthStencil != nil) {
 diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
-index ea50c461dfe58f695bcb29420dd005b4c14699f0..f514210b2c6ed4dedda6d51c5f245ceb50f99695 100644
+index c2c47f6bb6d70a26fe6a70fde81cd1e5af042450..9fea7bc0694ea095b2312e9143a7ec262c012eea 100644
 --- a/guest/bundle/src/RgfxIOSurface.mm
 +++ b/guest/bundle/src/RgfxIOSurface.mm
 @@ -3,6 +3,7 @@
@@ -317,7 +317,7 @@ index ea50c461dfe58f695bcb29420dd005b4c14699f0..f514210b2c6ed4dedda6d51c5f245ceb
  #include "RgfxLog.hpp"
  #include "RgfxLogOnce.hpp"
  
-@@ -2071,6 +2072,7 @@ void rgfxIOSurfaceNoteWrite(RgfxEncoder *enc, __unsafe_unretained id texture)
+@@ -2109,6 +2110,7 @@ void rgfxIOSurfaceNoteWrite(RgfxEncoder *enc, __unsafe_unretained id texture)
  {
  	if (enc == nullptr)
  		return;
@@ -388,7 +388,7 @@ index c86aea73e7d49f139b3c6ef26bf4c6fbcbf3b9d5..e8c51772ab0b9273bd5e2fdb2b3cd8e0
  // Resolves `a`'s stored samples into its resolveTexture in a pass of their own, rows bottom up
  // where `yInvert`, as an Apple GPU stores an inverted resolve.
 diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
-index 3faa00e12ed5e82350008a1dcfcd30823aa7eac1..134a0ab343269a5e423165ed406de03075b19e29 100644
+index ff59a494ddae120a481b430c293ff85983d08c9a..350daff7f0f08d11821f5818402f76b68cdc8ae9 100644
 --- a/guest/bundle/src/RgfxRotatedSurface.mm
 +++ b/guest/bundle/src/RgfxRotatedSurface.mm
 @@ -11,8 +11,11 @@
@@ -910,7 +910,7 @@ index 3faa00e12ed5e82350008a1dcfcd30823aa7eac1..134a0ab343269a5e423165ed406de030
  }
  
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index a74a80bc101997b9afa51b8ac9f81c9737230bfb..0854647cc3c0fd1b5607328410425cc5c381ba5a 100644
+index 669aad840caf300c7e7930d813fb6c9fe75ff660..56e1ecebbff9d10270e2c219448d13f5799efc78 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
 @@ -3,6 +3,7 @@
@@ -921,7 +921,7 @@ index a74a80bc101997b9afa51b8ac9f81c9737230bfb..0854647cc3c0fd1b5607328410425cc5
  #import "RgfxPvrtc.h"
  
  #import <IOSurface/IOSurfaceRef.h>
-@@ -2670,6 +2671,7 @@ - (void)replaceRegion:(MTLRegion)region
+@@ -2697,6 +2698,7 @@ - (void)replaceRegion:(MTLRegion)region
  		return;
  	}
  	default:

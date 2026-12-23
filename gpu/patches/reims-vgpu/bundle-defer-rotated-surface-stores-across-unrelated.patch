@@ -462,7 +462,7 @@ index e8c51772ab0b9273bd5e2fdb2b3cd8e00a628b70..38b627ae81ee475b98a7818716d40fef
  /// drawing targets substituted, encodes any needed loads and keeps the original attachments for
  /// stores. `*startsFullMask` marks colour attachments whose load action overwrites the target.
 diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
-index 134a0ab343269a5e423165ed406de03075b19e29..16e3ba225ddf0c8e21133218197eec6387e28b37 100644
+index 350daff7f0f08d11821f5818402f76b68cdc8ae9..281dc79b72e5dc0741a8bbedba634dfc32f6a13d 100644
 --- a/guest/bundle/src/RgfxRotatedSurface.mm
 +++ b/guest/bundle/src/RgfxRotatedSurface.mm
 @@ -41,6 +41,7 @@ @implementation RgfxRotatedState
