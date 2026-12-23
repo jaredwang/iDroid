@@ -429,6 +429,10 @@ var codePatchesX1 = []codePatch{
 		words: []uint32{branch(0x18BE3E0B4, 0x18BE3E108)}},
 	{addr: 0x18BEBCD40, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
 		words: []uint32{branch(0x18BEBCD40, 0x18BEBCD7C)}},
+	// CMCapture: FigCapturePreloadShaders' background block without PrewarmThreadSafeSBPs, which
+	// compiled thousands of Apple-ISP pipelines nothing here uses at every boot (codePatches).
+	{addr: 0x1B074E658, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
+		words: []uint32{insnNop}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
 	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
 	// editingInteractionConfiguration] (mov x0, #0; ret).
@@ -1536,7 +1540,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-islands-3\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons
+	phoneCachePatchVersion = "phone-11-islands-4\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm
 )
 
 func refreshCachePatches(root string) error {

@@ -946,6 +946,7 @@ func TestX1PatchesAreTheIPhones(t *testing.T) {
 		{"snapshot gamut", 0x1A88B49DC, 0x1A7C6C770},
 		{"widget icon type", 0x18BFF7CAC, 0x18BE3E0B4},
 		{"widget icon destination", 0x18C07A738, 0x18BEBCD40},
+		{"camera shader prewarm", 0x1B0929CE8, 0x1B074E658},
 	} {
 		phone, x1 := at(codePatches, c.phone), at(codePatchesX1, c.x1)
 		if x1.sum == "" || x1.sum != phone.sum || !slices.Equal(x1.words, phone.words) {
