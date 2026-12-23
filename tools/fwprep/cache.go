@@ -65,6 +65,9 @@ type codePatch struct {
 
 func branch(from, to uint64) uint32 { return 0x14000000 | uint32(((to-from)>>2)&0x3FFFFFF) }
 
+// branchLink is `bl to` at from.
+func branchLink(from, to uint64) uint32 { return branch(from, to) | 0x80000000 }
+
 // cbz64 is `cbz xN, to` at from (to within 1 MiB).
 func cbz64(from uint64, n uint32, to uint64) uint32 {
 	return 0xB4000000 | uint32(((to-from)>>2)&0x7FFFF)<<5 | n&0x1F
@@ -433,6 +436,20 @@ var codePatchesX1 = []codePatch{
 	// compiled thousands of Apple-ISP pipelines nothing here uses at every boot (codePatches).
 	{addr: 0x1B074E658, sum: "0c5825e6a2d28ff5a0950f788d54e955d6352bf5541c68fdc7a337a6100639c0",
 		words: []uint32{insnNop}},
+	// SpringBoardHome: the inner screen's left page (its widgets) shows on the first unfold too.
+	// SBRootFolderView works out which of its pages are visible as the page, the page slots or its
+	// own visibility change, not as it gets its size. The inner screen's is made visible at 0x0,
+	// where no page is, and keeps its first page, so the left one stayed hidden until iOS turned.
+	// A phone's lock screen makes it look again, which iDroid starts without. -[SBFolderView
+	// layoutSubviews], where the page is still the same, now goes on to tell the view as a change
+	// of its slots does (visiblePageSlotsDidChange, empty but for the root folder's), in the place
+	// of the signpost at its end, which is skipped.
+	{addr: 0x1C4E67F2C, sum: "99f4371be0db6f98fb35b8c32cee408b7b84fcc2dbdf59ff4e5f400bb16a5b83",
+		words: []uint32{branch(0x1C4E67F2C, 0x1C4E67F6C)}},
+	{addr: 0x1C4E67F30, sum: "e5708afc38fe0a7e3e60a17f79a177abe45030299890507e48f9b051dd596b40",
+		words: []uint32{0xAA1303E0, branchLink(0x1C4E67F34, 0x1C80C96B0), branch(0x1C4E67F38, 0x1C4E67F08)}},
+	{addr: 0x1C4E67EF4, sum: "fdb2dac0e36505720a948ca08f58e70fef6750007bf0d03f185d9c65ab2ade29",
+		words: []uint32{branch(0x1C4E67EF4, 0x1C4E67F30)}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
 	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
 	// editingInteractionConfiguration] (mov x0, #0; ret).
@@ -1540,7 +1557,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-islands-4\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm
+	phoneCachePatchVersion = "phone-11-islands-5\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm; islands-5: the inner screen's left page on the first unfold
 )
 
 func refreshCachePatches(root string) error {
