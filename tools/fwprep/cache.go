@@ -450,6 +450,21 @@ var codePatchesX1 = []codePatch{
 		words: []uint32{0xAA1303E0, branchLink(0x1C4E67F34, 0x1C80C96B0), branch(0x1C4E67F38, 0x1C4E67F08)}},
 	{addr: 0x1C4E67EF4, sum: "fdb2dac0e36505720a948ca08f58e70fef6750007bf0d03f185d9c65ab2ade29",
 		words: []uint32{branch(0x1C4E67EF4, 0x1C4E67F30)}},
+	// SpringBoardHome: the inner screen's right page is in its place after a turn back to landscape.
+	// Where it goes depends on the Dock's height, and the Dock goes to the screen's side only after
+	// the pages are laid out: they were left where a Dock at the bottom has them until the next
+	// drag. -[SBHIconManager floatingDockViewController:didChangeContentHeight:animated:] has the
+	// root folder's view do the layout it is due, but nothing had said that one is. It now does
+	// (setNeedsLayout before layoutIfNeeded). The views are autoreleased and not retained here,
+	// which makes the room, and the release at the end is of nil.
+	{addr: 0x1C50A9400, sum: "031d8fd8e33ded85d0fc49f505c6df1fe4701c3517955d2811ae8344dfe282e0",
+		words: []uint32{
+			branchLink(0x1C50A9400, 0x1C8037DF0),             // rootViewController
+			branchLink(0x1C50A9404, 0x1C801D190), 0xAA0003F3, // contentView
+			branchLink(0x1C50A940C, 0x1C80201A0), 0xAA1303E0, // setNeedsLayout
+			branchLink(0x1C50A9414, 0x1C801E670), 0xD2800000, // layoutIfNeeded
+			insnNop, insnNop, insnNop,
+		}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
 	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
 	// editingInteractionConfiguration] (mov x0, #0; ret).
@@ -1557,7 +1572,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-islands-5\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm; islands-5: the inner screen's left page on the first unfold
+	phoneCachePatchVersion = "phone-11-islands-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm; islands-5: the inner screen's left page on the first unfold; islands-6: its right page as the Dock changes sides
 )
 
 func refreshCachePatches(root string) error {
