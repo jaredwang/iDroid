@@ -465,6 +465,14 @@ var codePatchesX1 = []codePatch{
 			branchLink(0x1C50A9414, 0x1C801E670), 0xD2800000, // layoutIfNeeded
 			insnNop, insnNop, insnNop,
 		}},
+	// SpringBoardHome: a swipe from the inner screen's left page (its widgets) does not stall as that
+	// page leaves the screen. -[SBIconListView _updateVisibleIconViewsWithOldCellVisibility:
+	// oldVisibleGridCellIndexes:oldPrefetchedGridCellIndexes:metrics:] threw away every icon view of
+	// a list that is out of sight, all the widgets in one step of the scroll, and the swipe back made
+	// them again. The views now stay: the rest of the method tells each that it is hidden, which
+	// stops its widget as before, and _addIconViewsForIcons:metrics: skips an icon that has its view.
+	{addr: 0x1C4E6F4BC, sum: "72ce7a92d24b8e8ae3adac62c3b277c48036a8cd9f9a571dcb18c403545c7bd5",
+		words: []uint32{insnNop}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
 	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
 	// editingInteractionConfiguration] (mov x0, #0; ret).
@@ -1572,7 +1580,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-islands-6\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm; islands-5: the inner screen's left page on the first unfold; islands-6: its right page as the Dock changes sides
+	phoneCachePatchVersion = "phone-11-islands-7\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm; islands-5: the inner screen's left page on the first unfold; islands-6: its right page as the Dock changes sides; islands-7: keep the icon views of a page out of sight
 )
 
 func refreshCachePatches(root string) error {
