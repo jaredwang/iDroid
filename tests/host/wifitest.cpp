@@ -985,6 +985,9 @@ void test_carplay() {
   trap::route = {htonl(0x0a000002), htonl(0xffffffff), 0, 0x25, true};
   wifi::report(r);
   check(!wifi::carplay_link(), "published VPN path denies a physical network override");
+  trap::route.flags = 0xa7;  // the VPN runs over Wi-Fi
+  wifi::report(r);
+  check(!wifi::carplay_link(), "VPN over Wi-Fi denies a physical network override");
   trap::route.flags = 0x2d;  // known cellular path
   ++r.carplay_session;  // the VPN invalidated the earlier request
   r.ipv4_gw = 0;

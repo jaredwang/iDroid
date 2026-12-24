@@ -264,7 +264,9 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     }
 
     // network-v4 uses the transport bits and host index from tiann/iDroid #1685.
-    // Cost is independent of transport, including on VPNs and metered Wi-Fi.
+    // Cost is independent of transport, including on VPNs and metered Wi-Fi. Android gives a VPN
+    // the transports of the networks under it: iOS reports no Internet on a Wi-Fi link that is
+    // not of the Wi-Fi type. Bit 7 tells the VPN from the physical network.
     private static int flags(NetworkCapabilities caps) {
         if (caps == null) return 0;
         int value = 4 | 32;  // transport known, cost known
@@ -272,12 +274,11 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 || (Build.VERSION.SDK_INT >= 30 &&
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED));
         if (!unmetered) value |= 64;
-        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) value |= 2;
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) value |= 8;
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) value |= 16;
-        }
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) value |= 128;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) value |= 2;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) value |= 8;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) value |= 16;
         return value;
     }
 

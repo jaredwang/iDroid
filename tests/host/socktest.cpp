@@ -615,12 +615,13 @@ static void necp_monitor() {
   check("NECP nondefault publication keeps effective route reachability",
         change(0x082c, true) && details(first, 5, 0x1400));
   // The selected VPN can cover the probe while excluding reserved destinations.
-  // Its real publisher replay emits 0x0864 (known/metered VPN, no full default).
+  // Its real publisher replay emits 0x08e4 (known/metered VPN, no full default).
   check("NECP selected VPN with route exclusions stays satisfied",
-        change(0x0864, true) && details(first, 0, 0x1401));
-  // 0x0825 is the real publisher's four-/2 VPN replay result, including default.
-  check("NECP four-prefix VPN remains satisfied", change(0x0825, true) && details(first, 0, 0x1400));
+        change(0x08e4, true) && details(first, 0, 0x1401));
+  // 0x08a5 is the real publisher's four-/2 VPN replay result, including default.
+  check("NECP four-prefix VPN remains satisfied", change(0x08a5, true) && details(first, 0, 0x1400));
   check("NECP VPN does not imply Wi-Fi or cellular", change(0x0805, true) && details(first, 0, 0x1400));
+  check("NECP VPN over Wi-Fi has the Wi-Fi type", change(0x08a6, true) && details(first, 3, 0x1400));
   check("NECP Ethernet path", change(0x0815, true) && details(first, 2, 0x1400));
   check("NECP return to Wi-Fi", change(wifi, true, 0x0a000001) && details(first, 3, 0x1400));
   check("NECP next hop alone changes", change(wifi, true, 0x0a000003));

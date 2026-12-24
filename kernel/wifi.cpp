@@ -1073,7 +1073,7 @@ void set_client_connected(bool connected) {
 // The panel also checks Android capabilities when authorizing each bind.
 static bool vpn_route() {
   const auto route = trap::network_route();
-  return route.published && (route.flags & 4) && !route.functional_type();
+  return route.published && route.vpn();
 }
 
 CarPlayLink carplay_link() {
