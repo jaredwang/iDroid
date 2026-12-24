@@ -191,7 +191,7 @@
     <string name="local_open">فتح ملف IPSW محلي</string>
     <string name="local_install">جارٍ التجهيز من ملف IPSW محلي</string>
     <string name="local_cancel">إلغاء التجهيز</string>
-    <string name="local_hint">اختر ملف IPSW الأصلي لجهاز iPhone 14 من التخزين المحلي. قد تظل هناك حاجة إلى طلبات صغيرة لمفاتيح Apple.</string>
+    <string name="local_hint">اختر ملف IPSW الأصلي لجهاز iPhone Duo من التخزين المحلي. قد تظل هناك حاجة إلى طلبات صغيرة لمفاتيح Apple.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

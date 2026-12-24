@@ -194,7 +194,7 @@
     <string name="local_open">Otwórz lokalny IPSW</string>
     <string name="local_install">Przygotowywanie z lokalnego IPSW</string>
     <string name="local_cancel">Anuluj przygotowywanie</string>
-    <string name="local_hint">Wybierz oryginalny plik IPSW dla iPhone 14 z pamięci lokalnej. Nadal mogą być potrzebne małe żądania kluczy Apple.</string>
+    <string name="local_hint">Wybierz oryginalny plik IPSW dla iPhone Duo z pamięci lokalnej. Nadal mogą być potrzebne małe żądania kluczy Apple.</string>
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Ustawienia</string>

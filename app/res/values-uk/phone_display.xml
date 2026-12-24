@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Вимкнено</string>
     <string name="settings_dynamic_island_activities">Із Live Activities</string>
     <string name="settings_dynamic_island_always">Завжди</string>
-    <string name="settings_dynamic_island_detail">iOS показує власний Dynamic Island там, де в iPhone 14 розташовано виріз, підігнаний під розмір інтерфейсу. У режимі «Із Live Activities» острівець з’являється лише під час активної події; у режимі «Завжди» також показується в стані спокою, як на iPhone. Застосовується під час наступного завантаження iPhone.</string>
+    <string name="settings_dynamic_island_detail">iOS показує власний Dynamic Island iPhone Duo. У режимі «Із Live Activities» острівець з’являється лише під час активної події; у режимі «Завжди» також показується в стані спокою, як на iPhone. Застосовується під час наступного завантаження iPhone.</string>
 </resources>

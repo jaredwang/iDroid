@@ -192,7 +192,7 @@
     <string name="local_open">Buksan ang lokal na IPSW</string>
     <string name="local_install">Inihahanda mula sa lokal na IPSW</string>
     <string name="local_cancel">Kanselahin ang paghahanda</string>
-    <string name="local_hint">Piliin ang orihinal na iPhone 14 IPSW mula sa lokal na storage. Maaaring kailanganin pa rin ang maliliit na kahilingan ng key mula sa Apple.</string>
+    <string name="local_hint">Piliin ang orihinal na iPhone Duo IPSW mula sa lokal na storage. Maaaring kailanganin pa rin ang maliliit na kahilingan ng key mula sa Apple.</string>
 
     <string name="settings_title">Mga Setting</string>
     <string name="settings_search_hint">Maghanap sa mga setting</string>

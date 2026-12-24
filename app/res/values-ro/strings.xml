@@ -195,7 +195,7 @@
     <string name="local_open">Deschide IPSW local</string>
     <string name="local_install">Se pregătește din IPSW local</string>
     <string name="local_cancel">Anulează pregătirea</string>
-    <string name="local_hint">Selectează IPSW-ul original pentru iPhone 14 din stocarea locală. Este posibil să fie necesare mici cereri de chei către Apple.</string>
+    <string name="local_hint">Selectează IPSW-ul original pentru iPhone Duo din stocarea locală. Este posibil să fie necesare mici cereri de chei către Apple.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

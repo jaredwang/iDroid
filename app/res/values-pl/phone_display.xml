@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Wył.</string>
     <string name="settings_dynamic_island_activities">Z Wydarzeniami na żywo</string>
     <string name="settings_dynamic_island_always">Zawsze</string>
-    <string name="settings_dynamic_island_detail">iOS wyświetla własny Dynamic Island w miejscu notcha iPhone\'a 14, dopasowany do rozmiaru interfejsu. Przy opcji Z Wydarzeniami na żywo wyspa pojawia się tylko podczas ich działania; opcja Zawsze pokazuje jej pigułkę również w stanie bezczynności, jak na iPhonie. Zastosuje się przy następnym uruchomieniu iPhone\'a.</string>
+    <string name="settings_dynamic_island_detail">iOS wyświetla własny Dynamic Island iPhone\'a Duo. Przy opcji Z Wydarzeniami na żywo wyspa pojawia się tylko podczas ich działania; opcja Zawsze pokazuje jej pigułkę również w stanie bezczynności, jak na iPhonie. Zastosuje się przy następnym uruchomieniu iPhone\'a.</string>
 </resources>

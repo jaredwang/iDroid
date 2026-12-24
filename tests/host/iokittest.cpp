@@ -3420,7 +3420,7 @@ int main() {
       checkStr("unreadable iPhone BSD gethostuuid bytes match IOKit UUID",
                fmtUuid(device_id::uuid_bytes(false)), iphoneUuidXml);
       checkStr("unreadable iPhone serial matches iPhone fallback",
-               propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
+               propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0V68</string>");
 
       // Mac root fallback: IOKit matches literal Mac UUID/serial and BSD gethostuuid bytes.
       g_test_mac = true;

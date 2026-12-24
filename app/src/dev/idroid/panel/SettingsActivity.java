@@ -1041,15 +1041,19 @@ public final class SettingsActivity extends Activity {
                 "brightness auto screen 亮度 自动亮度 跟随系统 屏幕", Page.DISPLAY,
                 R.drawable.ic_ui_home_display, indigo);
         if (phone) {
-            indexSetting(R.string.phone_display,
-                    "phone screen display resolution 屏幕 显示 分辨率", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.phone_zoom,
-                    "zoom points display size resolution 缩放 显示大小 分辨率", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.phone_quality,
-                    "quality render scale resolution 画质 渲染 分辨率", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
+            // The rows display() leaves out for the iPhone Duo's own two panels.
+            boolean twoPanels = PhoneDisplay.twoPanels(Kernel.home(this));
+            if (!twoPanels) {
+                indexSetting(R.string.phone_display,
+                        "phone screen display resolution 屏幕 显示 分辨率", Page.DISPLAY,
+                        R.drawable.ic_ui_home_display, indigo);
+                indexSetting(R.string.phone_zoom,
+                        "zoom points display size resolution 缩放 显示大小 分辨率", Page.DISPLAY,
+                        R.drawable.ic_ui_home_display, indigo);
+                indexSetting(R.string.phone_quality,
+                        "quality render scale resolution 画质 渲染 分辨率", Page.DISPLAY,
+                        R.drawable.ic_ui_home_display, indigo);
+            }
             indexSetting(R.string.phone_pixel_perfect,
                     "pixel perfect alignment 像素 精确 对齐", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1061,6 +1065,7 @@ public final class SettingsActivity extends Activity {
             String islandTitle = getString(R.string.settings_dynamic_island);
             for (int islandRes : new int[] {R.string.settings_dynamic_island_off,
                     R.string.settings_dynamic_island_activities, R.string.settings_dynamic_island_always}) {
+                if (twoPanels && islandRes == R.string.settings_dynamic_island_off) continue;
                 indexOption(getString(islandRes), Page.DISPLAY, islandTitle,
                         "dynamic island notch " + searchTranslations(islandRes),
                         R.drawable.ic_ui_home_display, indigo);
@@ -1568,10 +1573,16 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
             android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
             String islandLabel = getString(R.string.settings_dynamic_island);
-            String[] islands = {getString(R.string.settings_dynamic_island_off),
-                    getString(R.string.settings_dynamic_island_activities),
-                    getString(R.string.settings_dynamic_island_always)};
-            String[] islandModes = {"off", "activities", "always"};
+            // The iPhone Duo's own island cannot be turned off.
+            boolean ownIsland = PhoneDisplay.twoPanels(Kernel.home(this));
+            String[] islands = ownIsland
+                    ? new String[] {getString(R.string.settings_dynamic_island_activities),
+                            getString(R.string.settings_dynamic_island_always)}
+                    : new String[] {getString(R.string.settings_dynamic_island_off),
+                            getString(R.string.settings_dynamic_island_activities),
+                            getString(R.string.settings_dynamic_island_always)};
+            String[] islandModes = ownIsland ? new String[] {"activities", "always"}
+                    : new String[] {"off", "activities", "always"};
             int islandNow = Math.max(0, java.util.Arrays.asList(islandModes)
                     .indexOf(panelPrefs.getString(Kernel.DYNAMIC_ISLAND, "off")));
             LinearLayout islandGroup = group(null);

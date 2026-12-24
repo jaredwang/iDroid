@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Dezactivat</string>
     <string name="settings_dynamic_island_activities">Cu Activități live</string>
     <string name="settings_dynamic_island_always">Întotdeauna</string>
-    <string name="settings_dynamic_island_detail">iOS afișează propria Dynamic Island în locul decupajului de pe iPhone 14, dimensionată după interfață. Cu Activități live, insula apare doar când una rulează; Întotdeauna îi afișează pilula și în repaus, ca pe un iPhone. Se aplică la următoarea pornire a iPhone-ului.</string>
+    <string name="settings_dynamic_island_detail">iOS afișează Dynamic Island proprie a iPhone Duo. Cu Activități live, insula apare doar când una rulează; Întotdeauna îi afișează pilula și în repaus, ca pe un iPhone. Se aplică la următoarea pornire a iPhone-ului.</string>
 </resources>

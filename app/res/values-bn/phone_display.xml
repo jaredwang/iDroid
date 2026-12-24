@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">বন্ধ</string>
     <string name="settings_dynamic_island_activities">Live Activities-এর সাথে</string>
     <string name="settings_dynamic_island_always">সবসময়</string>
-    <string name="settings_dynamic_island_detail">iPhone 14-এর নচের স্থানে iOS নিজস্ব Dynamic Island দেখায়, ইন্টারফেসের আকার অনুযায়ী। Live Activities চালু থাকলে কেবল কোনো একটি চলাকালীন এটি দেখা যাবে; সবসময় নির্বাচন করলে iPhone-এর মতো নিষ্ক্রিয় অবস্থায়ও এর পিল দেখা যাবে। পরবর্তী iPhone বুটে প্রযোজ্য হবে।</string>
+    <string name="settings_dynamic_island_detail">iOS iPhone Duo-এর নিজস্ব Dynamic Island দেখায়। Live Activities চালু থাকলে কেবল কোনো একটি চলাকালীন এটি দেখা যাবে; সবসময় নির্বাচন করলে iPhone-এর মতো নিষ্ক্রিয় অবস্থায়ও এর পিল দেখা যাবে। পরবর্তী iPhone বুটে প্রযোজ্য হবে।</string>
 </resources>

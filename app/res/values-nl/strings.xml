@@ -192,7 +192,7 @@
     <string name="local_open">Lokale IPSW openen</string>
     <string name="local_install">Voorbereiden vanaf lokale IPSW</string>
     <string name="local_cancel">Voorbereiding annuleren</string>
-    <string name="local_hint">Selecteer de originele iPhone 14 IPSW vanaf lokale opslag. Kleine sleutelverzoeken naar Apple kunnen nog nodig zijn.</string>
+    <string name="local_hint">Selecteer de originele iPhone Duo IPSW vanaf lokale opslag. Kleine sleutelverzoeken naar Apple kunnen nog nodig zijn.</string>
 
 
     <string name="settings_title">Instellingen</string>

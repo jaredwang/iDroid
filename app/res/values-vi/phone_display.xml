@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Tắt</string>
     <string name="settings_dynamic_island_activities">Khi có Live Activities</string>
     <string name="settings_dynamic_island_always">Luôn bật</string>
-    <string name="settings_dynamic_island_detail">iOS hiển thị Dynamic Island riêng ở vị trí tai thỏ iPhone 14, tỉ lệ theo giao diện. Khi có Live Activities, island chỉ hiện khi có hoạt động đang chạy; Luôn bật sẽ hiện cả viên thuốc khi chờ như trên iPhone. Áp dụng ở lần khởi động iPhone tiếp theo.</string>
+    <string name="settings_dynamic_island_detail">iOS hiển thị Dynamic Island riêng của iPhone Duo. Khi có Live Activities, island chỉ hiện khi có hoạt động đang chạy; Luôn bật sẽ hiện cả viên thuốc khi chờ như trên iPhone. Áp dụng ở lần khởi động iPhone tiếp theo.</string>
 </resources>

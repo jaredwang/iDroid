@@ -189,7 +189,7 @@
     <string name="local_open">Abrir IPSW local</string>
     <string name="local_install">Preparando desde un IPSW local</string>
     <string name="local_cancel">Cancelar la preparación</string>
-    <string name="local_hint">Selecciona el IPSW original del iPhone 14 en el almacenamiento local. Es posible que aún se necesiten pequeñas solicitudes de claves a Apple.</string>
+    <string name="local_hint">Selecciona el IPSW original del iPhone Duo en el almacenamiento local. Es posible que aún se necesiten pequeñas solicitudes de claves a Apple.</string>
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Ajustes</string>

@@ -527,9 +527,9 @@ const char* serial(bool is_mac, bool is_pad) {
   if (g_active) return g_data.serial;
   if (is_mac) return "C02MAC00IDRD";
   if (is_pad) return "F2LXJ0NN0J31";
-  return "F2LXJ0NN0D27";
+  return "F2LXJ0NN0V68";
 }
-const char* mlb() { return g_active ? g_data.mlb : "C07D27000000000AB"; }
+const char* mlb() { return g_active ? g_data.mlb : "C07V68000000000AB"; }
 const char* uuid_str(bool is_mac) {
   if (g_active) return g_data.uuid_str;
   return is_mac ? kFallbackMacUuidStr : kFallbackUuidStr;

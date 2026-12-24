@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Désactivé</string>
     <string name="settings_dynamic_island_activities">Avec les activités en direct</string>
     <string name="settings_dynamic_island_always">Toujours</string>
-    <string name="settings_dynamic_island_detail">iOS affiche sa propre Dynamic Island là où l’iPhone 14 a son encoche, dimensionnée pour l’interface. Avec les activités en direct, l’îlot n’apparaît que pendant qu’une activité est en cours ; Toujours affiche aussi sa pilule au repos, comme sur un iPhone. S’applique au prochain démarrage de l’iPhone.</string>
+    <string name="settings_dynamic_island_detail">iOS affiche la Dynamic Island propre à l’iPhone Duo. Avec les activités en direct, l’îlot n’apparaît que pendant qu’une activité est en cours ; Toujours affiche aussi sa pilule au repos, comme sur un iPhone. S’applique au prochain démarrage de l’iPhone.</string>
 </resources>

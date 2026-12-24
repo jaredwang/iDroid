@@ -195,7 +195,7 @@
     <string name="local_open">Otevřít místní IPSW</string>
     <string name="local_install">Příprava z místního IPSW</string>
     <string name="local_cancel">Zrušit přípravu</string>
-    <string name="local_hint">Vyberte původní IPSW pro iPhone 14 z místního úložiště. Malé požadavky na klíče Apple mohou být stále potřeba.</string>
+    <string name="local_hint">Vyberte původní IPSW pro iPhone Duo z místního úložiště. Malé požadavky na klíče Apple mohou být stále potřeba.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

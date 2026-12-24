@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Kapalı</string>
     <string name="settings_dynamic_island_activities">Canlı Etkinlikler sırasında</string>
     <string name="settings_dynamic_island_always">Her zaman</string>
-    <string name="settings_dynamic_island_detail">iOS, kendi Dynamic Island arayüzünü iPhone 14’ün çentiğinin bulunduğu yerde, arayüz boyutuna uygun ölçekte gösterir. “Canlı Etkinlikler sırasında” seçildiğinde yalnızca bir Canlı Etkinlik varken görünür. “Her zaman” seçildiğinde ise iPhone’da olduğu gibi etkinlik yokken de kapsül görünür. Bu ayar iPhone bir sonraki kez başlatıldığında uygulanır.</string>
+    <string name="settings_dynamic_island_detail">iOS, iPhone Duo’nun kendi Dynamic Island arayüzünü gösterir. “Canlı Etkinlikler sırasında” seçildiğinde yalnızca bir Canlı Etkinlik varken görünür. “Her zaman” seçildiğinde ise iPhone’da olduğu gibi etkinlik yokken de kapsül görünür. Bu ayar iPhone bir sonraki kez başlatıldığında uygulanır.</string>
 </resources>

@@ -26,6 +26,8 @@
 namespace idroid::bluetooth {
 
 bool supported(const char* machine, const char* build, const char* socket) {
+  // Not iPhone19,4 yet: its bluetoothd sets up another chip, the controller below refuses its
+  // Write BD Addr command, and the daemon then exits and starts again every 11 seconds.
   return !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156") &&
          socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
 }

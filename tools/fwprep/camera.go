@@ -60,19 +60,17 @@ func profileLensName(unique string) string {
 }
 
 // findCameraProfile locates the board's AVCaptureSession.plist under CMCapture.framework,
-// preferring known profiles (J310, D27) before scanning board subdirectories (e.g. V68).
+// the one CMCapture itself reads. D27's is the last choice: any other board's root has one there
+// too, the copy cameraCmd makes for the guest provider.
 func findCameraProfile(root string) string {
-	for _, rel := range []string{padCameraProfile, cameraProfile} {
-		p := filepath.Join(root, rel)
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
+	if p := filepath.Join(root, padCameraProfile); fileExists(p) {
+		return p
 	}
 	pattern := filepath.Join(root, "System/Library/PrivateFrameworks/CMCapture.framework/*/AVCaptureSession.plist")
 	matches, _ := filepath.Glob(pattern)
 	sort.Strings(matches)
 	for _, m := range matches {
-		if filepath.Base(filepath.Dir(m)) == "iOS" {
+		if board := filepath.Base(filepath.Dir(m)); board == "iOS" || board == "D27" {
 			continue
 		}
 		return m
@@ -142,14 +140,18 @@ func cameraCmd(args []string) error {
 		if err = writeCameraFile(provided, profile); err != nil {
 			return err
 		}
+		// An earlier fwprep took this copy for the board's own from the second boot on.
+		if err = os.Remove(provided + ".idroid-original"); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	if err = defaultCameraEncoding(root); err != nil {
 		return err
 	}
-	// The D27 guest selects robust panorama without a working robust processor.
+	// An iPhone guest selects robust panorama without a working robust processor.
 	// Its high-resolution result then lacks CropRect and Camera crashes on stop.
 	// Use the standard assembler for the bridged stream.
-	if path == filepath.Join(root, cameraProfile) && lenses["Back Camera"].Width > 0 {
+	if path != filepath.Join(root, padCameraProfile) && lenses["Back Camera"].Width > 0 {
 		if err = seedCameraPreference(root, "com.apple.act.plist", "robustPano.enable", false); err != nil {
 			return err
 		}
@@ -213,11 +215,11 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 		}
 		if len(presets) == 0 {
 			if name == ultraWideCamera { // optional: only this lens is left out
-				fmt.Fprintf(os.Stderr, "camera: %s has no D27 session presets; left out\n", name)
+				fmt.Fprintf(os.Stderr, "camera: %s has no session presets; left out\n", name)
 				delete(seen, name)
 				continue
 			}
-			return nil, fmt.Errorf("%s has no D27 session presets", name)
+			return nil, fmt.Errorf("%s has no session presets", name)
 		}
 		format := fmt.Sprintf("%dx%d", lens.Width, lens.Height)
 		video := format
@@ -311,11 +313,11 @@ func configureCameraProfile(source []byte, lenses map[string]cameraLens, withMic
 	// The ultra wide lens is optional: a profile without its device keeps the other two.
 	want := len(lenses)
 	if _, wide := lenses[ultraWideCamera]; wide && !seen[ultraWideCamera] {
-		fmt.Fprintf(os.Stderr, "camera: the D27 profile has no ultra wide device; %s left out\n", ultraWideCamera)
+		fmt.Fprintf(os.Stderr, "camera: the profile has no ultra wide device; %s left out\n", ultraWideCamera)
 		want--
 	}
 	if len(active) == 0 || len(active) != want {
-		return nil, fmt.Errorf("no matching D27 profile for the available lenses")
+		return nil, fmt.Errorf("no matching profile for the available lenses")
 	}
 	// Camera needs the firmware audio presets to create its AVCaptureDeviceInput.
 	// With no HAL input, advertising it stalls video capture at audio session startup.

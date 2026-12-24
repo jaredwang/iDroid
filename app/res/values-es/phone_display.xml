@@ -19,5 +19,5 @@
     <string name="settings_dynamic_island_off">Desactivada</string>
     <string name="settings_dynamic_island_activities">Con actividades en directo</string>
     <string name="settings_dynamic_island_always">Siempre</string>
-    <string name="settings_dynamic_island_detail">iOS muestra su propia Dynamic Island en el lugar de la muesca del iPhone 14, con un tamaño acorde a la interfaz. Con actividades en directo, solo aparece mientras haya una activa. En modo Siempre, también muestra la cápsula cuando no hay ninguna actividad, como en un iPhone. Se aplica en el próximo arranque del iPhone.</string>
+    <string name="settings_dynamic_island_detail">iOS muestra la Dynamic Island propia del iPhone Duo. Con actividades en directo, solo aparece mientras haya una activa. En modo Siempre, también muestra la cápsula cuando no hay ninguna actividad, como en un iPhone. Se aplica en el próximo arranque del iPhone.</string>
 </resources>

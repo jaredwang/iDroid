@@ -191,7 +191,7 @@
     <string name="local_open">Mở tệp IPSW cục bộ</string>
     <string name="local_install">Đang chuẩn bị từ IPSW cục bộ</string>
     <string name="local_cancel">Hủy chuẩn bị</string>
-    <string name="local_hint">Chọn tệp IPSW gốc của iPhone 14 từ bộ nhớ máy. Vẫn có thể cần một vài yêu cầu khóa nhỏ từ Apple.</string>
+    <string name="local_hint">Chọn tệp IPSW gốc của iPhone Duo từ bộ nhớ máy. Vẫn có thể cần một vài yêu cầu khóa nhỏ từ Apple.</string>
 
     <!-- Cài đặt (SettingsActivity). -->
     <string name="settings_title">Cài đặt</string>

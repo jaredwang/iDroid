@@ -244,7 +244,7 @@ func ukLocale(locale string) bool {
 }
 
 // Settings and the emoji keyboard use the iPhone's sales region even with
-// AppleLocale set. Only switch between our stock MPUX3 and its UK variant.
+// AppleLocale set. Only switch between our stock MK2M4 and its UK variant.
 // Leave other devices and custom model/region combinations alone.
 func syncPhoneRegion(root string, uk bool, next localeSettings) (bool, error) {
 	path := filepath.Join(root, registryDir, registryFile)
@@ -268,11 +268,11 @@ func syncPhoneRegion(root string, uk bool, next localeSettings) (bool, error) {
 			b, _ := v.(vData)
 			return string(b)
 		}
-		if data("model") != phoneModel+"\x00" || data("model-number") != string(fills["model-number"]) {
+		if data("model") != phoneModel+"\x00" || data("model-number") != string(duoFills["model-number"]) {
 			return false, nil
 		}
 		from, to := string(fills["region-info"]), "B/A\x00"
-		oldModel, newModel := string(fills["regulatory-model-number"]), "A2882\x00"
+		oldModel, newModel := string(duoFills["regulatory-model-number"]), "A3720\x00"
 		if !uk {
 			from, to = to, from
 			oldModel, newModel = newModel, oldModel

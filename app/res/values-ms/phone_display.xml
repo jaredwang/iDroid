@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Mati</string>
     <string name="settings_dynamic_island_activities">Dengan Live Activities</string>
     <string name="settings_dynamic_island_always">Sentiasa</string>
-    <string name="settings_dynamic_island_detail">iOS memaparkan Dynamic Island sendiri di tempat takuk iPhone 14, bersaiz mengikut antara muka. Dengan Live Activities, island hanya muncul semasa satu aktiviti berjalan; Sentiasa turut memaparkan bentuk pilnya semasa melahu, seperti pada iPhone. Berkuat kuasa pada but iPhone seterusnya.</string>
+    <string name="settings_dynamic_island_detail">iOS memaparkan Dynamic Island iPhone Duo sendiri. Dengan Live Activities, island hanya muncul semasa satu aktiviti berjalan; Sentiasa turut memaparkan bentuk pilnya semasa melahu, seperti pada iPhone. Berkuat kuasa pada but iPhone seterusnya.</string>
 </resources>

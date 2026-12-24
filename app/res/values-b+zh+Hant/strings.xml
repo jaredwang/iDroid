@@ -181,7 +181,7 @@
     <string name="local_open">開啟本地 IPSW</string>
     <string name="local_install">正在從本地 IPSW 準備系統</string>
     <string name="local_cancel">取消準備</string>
-    <string name="local_hint">請選擇手機本地的原始 iPhone 14 IPSW。首次安裝可能仍需聯網獲取少量 Apple 金鑰資料。</string>
+    <string name="local_hint">請選擇手機本地的原始 iPhone Duo IPSW。首次安裝可能仍需聯網獲取少量 Apple 金鑰資料。</string>
 
 
     <!-- 設定（SettingsActivity），長按 App 圖示進入。 -->

@@ -242,6 +242,17 @@ var phoneAdded = map[string][]kv{
 	},
 }
 
+// What differs on the iPhone Duo (iPhone19,4, V68AP, on the same board number): the chip, as in
+// its tree's own "t8160", and the numbers it is sold under in mainland China (Apple's support
+// page 108044 has A3721; MK2M4CH/A is one of its order numbers). The serials stand for ones.
+var duoFills = map[string][]byte{
+	"serial-number":           []byte("F2LXJ0NN0V68\x00"),
+	"mlb-serial-number":       []byte("C07V68000000000AB\x00"),
+	"model-number":            []byte("MK2M4\x00"),
+	"regulatory-model-number": []byte("A3721\x00"),
+	"chip-id":                 u32(0x8160),
+}
+
 // What differs on a watch (Watch7,1: S9, board 8): the chip, and a panel at @2x. Set by
 // buildRegistry for the tree it is given. The watch's tree keeps the fuse state its template has:
 // the phone's stands in for an activation a phone needs before SpringBoard shows its Home Screen,
@@ -410,6 +421,9 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	id := &ids{0x100000100}
 	deviceFills, deviceAdded = nil, phoneAdded
 	m, _ := dt.prop("model")
+	if cstr(m) == phoneModel {
+		deviceFills = duoFills
+	}
 	watch := strings.HasPrefix(cstr(m), "Watch")
 	if watch {
 		deviceFills, deviceAdded = watchFills, watchAdded
@@ -1104,7 +1118,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "19-no-ext-display\n" // upstream's 18, without the unemulated ext-display-subsystem (dispext0) nodes
+const registryVersion = "20-duo-numbers\n" // upstream's 18, without the unemulated ext-display-subsystem (dispext0) nodes, and duoFills
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -1183,7 +1197,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 	}
 	switch string(stamp) {
 	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n", "15\n", "16\n", "17\n", "18\n",
-		"14-marketing-table\n", "15-no-ext-display\n":
+		"14-marketing-table\n", "15-no-ext-display\n", "19-no-ext-display\n":
 		if err := migrateRegistry(dir); err != nil {
 			return true, err
 		}

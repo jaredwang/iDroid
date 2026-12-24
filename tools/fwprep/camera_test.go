@@ -347,8 +347,19 @@ func TestCameraFoldableV68Profile(t *testing.T) {
 	if err := os.WriteFile(caps, []byte(`{"Back Camera":{"width":4096,"height":3072},"Back Ultra Wide Camera":{"width":4080,"height":3060},"Front Camera":{"width":3840,"height":2160}}`), 0644); err != nil {
 		t.Fatal(err)
 	}
+	stale := filepath.Join(root, cameraProfile+".idroid-original")
 	for boot := 0; boot < 2; boot++ {
 		if err := cameraCmd([]string{root, module, caps}); err != nil {
+			t.Fatal(err)
+		}
+		// The copy must not stand in for the board's profile, nor what an earlier fwprep kept of it.
+		if got := findCameraProfile(root); got != v68 {
+			t.Fatalf("boot %d: profile = %s", boot, got)
+		}
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Fatalf("boot %d: the copy's original was kept (%v)", boot, err)
+		}
+		if err := os.WriteFile(stale, []byte("stale"), 0644); err != nil {
 			t.Fatal(err)
 		}
 		want, err := os.ReadFile(v68)

@@ -1383,3 +1383,34 @@ func TestRefreshRegistryClearsMobileGestaltCache(t *testing.T) {
 		assertExists(linkGroup)
 	})
 }
+
+// The numbers iBoot would fill in are the selected phone's: the iPhone Duo's own, and those of
+// the iPhone 14 Plus's board for its tree.
+func TestPhoneFills(t *testing.T) {
+	prop := func(name, value string) dtProp { return dtProp{name: name, value: []byte(value)} }
+	for model, want := range map[string][3]string{
+		phoneModel:   {"A3721\x00", "MK2M4\x00", string(u32(0x8160))},
+		"iPhone14,7": {"A2649\x00", "MPUX3\x00", string(u32(0x8110))},
+	} {
+		dt := &dtNode{props: []dtProp{prop("name", "device-tree\x00"), prop("model", model+"\x00")}}
+		for _, name := range []string{"regulatory-model-number", "model-number", "chip-id"} {
+			p := prop(name, "")
+			p.placeholder = true
+			dt.props = append(dt.props, p)
+		}
+		var tree *regNode
+		for _, c := range buildRegistry(dt, false).children {
+			if c.name == "device-tree" {
+				tree = c
+			}
+		}
+		if tree == nil {
+			t.Fatalf("%s: no device tree", model)
+		}
+		for i, name := range []string{"regulatory-model-number", "model-number", "chip-id"} {
+			if v, _ := tree.props.get(name); v == nil || string(v.(vData)) != want[i] {
+				t.Errorf("%s: %s = %q, want %q", model, name, v, want[i])
+			}
+		}
+	}
+}

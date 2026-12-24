@@ -195,7 +195,7 @@
     <string name="local_open">स्थानीय IPSW खोलें</string>
     <string name="local_install">स्थानीय IPSW से तैयारी हो रही है</string>
     <string name="local_cancel">तैयारी रद्द करें</string>
-    <string name="local_hint">स्थानीय स्टोरेज से मूल iPhone 14 IPSW चुनें। छोटे Apple कुंजी अनुरोधों की अभी भी आवश्यकता हो सकती है।</string>
+    <string name="local_hint">स्थानीय स्टोरेज से मूल iPhone Duo IPSW चुनें। छोटे Apple कुंजी अनुरोधों की अभी भी आवश्यकता हो सकती है।</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

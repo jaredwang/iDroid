@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Naka-off</string>
     <string name="settings_dynamic_island_activities">May Live Activities</string>
     <string name="settings_dynamic_island_always">Palagi</string>
-    <string name="settings_dynamic_island_detail">Ipinapakita ng iOS ang sarili nitong Dynamic Island kung saan may notch ang iPhone 14, na naka-size ayon sa interface. Sa May Live Activities, lalabas lamang ang island habang may tumatakbo; sa Palagi, ipinapakita rin ang pill nito kapag walang ginagawa, tulad ng sa iPhone. Malalapat sa susunod na pag-boot ng iPhone.</string>
+    <string name="settings_dynamic_island_detail">Ipinapakita ng iOS ang sariling Dynamic Island ng iPhone Duo. Sa May Live Activities, lalabas lamang ang island habang may tumatakbo; sa Palagi, ipinapakita rin ang pill nito kapag walang ginagawa, tulad ng sa iPhone. Malalapat sa susunod na pag-boot ng iPhone.</string>
 </resources>

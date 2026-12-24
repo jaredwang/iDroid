@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Uit</string>
     <string name="settings_dynamic_island_activities">Met Live Activiteiten</string>
     <string name="settings_dynamic_island_always">Altijd</string>
-    <string name="settings_dynamic_island_detail">iOS toont zijn eigen Dynamic Island waar de iPhone 14 zijn inkeping heeft, aangepast aan de interface. Met Live Activiteiten verschijnt het eiland alleen wanneer er een actief is; Altijd toont de pil ook in rust, net als op een iPhone. Wordt toegepast bij de volgende herstart van de iPhone.</string>
+    <string name="settings_dynamic_island_detail">iOS toont het eigen Dynamic Island van de iPhone Duo. Met Live Activiteiten verschijnt het eiland alleen wanneer er een actief is; Altijd toont de pil ook in rust, net als op een iPhone. Wordt toegepast bij de volgende herstart van de iPhone.</string>
 </resources>

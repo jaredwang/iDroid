@@ -21,5 +21,5 @@
     <string name="settings_dynamic_island_off">끔</string>
     <string name="settings_dynamic_island_activities">실시간 현황과 함께</string>
     <string name="settings_dynamic_island_always">항상</string>
-    <string name="settings_dynamic_island_detail">iPhone 14의 노치 위치에 iOS가 인터페이스 크기에 맞춘 자체 다이내믹 아일랜드를 표시합니다. 실시간 현황과 함께를 선택하면 실행 중일 때만 아일랜드가 나타나고, 항상을 선택하면 iPhone처럼 유휴 상태에서도 알약 모양이 표시됩니다. 다음 iPhone 부팅 때 적용됩니다.</string>
+    <string name="settings_dynamic_island_detail">iOS가 iPhone Duo 자체의 다이내믹 아일랜드를 표시합니다. 실시간 현황과 함께를 선택하면 실행 중일 때만 아일랜드가 나타나고, 항상을 선택하면 iPhone처럼 유휴 상태에서도 알약 모양이 표시됩니다. 다음 iPhone 부팅 때 적용됩니다.</string>
 </resources>

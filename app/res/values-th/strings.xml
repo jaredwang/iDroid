@@ -195,7 +195,7 @@
     <string name="local_open">เปิดไฟล์ IPSW ในเครื่อง</string>
     <string name="local_install">กำลังเตรียมจากไฟล์ IPSW ในเครื่อง</string>
     <string name="local_cancel">ยกเลิกการเตรียม</string>
-    <string name="local_hint">เลือกไฟล์ IPSW ต้นฉบับของ iPhone 14 จากที่เก็บข้อมูลในเครื่อง อาจยังจำเป็นต้องส่งคำขอคีย์ขนาดเล็กไปยัง Apple</string>
+    <string name="local_hint">เลือกไฟล์ IPSW ต้นฉบับของ iPhone Duo จากที่เก็บข้อมูลในเครื่อง อาจยังจำเป็นต้องส่งคำขอคีย์ขนาดเล็กไปยัง Apple</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

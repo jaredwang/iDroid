@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">إيقاف</string>
     <string name="settings_dynamic_island_activities">مع الأنشطة المباشرة</string>
     <string name="settings_dynamic_island_always">دائمًا</string>
-    <string name="settings_dynamic_island_detail">يعرض iOS ميزة Dynamic Island في موضع النتوء أعلى شاشة iPhone 14، ويضبط حجمها بحسب حجم الواجهة. عند اختيار «مع الأنشطة المباشرة»، تظهر فقط أثناء نشاط مباشر. وعند اختيار «دائمًا»، يظهر شكلها البيضاوي حتى في وضع الخمول، كما في iPhone. يُطبَّق عند الإقلاع القادم لجهاز iPhone.</string>
+    <string name="settings_dynamic_island_detail">يعرض iOS ميزة Dynamic Island الخاصة بجهاز iPhone Duo. عند اختيار «مع الأنشطة المباشرة»، تظهر فقط أثناء نشاط مباشر. وعند اختيار «دائمًا»، يظهر شكلها البيضاوي حتى في وضع الخمول، كما في iPhone. يُطبَّق عند الإقلاع القادم لجهاز iPhone.</string>
 </resources>

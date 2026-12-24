@@ -195,7 +195,7 @@
     <string name="local_open">Відкрити локальний IPSW</string>
     <string name="local_install">Підготовка з локального IPSW</string>
     <string name="local_cancel">Скасувати підготовку</string>
-    <string name="local_hint">Виберіть оригінальний IPSW iPhone 14 із локального сховища. Можуть знадобитися невеликі запити ключів до Apple.</string>
+    <string name="local_hint">Виберіть оригінальний IPSW iPhone Duo із локального сховища. Можуть знадобитися невеликі запити ключів до Apple.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

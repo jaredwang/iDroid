@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">ปิด</string>
     <string name="settings_dynamic_island_activities">เมื่อมีกิจกรรมสด</string>
     <string name="settings_dynamic_island_always">ตลอดเวลา</string>
-    <string name="settings_dynamic_island_detail">iOS จะแสดง Dynamic Island ในตำแหน่งรอยบากของ iPhone 14 โดยปรับขนาดตามอินเทอร์เฟซ เมื่อเลือก “เมื่อมีกิจกรรมสด” Dynamic Island จะปรากฏเฉพาะขณะมีกิจกรรมทำงานอยู่ ส่วน “ตลอดเวลา” จะแสดงแถบเม็ดยาแม้ขณะไม่ได้ใช้งานเช่นเดียวกับบน iPhone มีผลเมื่อบูต iPhone ครั้งถัดไป</string>
+    <string name="settings_dynamic_island_detail">iOS จะแสดง Dynamic Island ของ iPhone Duo เอง เมื่อเลือก “เมื่อมีกิจกรรมสด” Dynamic Island จะปรากฏเฉพาะขณะมีกิจกรรมทำงานอยู่ ส่วน “ตลอดเวลา” จะแสดงแถบเม็ดยาแม้ขณะไม่ได้ใช้งานเช่นเดียวกับบน iPhone มีผลเมื่อบูต iPhone ครั้งถัดไป</string>
 </resources>

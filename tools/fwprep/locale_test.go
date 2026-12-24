@@ -293,8 +293,8 @@ func TestPhoneSalesRegion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	stock := registry(phoneModel, "CH/A", "A2649")
-	uk := registry(phoneModel, "B/A", "A2882")
+	stock := registry(phoneModel, "CH/A", "A3721")
+	uk := registry(phoneModel, "B/A", "A3720")
 	apply("en_GB") // already set on an older install, without a registry yet
 	write(path, stock)
 	write(cache, []byte("old"))
@@ -358,9 +358,9 @@ func TestPhoneSalesRegion(t *testing.T) {
 	check(stock, true)
 	for _, other := range [][]byte{
 		uk, // A UK registry that fwprep did not set.
-		registry("iPad14,1", "CH/A", "A2649"),
-		registry(phoneModel, "LL/A", "A2649"),
-		registry(phoneModel, "CH/A", "A2884"),
+		registry("iPad14,1", "CH/A", "A3721"),
+		registry(phoneModel, "LL/A", "A3721"),
+		registry(phoneModel, "CH/A", "A3447"),
 	} {
 		write(path, other)
 		write(cache, []byte("keep"))

@@ -25,11 +25,12 @@ final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     private static final long PHANTOM_SETTLE_MS = 300;  // wait for PhantomProcessList trimming to finish
-    static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
+    static final String DEFAULT_SERIAL = "F2LXJ0NN0V68";
     /**
-     * In the "panel" preferences: how the phone boots with iOS's Dynamic Island, "off" (the
-     * iPhone 14's notch), "activities" (the island, shown with Live Activities) or "always"
-     * (also its idle pill): --dynamic-island's mode.
+     * In the "panel" preferences: how the phone boots with iOS's Dynamic Island, "off" (a
+     * notch's phone keeps its notch), "activities" (the island, shown with Live Activities) or
+     * "always" (also its idle pill): --dynamic-island's mode. The iPhone Duo has an island of
+     * its own (PhoneDisplay.twoPanels): "off" is "activities" there, and no option is passed.
      */
     static final String DYNAMIC_ISLAND = "dynamic_island_mode";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
@@ -295,7 +296,7 @@ final class Kernel {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
-            if (!"off".equals(islandMode) && islandOverride == null) {
+            if (!"off".equals(islandMode) && islandOverride == null && !PhoneDisplay.twoPanels(home)) {
                 cmd.add("--dynamic-island");
                 cmd.add(islandMode);
             }

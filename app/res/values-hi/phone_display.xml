@@ -21,5 +21,5 @@
     <string name="settings_dynamic_island_off">बंद</string>
     <string name="settings_dynamic_island_activities">लाइव गतिविधियों के साथ</string>
     <string name="settings_dynamic_island_always">हमेशा</string>
-    <string name="settings_dynamic_island_detail">iOS अपना Dynamic Island वहाँ दिखाता है जहाँ iPhone 14 का नॉच है, इंटरफ़ेस के आकार के अनुसार। लाइव गतिविधियों के साथ, आइलैंड केवल तभी दिखाई देता है जब कोई चल रही हो; हमेशा विकल्प में यह निष्क्रिय होने पर भी iPhone की तरह अपना पिल दिखाता है। अगले iPhone बूट पर लागू होता है।</string>
+    <string name="settings_dynamic_island_detail">iOS iPhone Duo का अपना Dynamic Island दिखाता है। लाइव गतिविधियों के साथ, आइलैंड केवल तभी दिखाई देता है जब कोई चल रही हो; हमेशा विकल्प में यह निष्क्रिय होने पर भी iPhone की तरह अपना पिल दिखाता है। अगले iPhone बूट पर लागू होता है।</string>
 </resources>

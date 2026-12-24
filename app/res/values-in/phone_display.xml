@@ -20,5 +20,5 @@
     <string name="settings_dynamic_island_off">Nonaktif</string>
     <string name="settings_dynamic_island_activities">Dengan Aktivitas Langsung</string>
     <string name="settings_dynamic_island_always">Selalu</string>
-    <string name="settings_dynamic_island_detail">iOS menampilkan Dynamic Island-nya sendiri di posisi notch iPhone 14, dengan ukuran menyesuaikan antarmuka. Dengan Aktivitas Langsung, Dynamic Island hanya muncul saat ada aktivitas berjalan; Selalu juga menampilkan bentuk pilnya saat tidak ada aktivitas, seperti di iPhone. Berlaku saat iPhone dimulai lagi.</string>
+    <string name="settings_dynamic_island_detail">iOS menampilkan Dynamic Island milik iPhone Duo sendiri. Dengan Aktivitas Langsung, Dynamic Island hanya muncul saat ada aktivitas berjalan; Selalu juga menampilkan bentuk pilnya saat tidak ada aktivitas, seperti di iPhone. Berlaku saat iPhone dimulai lagi.</string>
 </resources>

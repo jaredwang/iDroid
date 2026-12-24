@@ -190,7 +190,7 @@
     <string name="local_open">Yerel IPSW aç</string>
     <string name="local_install">Yerel IPSW\'den hazırlanıyor</string>
     <string name="local_cancel">Hazırlamayı iptal et</string>
-    <string name="local_hint">Yerel depolamadan orijinal iPhone 14 IPSW dosyasını seçin. Küçük Apple anahtar istekleri yine de gerekebilir.</string>
+    <string name="local_hint">Yerel depolamadan orijinal iPhone Duo IPSW dosyasını seçin. Küçük Apple anahtar istekleri yine de gerekebilir.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

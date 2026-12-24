@@ -195,7 +195,7 @@
     <string name="local_open">Buka IPSW tempatan</string>
     <string name="local_install">Menyediakan daripada IPSW tempatan</string>
     <string name="local_cancel">Batalkan penyediaan</string>
-    <string name="local_hint">Pilih IPSW asal iPhone 14 daripada storan tempatan. Permintaan kunci Apple yang kecil mungkin masih diperlukan.</string>
+    <string name="local_hint">Pilih IPSW asal iPhone Duo daripada storan tempatan. Permintaan kunci Apple yang kecil mungkin masih diperlukan.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

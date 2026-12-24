@@ -17,7 +17,7 @@ void init_input();
 void release_process(int32_t pid);
 
 // Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
-// (defaults to iPhone14,7: 1170 x 2532 at 460 ppi; overridable with --panel WxH[@PPI]).
+// (defaults to identity.h's, iPhone19,4's outer one; overridable with --panel WxH[@PPI]).
 extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;

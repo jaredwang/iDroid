@@ -176,7 +176,7 @@
     <string name="local_open">Открыть локальный IPSW</string>
     <string name="local_install">Подготовка из локального IPSW</string>
     <string name="local_cancel">Отменить подготовку</string>
-    <string name="local_hint">Выберите оригинальный IPSW iPhone 14 из локального хранилища. Могут потребоваться небольшие запросы ключей Apple.</string>
+    <string name="local_hint">Выберите оригинальный IPSW iPhone Duo из локального хранилища. Могут потребоваться небольшие запросы ключей Apple.</string>
     <string name="settings_title">Настройки</string>
     <string name="settings_search_hint">Поиск по настройкам</string>
     <string name="settings_search_empty">Подходящих настроек нет</string>

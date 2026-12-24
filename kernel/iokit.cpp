@@ -1382,7 +1382,7 @@ void configure_platform() {
       if (const Value* v = g_nodes[platform].props.get("IOPlatformSerialNumber"); v && !v->s.empty())
         g_default_serial = v->s;
     }
-    if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
+    if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0V68";
   }
 
   const bool is_mac = identity::mac();
