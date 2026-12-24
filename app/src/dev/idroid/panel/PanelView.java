@@ -897,6 +897,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             h = frameHeight;
         } else if (!watch && !mac && zoomButton == null
                 && (Math.abs(width / displayAspect - height) <= width / 320f
+                    || PhoneDisplay.panelSeam(width, height, displayAspect)
                     || (aboveNavigationBar && PhoneDisplay.navigationSeam(width, height, w)))) {
             // A guest height rounded to an even point can leave a hairline at either edge.
             w = width;

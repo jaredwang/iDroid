@@ -4,6 +4,7 @@ package dev.idroid.panel;
 public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
         navigationBar();
+        panelSeam();
         // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
         // With a portrait surface those edges must both fit inside its 1080 pixels.
         float shortAxis = PhoneDisplay.surfaceScale(2400, 1080);
@@ -205,6 +206,20 @@ public final class PhoneDisplayTest {
             throw new AssertionError("touches at the host rim reach the frame edge");
         if (PhoneDisplay.snapToHostRim(2613, 2712, 3, 2709, band) != 2613)
             throw new AssertionError("the band starts at the host edge with thin black bars");
+    }
+
+    private static void panelSeam() {
+        float outer = 1398f / 2034, inner = 2007f / 2853;
+        // Xiaomi 18 Fold: 1168 x 1712 outside, 1672 x 2364 inside, held either way.
+        if (!PhoneDisplay.panelSeam(1168, 1712, outer) || !PhoneDisplay.panelSeam(1712, 1168, 1 / outer)
+                || !PhoneDisplay.panelSeam(1672, 2364, inner) || !PhoneDisplay.panelSeam(2364, 1672, 1 / inner))
+            throw new AssertionError("a two-panel iPhone's picture fills a host panel of nearly its shape");
+        if (PhoneDisplay.panelSeam(1168, 1712, inner)       // the other panel's picture, during a fold
+                || PhoneDisplay.panelSeam(1712, 1168, outer)  // not turned yet
+                || PhoneDisplay.panelSeam(1080, 2340, outer)
+                || PhoneDisplay.panelSeam(1080, 2329, 390f / 844)  // another iPhone's
+                || PhoneDisplay.panelSeam(0, 0, outer) || PhoneDisplay.panelSeam(1168, 1712, 0))
+            throw new AssertionError("two-panel seam bounds");
     }
 
     private static void navigationBar() {

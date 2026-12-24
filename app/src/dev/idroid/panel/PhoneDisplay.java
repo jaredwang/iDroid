@@ -165,6 +165,20 @@ final class PhoneDisplay {
                 && fittedWidth < width && (width - fittedWidth) * 0.5f <= width / 390f;
     }
 
+    /**
+     * Whether a picture of `aspect` (as it is held) is one of the two-panel iPhone's and all but
+     * the view's shape. UIKit knows those panels only at their own sizes, so the guest cannot be
+     * given the host's shape as a tall phone's is; a stretch of under 1% takes the bars away.
+     */
+    static boolean panelSeam(int width, int height, float aspect) {
+        if (width <= 0 || height <= 0 || !(aspect > 0)) return false;
+        float shape = Math.min(aspect, 1 / aspect);
+        boolean own = false;
+        for (int[] p : new int[][] {DEFAULT_PANEL, DEFAULT_INNER})
+            own |= Math.abs(shape - (float) p[0] / p[1]) < 1e-4f;
+        return own && Math.abs(width / (height * aspect) - 1) < 0.01f;
+    }
+
     /** View pixels to drawing pixels on one axis, including a surface still at its old size. */
     static float surfaceScale(int view, int surface) {
         return view > 0 && surface > 0 && view != surface ? (float) surface / view : 1f;
