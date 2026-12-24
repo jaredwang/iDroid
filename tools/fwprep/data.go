@@ -101,6 +101,7 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		}
 	} else if !isWatch(root) {
 		seedScreenRecording(root)
+		seedBluetoothScan(root)
 	}
 	// No lock screen: the phone is a window on an Android device, which has its own. With
 	// SpringBoard's SBDontLockEver the boot ends at the Home Screen, the screen stays on (no
@@ -864,9 +865,28 @@ func seedScreenRecording(root string) {
 	}
 }
 
-const replayKitFlags = "private/var/preferences/FeatureFlags/Domain/ReplayKit.plist"
+// The iPhone Duo's bluetoothd scans in the background from power-on. With this feature an app's scan
+// only changes that one's parameters, and none is sent where they stay the same: the controller
+// (kernel/bluetooth.cpp) then never learns that something is being looked for, and Android is not
+// asked. Without it a new scan stops the old one first, as on the iPhone 14.
+func seedBluetoothScan(root string) {
+	if err := seedFeatureOff(root, bluetoothFlags, "DynamicScanReconfig"); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot set how Bluetooth scans start: %v\n", err)
+	}
+}
+
+const (
+	replayKitFlags = "private/var/preferences/FeatureFlags/Domain/ReplayKit.plist"
+	bluetoothFlags = "private/var/preferences/FeatureFlags/Domain/BluetoothFeatures.plist"
+)
 
 func seedRecordingCodec(root string) error {
+	return seedFeatureOff(root, replayKitFlags, "recordingHEVC")
+}
+
+// seedFeatureOff turns a feature of the firmware off in a file of overrides, unless that says
+// something about it already.
+func seedFeatureOff(root, file, feature string) error {
 	guest, err := os.OpenRoot(root)
 	if err != nil {
 		return err
@@ -875,13 +895,13 @@ func seedRecordingCodec(root string) error {
 	flags := map[string]any{}
 	mode := os.FileMode(0644)
 	var meta map[string][]byte
-	info, err := guest.Lstat(replayKitFlags)
+	info, err := guest.Lstat(file)
 	if err == nil {
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("unexpected file type at %s", replayKitFlags)
+			return fmt.Errorf("unexpected file type at %s", file)
 		}
 		mode = info.Mode().Perm()
-		src, err := guest.OpenFile(replayKitFlags, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+		src, err := guest.OpenFile(file, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
 		}
@@ -898,27 +918,27 @@ func seedRecordingCodec(root string) error {
 		var ok bool
 		flags, ok = doc.(map[string]any)
 		if !ok || flags == nil {
-			return fmt.Errorf("%s: expected a dictionary", replayKitFlags)
+			return fmt.Errorf("%s: expected a dictionary", file)
 		}
-		if _, ok := flags["recordingHEVC"]; ok {
+		if _, ok := flags[feature]; ok {
 			return nil
 		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	flags["recordingHEVC"] = map[string]any{"Enabled": false}
+	flags[feature] = map[string]any{"Enabled": false}
 	b, err := plist.Marshal(flags, plist.XMLFormat)
 	if err != nil {
 		return err
 	}
-	if err := guest.MkdirAll(filepath.Dir(replayKitFlags), 0755); err != nil {
+	if err := guest.MkdirAll(filepath.Dir(file), 0755); err != nil {
 		return err
 	}
 	id, err := randomUUID()
 	if err != nil {
 		return err
 	}
-	tmp := replayKitFlags + "." + id
+	tmp := file + "." + id
 	f, err := guest.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
@@ -938,5 +958,5 @@ func seedRecordingCodec(root string) error {
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
-	return guest.Rename(tmp, replayKitFlags)
+	return guest.Rename(tmp, file)
 }

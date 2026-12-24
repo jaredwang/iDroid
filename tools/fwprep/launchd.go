@@ -1124,6 +1124,7 @@ func jobCmd(args []string) (result error) {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
 		}
 		seedScreenRecording(*root)
+		seedBluetoothScan(*root)
 		if err := seedManagedGlobalPrefs(*root, false); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set managed global preferences: %v\n", err)
 		}

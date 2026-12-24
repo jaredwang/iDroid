@@ -373,13 +373,27 @@ iOS stops guest scans, the guest's GATT client and guest headset playback. Andro
 other connections stay on.
 The firmware remembers the iOS switch across restarts.
 
-With iPhone14,7 on 24B156, `--bluetooth-socket` publishes the radio module in
-IOKit and selects the firmware's virtual H4 transport only for `bluetoothd`.
+With iPhone14,7 on 24B156 and iPhone19,4 on 24B91034, `--bluetooth-socket`
+publishes the radio module in IOKit and selects the firmware's virtual H4 transport only for `bluetoothd`.
 Safe mode and unsupported devices keep the idle VM path. The stock daemon
 handles apps and their iOS permissions. On this build, Settings uses Classic
 Inquiry in addition to LE scanning. A foreground inquiry can deliver real
 BR/EDR sightings to the stock Settings list. The guest gets no direct access
 to Android's controller or list of bonded devices.
+
+The two firmwares set up different chips, and use the same vendor opcodes for
+different commands (`Controller::broadcom` and `Controller::apple` in
+`kernel/bluetooth.cpp`). A command the controller refuses is named in
+`ikernel.log` once per connection (`refused HCI command 0x…`). `bluetoothd`
+exits and starts again every few seconds when it needs a refused command, and
+aborts on an answer shorter than it expects. On 24B91034 two requests for
+statistics, `0xfe19` and `0xfe3b`, stay refused, which it does without.
+
+The iPhone Duo's `bluetoothd` scans in the background from power-on and would
+only change that scan's parameters for an app, or send nothing where they stay
+the same. `fwprep` turns its feature `DynamicScanReconfig` off
+(`seedBluetoothScan`), so that a new scan stops the old one first and the
+panel hears of it.
 
 Powering off in Settings resets and closes the transport. Reopening it sends
 a one-byte `P` notice on its own connection. Only a foreground notice after

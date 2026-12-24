@@ -21,15 +21,15 @@
 #include <mutex>
 #include <utility>
 
+#include "log.h"
 #include "signals.h"
 
 namespace idroid::bluetooth {
 
 bool supported(const char* machine, const char* build, const char* socket) {
-  // Not iPhone19,4 yet: its bluetoothd sets up another chip, the controller below refuses its
-  // Write BD Addr command, and the daemon then exits and starts again every 11 seconds.
-  return !strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156") &&
-         socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
+  const bool known = (!strcmp(machine, "iPhone14,7") && !strcmp(build, "24B156")) ||
+                     (!strcmp(machine, "iPhone19,4") && !strcmp(build, "24B91034"));
+  return known && socket && *socket == '/' && strlen(socket) < sizeof(sockaddr_un::sun_path);
 }
 
 namespace {
@@ -250,13 +250,31 @@ struct Controller {
           inquiry = never;
         }
         break;
-      // Firmware-specific setup. Nothing is sent to the physical controller.
-      case 0xfc01: write(address, sizeof address); break;
+      default:
+        // Firmware-specific setup. Nothing is sent to the physical controller. The two chips
+        // give the same number to different commands.
+        if (opcode >> 10 != 0x3f) status = 1;  // Unknown HCI Command
+        else if (apple_chip) apple(opcode, p, n, event);
+        else broadcom(opcode, p, n, event);
+    }
+    return 3u + event[2];
+  }
+
+  // 24B156's vendor commands (iPhone14,7).
+  void broadcom(unsigned opcode, const uint8_t* p, unsigned n, uint8_t* event) {
+    auto& status = event[6];
+    uint8_t* data = event + 7;
+    auto required = [&](unsigned size) {
+      if (n != size) status = 0x12;
+      return !status;
+    };
+    switch (opcode) {
+      case 0xfc01: if (required(sizeof address)) memcpy(address, p, n); break;
       case 0xfce2:
         if (n < 4 || n > 251) status = 0x12;
         else { memcpy(data, p, n); event[2] += n; }
         break;
-      case 0xfe29:  // 24B156's LE scan enable
+      case 0xfe29:  // LE scan enable
         if (required(9)) {
           // bluetoothd also resumes scanning with 0x19 after Classic SSP.
           if (p[0] > 1 && p[0] != 0x19) status = 0x12;
@@ -269,7 +287,122 @@ struct Controller {
         break;
       default: status = 1;  // Unknown HCI Command
     }
-    return 3u + event[2];
+  }
+
+  // 24B91034's (iPhone19,4), for Apple's own chip. The names are bluetoothd's. An answer has to be
+  // as long as its reader there wants: bluetoothd aborts on a shorter one.
+  void apple(unsigned opcode, const uint8_t* p, unsigned n, uint8_t* event) {
+    auto& status = event[6];
+    uint8_t* data = event + 7;
+    // Settings of the radio, which is Android's here: nothing to do but say so.
+    static constexpr struct { uint16_t opcode; uint8_t size; } settings[] = {
+        {0xfd46, 1},   // OlympicWriteTxRxPairsMax
+        {0xfda3, 4},   // ConfigAppleExtAdvReport
+        {0xfdac, 4},   // ConfigureCreateConnection
+        {0xfdad, 1},   // OlympicWriteLESettings
+        {0xfdb2, 8},   // LEMetaClearAllMatchingRules
+        {0xfdbd, 16},  // LEMetaEnableFilteringFeatures
+        {0xfdc0, 6},   // EnableExtendedDuplicateFilter
+        {0xfdc9, 0},   // unnamed, sent as the matching rules are cleared
+        {0xfdf3, 1},   // HDRControl
+        {0xfe44, 24},  // SetRandomSeed
+        {0xfe72, 2},   // EnableClockAlignment
+        {0xfe85, 3},   // BTClkSensorCTrigTimeSync
+        {0xfe8a, 1},   // ControlAoS
+        {0xfe93, 4},   // AntennaAndPowerDiversityPolicy
+        {0xfeec, 33},  // AppleLeFeatureSetVendorList
+        {0xff0b, 16},  // InitDone
+        {0xff3f, 1},   // LEMetaAdvMatchingRuleWipeDuplicateList
+        {0xff41, 4},   // LEMetaEnableFeatures
+        {0xff4a, 7},   // OlympicSetExtendedScanLimits
+        {0xff4b, 4},   // SetExtendedScanBuffers
+        {0xff4c, 3},   // OlympicSetExtendedAdvLimits
+        {0xff69, 1},   // EnableHostWakeReport
+        {0xff71, 8},   // BTEnableFeatures
+        {0xff77, 1},   // HRBControl
+        {0xff79, 1},   // HRBAllowedBands
+        {0xff7a, 1},   // HRBClassificationBands
+        {0xff80, 202}, // HRBSetAFHHostChannelClassification
+        {0xffbd, 1},   // SetSARType
+        {0xffde, 1},   // OlympicSetMinAFHLeChannels
+        {0xffea, 4},   // SetVSEventMask
+    };
+    for (const auto& setting : settings) {
+      if (setting.opcode != opcode) continue;
+      if (n != setting.size) status = 0x12;
+      return;
+    }
+    auto required = [&](unsigned size) {
+      if (n != size) status = 0x12;
+      return !status;
+    };
+    switch (opcode) {
+      case 0xfc06: if (required(sizeof address)) memcpy(address, p, n); break;  // WriteBdAddr
+      case 0xfd10:  // TASSetCountryCodes: a set of them, or which of the sets
+        if (n != 2 && n != 9) status = 0x12;
+        break;
+      case 0xfd73:  // TASGetPowerTableInfo: how many tables, three bytes on each, a C string
+        if (required(0)) event[2] += 2;  // none, unnamed
+        break;
+      case 0xfe01:  // SCOBufferSizeControl: the size and count taken, here as asked
+        if (required(4)) {
+          memcpy(data, p + 1, 3);
+          event[2] += 3;
+        }
+        break;
+      case 0xfd9c:  // LowPowerCoreStats: 32 counters of 32 bits
+        if (required(0)) event[2] += 128;
+        break;
+      case 0xfde1:  // LE zones: a sub-command. 0x1c asks how many there is room for: none.
+        if (!n) status = 0x12;
+        else if (p[0] == 0x1c) { data[0] = p[0]; event[2] += 2; }
+        break;
+      case 0xfdf6:  // The advertisement buffer and match table: a sub-command, and its answer's size
+        if (!n) status = 0x12;
+        else {
+          data[0] = p[0];
+          event[2] += p[0] == 2 ? 5 : p[0] == 6 ? 2 : p[0] == 0x0c ? 3 : 1;  // read, read, filter
+        }
+        break;
+      case 0xfe23:  // SetUnifiedPriority, of a connection: some fields are optional
+        if (n < 6) status = 0x12;
+        break;
+      case 0xfe35:  // GetExtendedAdvNumDropped: how many reports were, 16 bits
+        if (required(0)) event[2] += 2;
+        break;
+      case 0xfe79:  // SPMICoexType53Config and SPMICoexType60Config
+        if (n != 6 && n != 12) status = 0x12;
+        break;
+      case 0xfe8c:  // MatchingRuleBatched
+      case 0xfe8d:  // ScanFilterUUIDBatched
+        if (n < 1) status = 0x12;
+        else event[2] += 1;
+        break;
+      case 0xfe9e:  // FastLeConnectionReadLocalCachedInfo: a byte, a 16-bit length, and as much
+        if (required(0)) event[2] += 3;
+        break;
+      case 0xff1e:  // LeSetScanEnableWithParameters
+        if (n < 14) status = 0x12;
+        else scanning = p[0] != 0;  // 2 to scan, all zeros to stop
+        break;
+      case 0xff3e:  // OlympicLESetScanEnable, laid out as Broadcom's 0xfe29
+        if (required(9)) {
+          if (p[0] > 1 && p[0] != 0x19) status = 0x12;
+          else scanning = p[0] != 0;
+        }
+        break;
+      case 0xff42:  // OlympicLESetScanParametersMultiCore: as many entries as it names cores
+        if (n < 3) status = 0x12;
+        break;
+      case 0xffa3:  // The controller's own features, 32 bits: none
+        if (required(0)) event[2] += 4;
+        break;
+      case 0xfff8:  // GetFWVersions: eight 16-bit numbers
+        if (required(0)) event[2] += 16;
+        break;
+      // Not answered: 0xfe19 and 0xfe3b, statistics there are none of here. bluetoothd does without.
+      default: status = 1;  // Unknown HCI Command
+    }
   }
 
   bool discovering() const { return scanning && meta_events && reports; }
@@ -797,11 +930,24 @@ struct Central {
 
 struct Transport { int commands, events; };
 
+// Names the commands the controller does not take, each once per connection: a firmware whose
+// bluetoothd needs one more ends with nothing else to go by. No parameters, which hold addresses.
+struct Refused {
+  uint16_t seen[32]{};
+  unsigned count = 0;
+  void operator()(unsigned op, unsigned length, uint8_t error) {
+    if (count == std::size(seen) || std::find(seen, seen + count, op) != seen + count) return;
+    seen[count++] = op;
+    logf("ikernel: bluetooth: refused HCI command 0x%04x (%u bytes, error 0x%02x)", op, length, error);
+  }
+};
+
 void* serve(void* opaque) {
   auto* transport = static_cast<Transport*>(opaque);
   const auto [commands, events] = *transport;
   delete transport;
   Controller state;
+  Refused note_refused;
   // On 24B156 Settings off resets and closes the transport. A subsequent
   // power-on opens it afresh. Ordinary scan/filter changes must never bring
   // up Android's permission UI. The panel also ignores this notice at boot.
@@ -983,6 +1129,7 @@ void* serve(void* opaque) {
     bool active = state.discovering();
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
+    if (event[6] && event[1] == 0x0e) note_refused(op, packet[3], event[6]);
     bool reset = op == 0x0c03 && !event[6];
     if (reset) {
       central.reset();

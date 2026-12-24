@@ -12,15 +12,28 @@
 
 #include <cassert>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "../../kernel/bluetooth.h"
+#include "../../kernel/log.h"
 #include "../../kernel/signals.h"
 
+static std::vector<std::string> logged;  // by the controller's thread, before it answers
+
 namespace idroid {
+void logf(const char* fmt, ...) {
+  char line[256];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  logged.push_back(line);
+}
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
 }
@@ -52,7 +65,8 @@ int main() {
   signal(SIGPIPE, SIG_IGN);
   assert(!socket_path && daemon("/usr/sbin/bluetoothd") && !daemon("/tmp/bluetoothd"));
   assert(supported("iPhone14,7", "24B156", "/tmp/bt"));
-  assert(!supported("iPhone19,4", "24B91034", "/tmp/bt"));
+  assert(supported("iPhone19,4", "24B91034", "/tmp/bt"));
+  assert(!supported("iPhone19,4", "24B156", "/tmp/bt"));
   assert(!supported("iPad14,1", "24B156", "/tmp/bt"));
   assert(!supported("iPhone14,7", "other", "/tmp/bt"));
   assert(!supported("iPhone14,7", "24B156", nullptr));
@@ -722,6 +736,80 @@ int main() {
   command(0x0c03);
   ended(link);
   assert(!ready(rx, 25));
+
+  // The iPhone Duo's vendor commands. The same numbers mean others to Broadcom's chip, and a
+  // command that is not taken is named in the log once, without its parameters.
+  logged.clear();
+  command(0xfc06, {1,2,3,4,5,6}, 1);
+  command(0xfc06, {1,2,3,4,5,6}, 1);
+  assert(logged.size() == 1 && logged[0] == "ikernel: bluetooth: refused HCI command 0xfc06 (6 bytes, error 0x01)");
+  apple_chip = true;
+  command(0xfc06, {1,2,3,4,5}, 0x12);
+  command(0xfc06, {1,2,3,4,5,6});
+  assert(command(0x1009) == Bytes({4,14,10,1,9,16,0, 1,2,3,4,5,6}));
+  assert(command(0xfff8).size() == 7 + 16);  // eight version numbers, or bluetoothd aborts
+  assert(command(0xfe01, {1, 0x68,1, 1}) == Bytes({4,14,7,1,1,0xfe,0, 0x68,1, 1}));
+  // Settings: only their length is looked at.
+  constexpr struct { uint16_t opcode; uint8_t size; } settings[] = {
+      {0xfd46, 1}, {0xfda3, 4}, {0xfdac, 4}, {0xfdad, 1}, {0xfdb2, 8}, {0xfdbd, 16}, {0xfdc0, 6},
+      {0xfdc9, 0}, {0xfdf3, 1}, {0xfe44, 24}, {0xfe72, 2}, {0xfe85, 3}, {0xfe8a, 1}, {0xfe93, 4},
+      {0xfeec, 33}, {0xff0b, 16}, {0xff3f, 1}, {0xff41, 4}, {0xff4a, 7}, {0xff4b, 4}, {0xff4c, 3},
+      {0xff69, 1}, {0xff71, 8}, {0xff77, 1}, {0xff79, 1}, {0xff7a, 1}, {0xff80, 202}, {0xffbd, 1},
+      {0xffde, 1}, {0xffea, 4}};
+  for (auto [opcode, size] : settings) {
+    assert(command(opcode, Bytes(size, 1)).size() == 7);
+    command(opcode, Bytes(size + 1u, 1), 0x12);
+  }
+  command(0xfd10, Bytes(9, 1));
+  command(0xfd10, {1,1});
+  command(0xfd10, {1}, 0x12);
+  assert(command(0xfd73) == Bytes({4,14,6,1,0x73,0xfd,0, 0,0}));  // no table, an empty name
+  assert(command(0xfd9c) == Bytes([] {
+    Bytes b{4,14,132,1,0x9c,0xfd,0};
+    b.resize(b.size() + 128);
+    return b;
+  }()));
+  command(0xfde1, {0x20});
+  assert(command(0xfde1, {0x1c}) == Bytes({4,14,6,1,0xe1,0xfd,0, 0x1c,0}));
+  command(0xfde1, {}, 0x12);
+  assert(command(0xfdf6, {1,0,0,100}) == Bytes({4,14,5,1,0xf6,0xfd,0, 1}));
+  assert(command(0xfdf6, {2,0,0}) == Bytes({4,14,9,1,0xf6,0xfd,0, 2,0,0,0,0}));
+  assert(command(0xfdf6, {6,0,0}) == Bytes({4,14,6,1,0xf6,0xfd,0, 6,0}));
+  assert(command(0xfdf6, Bytes(20, 0x0c)) == Bytes({4,14,7,1,0xf6,0xfd,0, 0x0c,0,0}));
+  command(0xfdf6, {}, 0x12);
+  command(0xfe23, {3,2,0,1,0x80,2,0x12,0});
+  command(0xfe23, {3,2,0}, 0x12);
+  assert(command(0xfe35) == Bytes({4,14,6,1,0x35,0xfe,0, 0,0}));
+  command(0xfe79, Bytes(6, 4));
+  command(0xfe79, Bytes(12, 5));
+  command(0xfe79, Bytes(7, 5), 0x12);
+  assert(command(0xfe8c, Bytes(15, 1)) == Bytes({4,14,5,1,0x8c,0xfe,0, 0}));
+  assert(command(0xfe8d, Bytes(30, 1)) == Bytes({4,14,5,1,0x8d,0xfe,0, 0}));
+  assert(command(0xfe9e) == Bytes({4,14,7,1,0x9e,0xfe,0, 0,0,0}));
+  command(0xff42, {1,0,1,2,4,0,0xe0,1,0x30,0,0x1e,0});
+  command(0xff42, {1}, 0x12);
+  assert(command(0xffa3) == Bytes({4,14,8,1,0xa3,0xff,0, 0,0,0,0}));
+  command(0xfe3b, {1,0,0,0}, 1);  // statistics: none here
+  command(0xfc01, {1,2,3,4,5,6}, 1);
+  command(0xfe29, {1,2,1,2,9,0,0,0,0}, 1);  // WriteHiPrioConn there, not a scan
+  assert(!ready(server, 25));
+  command(0x0c01, {0,0,0,0,0,0,0,32});
+  command(0x2001, {2,0,0,0,0,0,0,0});
+  command(0xff3e, {1,2,1,2,9,0,0,0,0});
+  link = accept(server, nullptr, nullptr);  // the scan reaches the panel
+  assert(link >= 0);
+  command(0xff3e, {0,0,0,0,0,0,0,0,0});
+  ended(link);
+  // The same in one command, parameters and all.
+  Bytes scan{2,1,2,0,0,0,0,9,0,0,1,0,4,0};
+  scan.resize(46 - 4);
+  command(0xff1e, scan);
+  link = accept(server, nullptr, nullptr);
+  assert(link >= 0);
+  command(0xff1e, Bytes(30));
+  ended(link);
+  command(0xff1e, Bytes(13), 0x12);
+  apple_chip = false;
   close(rx);
   close(tx);
   close(server);

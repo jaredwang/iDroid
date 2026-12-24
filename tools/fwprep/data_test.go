@@ -1221,6 +1221,35 @@ func TestRecordingCodec(t *testing.T) {
 	}
 }
 
+func TestBluetoothScanFeature(t *testing.T) {
+	root := t.TempDir()
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	enabled := func() any {
+		data, err := os.ReadFile(filepath.Join(root, bluetoothFlags))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var flags map[string]map[string]any
+		if _, err := plist.Unmarshal(data, &flags); err != nil {
+			t.Fatal(err)
+		}
+		return flags["DynamicScanReconfig"]["Enabled"]
+	}
+	if enabled() != false {
+		t.Fatal("scans are still changed in place")
+	}
+	// An explicit choice stays.
+	if err := writePlist(filepath.Join(root, bluetoothFlags), map[string]any{"DynamicScanReconfig": map[string]any{"Enabled": true}}); err != nil {
+		t.Fatal(err)
+	}
+	seedBluetoothScan(root)
+	if enabled() != true {
+		t.Fatal("changed an explicit choice")
+	}
+}
+
 func TestRecordingCodecKeepsInvalidOverride(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, replayKitFlags)

@@ -9,6 +9,9 @@ namespace idroid::bluetooth {
 // Set once before launchd, only for a boot with the optional Bluetooth link.
 inline const char* socket_path = nullptr;
 inline std::atomic<bool> wireless_iap{false};
+// The firmware's bluetoothd is made for Apple's own chip (iPhone19,4), not Broadcom's: other
+// vendor commands. Set with socket_path.
+inline bool apple_chip = false;
 inline bool daemon(const char* path) { return !strcmp(path, "/usr/sbin/bluetoothd"); }
 bool supported(const char* machine, const char* build, const char* socket);
 
