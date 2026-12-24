@@ -231,7 +231,8 @@ final class CameraLink implements Closeable {
             if (source != null) {
                 CameraCharacteristics info = source.info;
                 Integer mount = info.get(CameraCharacteristics.SENSOR_ORIENTATION);
-                int degrees = mount == null ? 0 : (mount + 270) % 360;
+                int degrees = mount == null ? 0 : CameraSelection.guestRotation(mount, client.front,
+                        Device.current(activity) == Device.PHONE && PhoneDisplay.twoPanels(Kernel.home(activity)));
                 Integer rotation = scalerRotation(info, degrees);
                 int softwareRotation = rotation != null && rotation != CaptureRequest.SCALER_ROTATE_AND_CROP_NONE
                         ? 0 : degrees;

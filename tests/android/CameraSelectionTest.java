@@ -36,5 +36,15 @@ public final class CameraSelectionTest {
             throw new AssertionError("no rear ultra wide");
         if (!"back".equals(scan(Request.PREFER_WIDE, ordinary).selected()))
             throw new AssertionError("stale preference must fall back to ordinary rear camera");
+
+        // What Android asks for (mount) is what the app and then iOS turn a portrait frame by.
+        for (int mount = 0; mount < 360; mount += 90)
+            for (int lens = 0; lens < 4; lens++) {
+                boolean front = (lens & 1) != 0, twoPanels = (lens & 2) != 0;
+                int ios = front && twoPanels ? 270 : 90;
+                if ((CameraSelection.guestRotation(mount, front, twoPanels) + ios) % 360 != mount)
+                    throw new AssertionError("frame not upright: mount " + mount + " front " + front
+                            + " two panels " + twoPanels);
+            }
     }
 }

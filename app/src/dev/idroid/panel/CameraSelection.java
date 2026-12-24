@@ -11,6 +11,16 @@ final class CameraSelection<T> {
 
     CameraSelection(Request request) { this.request = request; }
 
+    /**
+     * The clockwise turn a frame needs before iOS gets it. Android's frame is upright after
+     * `mount` degrees (SENSOR_ORIENTATION). In portrait iOS turns a frame by 90 itself, but
+     * the front camera's of a two-panel iPhone by 270: CMCapture has that one mounted the
+     * other way up (FigCaptureFrontCameraRotationAngleForPortType: 0 on V68, else 180).
+     */
+    static int guestRotation(int mount, boolean frontFacing, boolean twoPanels) {
+        return (mount + (frontFacing && twoPanels ? 90 : 270)) % 360;
+    }
+
     boolean needs(boolean frontFacing, boolean hasWideZoom) {
         if (frontFacing) return front == null && (request == Request.FRONT || request == Request.INVENTORY);
         if (request == Request.FRONT) return false;

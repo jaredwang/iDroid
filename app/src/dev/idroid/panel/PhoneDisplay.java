@@ -99,9 +99,14 @@ final class PhoneDisplay {
         int[] panel = panel(home);
         if (panel[0] == 1170 && panel[1] == 2532 || panel[0] % 3 != 0 || panel[1] % 3 != 0)
             return new PhoneDisplay(requested, quality, saving, shortSide, longSide, navigation);
-        int[] inner = java.util.Arrays.equals(panel, DEFAULT_PANEL) ? DEFAULT_INNER : new int[]{0, 0};
+        int[] inner = twoPanels(home) ? DEFAULT_INNER : new int[]{0, 0};
         // Two panels: 3 a point, whatever the choice (only --phone-display asks for another).
         return new PhoneDisplay(panel, inner, inner[0] > 0 ? 3 : quality, saving);
+    }
+
+    /** Whether the phone root under `home` is one of two panels (iPhone19,4). */
+    static boolean twoPanels(java.io.File home) {
+        return java.util.Arrays.equals(panel(home), DEFAULT_PANEL);
     }
 
     /** The root's panel in pixels, from the identity the firmware's preparation wrote (kernel/identity.cpp). */
