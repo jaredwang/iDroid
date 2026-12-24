@@ -4,6 +4,7 @@ Date: Sun, 20 Dec 2026 11:52:58 +0800
 Subject: [PATCH] Bundle: track viewport-bounded and disjoint multi-rect dirty
  regions for rotated stores
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  guest/bundle/src/RgfxCommandObjects.mm | 104 ++++++++--

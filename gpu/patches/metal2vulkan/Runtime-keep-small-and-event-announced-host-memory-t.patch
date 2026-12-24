@@ -18,6 +18,7 @@ non-attachment, non-storage, non-event-announced textures at least
 Form::Copied (batched async GPU upload into an optimal tiled image with
 zero ring-0 wait), while large mutable host surfaces remain in place.
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/texture.rs | 70 ++++++++++++++++------

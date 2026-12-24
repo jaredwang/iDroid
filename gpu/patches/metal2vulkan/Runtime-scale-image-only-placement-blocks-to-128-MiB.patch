@@ -4,6 +4,7 @@ Date: Sun, 20 Dec 2026 09:49:15 +0800
 Subject: [PATCH] Runtime: scale image-only placement blocks to 128 MiB and 1
  GiB idle budget on large heaps
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/places.rs | 80 ++++++++++++++++-------

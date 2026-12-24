@@ -4,6 +4,7 @@ Date: Sun, 20 Dec 2026 09:49:15 +0800
 Subject: [PATCH] bundle: defer rotated surface stores across unrelated
  offscreen passes with lazy splice
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  guest/bundle/src/RgfxCommandObjects.mm  | 156 ++++++++++++++++++++++--

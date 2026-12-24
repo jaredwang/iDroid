@@ -28,6 +28,7 @@ copy-backs/unbound writes, runtime host writes, and OOM/failed
 submissions invalidate snapshots and fall back unconditionally to
 standard Shared copy semantics.
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/buffer.rs    |   9 +-

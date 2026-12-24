@@ -15,6 +15,7 @@ inner-screen backdrop blur chains) do not evict mip 0 and force
 redundant whole-texture shadow copies on devices without
 VK_EXT_attachment_feedback_loop_layout.
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/alias.rs      | 13 ++++++

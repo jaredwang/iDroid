@@ -12,6 +12,7 @@ runtime can safely inspect Shared uniform LOD values for disjoint
 prefix-mip attachment reads while keeping standalone Metal callers
 conservative by default.
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  .../reims-vgpu-vulkan/src/core/platform/command.rs  |  5 +++++

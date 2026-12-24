@@ -18,6 +18,7 @@ portrait backing):
 - Use a half-precision turn fragment shader (rgfx_turn_fragment_half)
   for linear 8-bit UNORM formats (BGRA8Unorm / RGBA8Unorm).
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  guest/bundle/src/RgfxCommandObjects.mm | 110 ++++++-

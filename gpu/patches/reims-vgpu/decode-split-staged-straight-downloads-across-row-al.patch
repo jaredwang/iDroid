@@ -12,6 +12,7 @@ from their dirty shapes into the kept staging pieces without allocating
 the deferred cache buffer or issuing an extra shape->buffer write-back
 blit.
 
+Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  .../src/graphics/decode/surface_cache.rs      | 100 ++++++++++++++----
