@@ -57,7 +57,7 @@ permissions:
 env:
   NDK_VERSION: 29.0.14206865
   XCODE_VERSION: "27.2"
-  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/iPhone19,4_27.2.1_24B91034_Restore.ipsw
 
 jobs:
   plan:
@@ -544,10 +544,10 @@ jobs:
           key: ${{ needs.guest-kept.outputs.key }}
       - name: Room for the firmware
         run: |
-          # The IPSW (11.4 GB) and the root made of it (22 GB) are there together.
+          # The IPSW (13.4 GB) and the root made of it are there together.
           df -h /
           mkdir -p "$IDROID_LOCAL_DIR"
-          [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
+          [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 50 ]
       - name: fwprep
         run: |
           chmod 755 build/android/ikernel build/guest/*
@@ -579,8 +579,11 @@ jobs:
           time IDROID_PREPARE=skip scripts/test-guest.sh --no-host
       - name: Wallpaper preview and ABI tests
         run: |
-          # This job pins the iPhone cache. A missing overlay must fail the test.
-          test -s "$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu"
+          # This job pins the iPhone cache. A missing overlay must fail the test, once the
+          # others have run.
+          overlay_rc=0
+          test -s "$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu" ||
+            { echo "FAILED  no idroid-cpu overlay beside the shared cache"; overlay_rc=1; }
           POSTER_SCRATCH="$RUNNER_TEMP/poster-scratch"
           mkdir -p "$POSTER_SCRATCH"
           "$IDROID_LOCAL_DIR/ikernel" --root "$IDROID_LOCAL_DIR/root" --scratch "$POSTER_SCRATCH" \
@@ -596,7 +599,8 @@ jobs:
             exit 1
           fi
           echo "ok      postersnapshot"
-          exit "$abi_rc"
+          [ "$abi_rc" -eq 0 ] || exit "$abi_rc"
+          exit "$overlay_rc"
       - name: Basic operations, base against head
         if: needs.plan.outputs.bench == 'true'
         run: |
