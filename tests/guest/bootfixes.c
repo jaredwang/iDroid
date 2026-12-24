@@ -9,7 +9,7 @@
 //  - setrlimit(RLIMIT_NOFILE, 512) does not break fileport_makeport;
 //  - mach_thread_self() grants a send uref balanced by mach_port_deallocate();
 //  - mach_port_set_context() / mach_port_get_context() round-trip;
-//  - IOKit Root entry publishes OSKernelCPUType and OSKernelCPUSubtype;
+//  - IOKit Root entry publishes OSKernelCPUType and OSKernelCPUSubtype, as hw.cpusubtype has it;
 //  - mprotect on an address unaligned to the 16 KiB guest page returns EINVAL.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -353,11 +353,14 @@ int main(int argc, char** argv) {
     io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
     CFTypeRef ct = root ? IORegistryEntryCreateCFProperty(root, CFSTR("OSKernelCPUType"), kCFAllocatorDefault, 0) : NULL;
     CFTypeRef cs = root ? IORegistryEntryCreateCFProperty(root, CFSTR("OSKernelCPUSubtype"), kCFAllocatorDefault, 0) : NULL;
-    int32_t ctype = 0, csub = 0;
+    int32_t ctype = 0, csub = 0, hw = 0;
+    size_t hw_len = sizeof hw;
     int ok = (ct && CFGetTypeID(ct) == CFNumberGetTypeID() && CFNumberGetValue(ct, kCFNumberSInt32Type, &ctype) &&
               cs && CFGetTypeID(cs) == CFNumberGetTypeID() && CFNumberGetValue(cs, kCFNumberSInt32Type, &csub) &&
-              ctype == 0x0100000C && csub == 2);
-    printf("iokit root cpu: type=%#x sub=%d -> %s\n", ctype, csub, ok ? "ok" : "FAIL");
+              ctype == 0x0100000C);
+    // The phone's own: 2 (arm64e) for the iPhone 14, 12 (arm64e_x1) for the iPhone Duo.
+    ok &= (csub == 2 || csub == 12) && sysctlbyname("hw.cpusubtype", &hw, &hw_len, NULL, 0) == 0 && hw == csub;
+    printf("iokit root cpu: type=%#x sub=%d hw=%d -> %s\n", ctype, csub, hw, ok ? "ok" : "FAIL");
     if (ct) CFRelease(ct);
     if (cs) CFRelease(cs);
     if (root) IOObjectRelease(root);

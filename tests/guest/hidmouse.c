@@ -52,6 +52,13 @@ static int panel(struct sockaddr_in* addr) {
   exit(1);
 }
 
+// The next message, which has to be tag's. A foldable's panel shape may come before it.
+static void receive(int fd, uint32_t header[4], const char* tag) {
+  do CHECK(recv(fd, header, 16, MSG_WAITALL) == 16);
+  while (!memcmp(header, "IDPS", 4));
+  CHECK(!memcmp(header, tag, 4));
+}
+
 static void report(int fd, unsigned slot, uint64_t ns, unsigned buttons, float dx, float dy, float sx, float sy) {
   struct {
     char time[4];
@@ -206,8 +213,8 @@ int main(int argc, char** argv) {
   const char sample[20] = "IDTS";
   CHECK(write(fd, sample, sizeof sample) == sizeof sample);
   uint32_t header[4];
-  CHECK(recv(fd, header, sizeof header, MSG_WAITALL) == sizeof header && !memcmp(header, "IDPW", 4));
-  CHECK(recv(fd, header, sizeof header, MSG_WAITALL) == sizeof header && !memcmp(header, "IDTS", 4));
+  receive(fd, header, "IDPW");
+  receive(fd, header, "IDTS");
   uint64_t ns = ((uint64_t)header[2] << 32 | header[1]) - 100000000;
   report(fd, 0, ns, 255, 1.25f, -2.5f, 0, 0);
   report(fd, 0, ns, 255, 0, 0, 0, 0);  // duplicate button action
@@ -240,7 +247,7 @@ int main(int argc, char** argv) {
   report(fd, 0, 0, 1, 2, -3, 0, 0);
   report(fd, 0, 0, 0, 0, 0, 1, -1);
   CHECK(write(fd, sample, sizeof sample) == sizeof sample);
-  CHECK(recv(fd, header, sizeof header, MSG_WAITALL) == sizeof header && !memcmp(header, "IDTS", 4));
+  receive(fd, header, "IDTS");
   a = open_mouse(&first);
   CHECK(a.queue != previous.queue);
   // Drain the termination only after the same physical mouse has reconnected.
@@ -262,7 +269,7 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 2000; ++i) report(fd, 0, 0, 1, 1, -2, 0, 0);
   report(fd, 0, 0, 0, 0, 0, 0, 0);
   CHECK(write(fd, sample, sizeof sample) == sizeof sample);
-  CHECK(recv(fd, header, sizeof header, MSG_WAITALL) == sizeof header && !memcmp(header, "IDTS", 4));
+  receive(fd, header, "IDTS");
   double distance = 0;
   while (distance < 2000) {
     for (int i = 0; i < 200 && !IODataQueueDataAvailable(a.queue); ++i) usleep(5000);

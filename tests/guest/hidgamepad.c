@@ -42,6 +42,7 @@ static struct Header receive(int fd, const char* tag) {
   for (int i = 0; i < 9; ++i) {
     CHECK(recv(fd, &h, sizeof h, MSG_WAITALL) == sizeof h);
     if (!memcmp(h.tag, tag, 4)) return h;
+    if (!memcmp(h.tag, "IDPS", 4)) continue;  // a foldable's panel shape
     // A device change may explicitly clear lights and motors.
     CHECK((!memcmp(h.tag, "IDGL", 4) || !memcmp(h.tag, "IDGV", 4)) && !h.a && !h.b);
   }

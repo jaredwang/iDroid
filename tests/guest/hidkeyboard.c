@@ -139,11 +139,13 @@ static void expect(struct Keyboard* k, unsigned page, unsigned usage, unsigned d
 }
 
 static void receive(int fd, uint32_t words[4]) {
-  for (size_t have = 0; have < 16;) {
-    ssize_t n = read(fd, (char*)words + have, 16 - have);
-    CHECK(n > 0);
-    have += n;
-  }
+  do {
+    for (size_t have = 0; have < 16;) {
+      ssize_t n = read(fd, (char*)words + have, 16 - have);
+      CHECK(n > 0);
+      have += n;
+    }
+  } while (!memcmp(words, "IDPS", 4));  // a foldable's panel shape, which comes before its power
 }
 
 static int panel(struct sockaddr_in* addr) {
