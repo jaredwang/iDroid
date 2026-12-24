@@ -590,10 +590,17 @@ jobs:
         if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
         timeout-minutes: 10
         run: |
-          # This job pins the iPhone cache. A missing overlay must fail the test, once the
-          # preview has run.
+          caches="$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
+          # What this tests is there for CPU rendering: the overlay (idroid-cpu) and snapshots
+          # kept as PNG. fwprep has neither for the iPhone Duo's cache, the arm64e_x1 one.
+          if [ -e "$caches/dyld_shared_cache_arm64e_x1" ]; then
+            echo "::notice title=Wallpaper preview skipped::fwprep has no CPU rendering patches for the iPhone Duo's shared cache (no idroid-cpu, snapshots are com.apple.atx)"
+            exit 0
+          fi
+          # Any other cache has them. A missing overlay must fail the test, once the preview
+          # has run.
           overlay_rc=0
-          test -s "$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu" ||
+          test -s "$caches/idroid-cpu" ||
             { echo "FAILED  no idroid-cpu overlay beside the shared cache"; overlay_rc=1; }
           POSTER_SCRATCH="$RUNNER_TEMP/poster-scratch"
           mkdir -p "$POSTER_SCRATCH"
