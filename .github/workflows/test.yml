@@ -571,35 +571,41 @@ jobs:
             < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
           rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
           df -h "$IDROID_LOCAL_DIR"
-      - name: Guest tests
+      - name: Prepare the guest
+        id: prepared
         run: |
           IDROID_PREPARE=only scripts/run.sh
           IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
+      # Each of the next three runs whatever became of the others: one's failure says nothing
+      # of the rest.
+      - name: Guest tests
+        run: |
           # Host tests already ran in the `local` job.
           time IDROID_PREPARE=skip scripts/test-guest.sh --no-host
-      - name: Wallpaper preview and ABI tests
+      - name: ABI tests
+        if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
+        run: |
+          time IDROID_PREPARE=skip scripts/test-abi.sh
+      - name: Wallpaper preview
+        if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
+        timeout-minutes: 10
         run: |
           # This job pins the iPhone cache. A missing overlay must fail the test, once the
-          # others have run.
+          # preview has run.
           overlay_rc=0
           test -s "$IDROID_LOCAL_DIR/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/idroid-cpu" ||
             { echo "FAILED  no idroid-cpu overlay beside the shared cache"; overlay_rc=1; }
           POSTER_SCRATCH="$RUNNER_TEMP/poster-scratch"
           mkdir -p "$POSTER_SCRATCH"
-          "$IDROID_LOCAL_DIR/ikernel" --root "$IDROID_LOCAL_DIR/root" --scratch "$POSTER_SCRATCH" \
-            --panel-port 0 /usr/local/bin/postersnapshot > "$RUNNER_TEMP/poster.log" 2>&1 &
-          poster_pid=$!
-          abi_rc=0
-          time IDROID_PREPARE=skip scripts/test-abi.sh || abi_rc=$?
           poster_rc=0
-          wait "$poster_pid" || poster_rc=$?
+          "$IDROID_LOCAL_DIR/ikernel" --root "$IDROID_LOCAL_DIR/root" --scratch "$POSTER_SCRATCH" \
+            --panel-port 0 /usr/local/bin/postersnapshot > "$RUNNER_TEMP/poster.log" 2>&1 || poster_rc=$?
           cat "$RUNNER_TEMP/poster.log"
           if [ "$poster_rc" -ne 0 ] || ! grep -q '^done$' "$RUNNER_TEMP/poster.log"; then
             echo "FAILED  postersnapshot (exit $poster_rc)"
             exit 1
           fi
           echo "ok      postersnapshot"
-          [ "$abi_rc" -eq 0 ] || exit "$abi_rc"
           exit "$overlay_rc"
       - name: Basic operations, base against head
         if: needs.plan.outputs.bench == 'true'
