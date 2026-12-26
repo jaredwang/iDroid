@@ -221,6 +221,17 @@ ShedLevels shed_levels(long total_kb);
 // The tier a guest process at path is shed in with pct% of host memory available (0 first,
 // then 1), or -1 when it is not shed at that level.
 int shed_tier(const char* path, long pct, const ShedLevels& levels);
+// The order processes are shed in within a batch, lowest first: widgets (0), posters and
+// wallpapers (1: the one on the screen is among them, and nothing says which it is), the
+// interactive extensions (2), then tier 1 (3).
+int shed_rank(const char* path, int tier);
+// Whether the host has memory to spare in bytes (2.5 GB available), whatever share of its total
+// that is: 16% of a 16 GB phone's, 34% of an 8 GB one's.
+bool memory_ample(long total_kb, long avail_kb);
+// The level the guest is told: the share available, no more than 20 while `budget` processes
+// are to be shed, and no less than 25 (where iOS sees no pressure, bsd_sysctl.cpp) while memory
+// is ample and none are.
+int guest_memory_level(long total_kb, long avail_kb, int budget);
 // Maximum processes to shed this tick given host memory and the live count of
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,

@@ -580,15 +580,55 @@ int main() {
   check_budget(16000000, 959999, 0, 0, 0, 16);
   check_budget(7594836, 1139225, 0, 0, 0, 8);  // 15% on an 8 GB host is below the 1.2 GB floor
   check_budget(15447572, 2317135, 0, 0, 0, 0);
-  check_budget(16000000, 3520000, 16000000, 12000001, 17, 0);  // one KiB below 25% swap used
-  check_budget(16000000, 3520000, 16000000, 12000000, 17, 1);
-  check_budget(15447572, 3423420, 16777212, 4600000, 16, 0);
-  check_budget(16000000, 3520000, 16000000, 12000000, 20, 4);
-  check_budget(16000000, 3520000, 16000000, 12000000, 33, 8);
-  check_budget(16000000, 3520000, 0, 0, 32, 0);
-  check_budget(16000000, 3520000, 0, 0, 33, 1);
-  check_budget(16000000, 3520000, 0, 0, 48, 8);
+  check_budget(16000000, 2500000, 16000000, 12000001, 17, 0);  // one KiB below 25% swap used
+  check_budget(16000000, 2500000, 16000000, 12000000, 17, 1);
+  check_budget(15447572, 2500000, 16777212, 4600000, 16, 0);
+  check_budget(16000000, 2500000, 16000000, 12000000, 20, 4);
+  check_budget(16000000, 2500000, 16000000, 12000000, 33, 8);
+  check_budget(16000000, 2500000, 0, 0, 32, 0);
+  check_budget(16000000, 2500000, 0, 0, 33, 1);
+  check_budget(16000000, 2500000, 0, 0, 48, 8);
+  // 2.5 GB available is ample on a large host, however little of it that is and however much
+  // swap Android's other apps fill: only a runaway number of extensions is held back.
+  check_budget(15729400, 2621439, 16777212, 9301896, 33, 8);
+  check_budget(15729400, 2621440, 16777212, 9301896, 33, 0);
+  check_budget(15729400, 3380312, 16777212, 9301896, 32, 0);  // a Xiaomi 18 Fold after boot
+  check_budget(15729400, 3380312, 16777212, 9301896, 48, 0);
+  check_budget(15729400, 3380312, 16777212, 9301896, 49, 1);
+  check_budget(15729400, 3380312, 16777212, 9301896, 80, 8);
+  check_budget(7594836, 2500000, 8000000, 4000000, 20, 4);  // 32% of an 8 GB phone is not
   check_budget(16000000, 5600000, 16000000, 8000000, 48, 0);  // 35% available
+  // What the guest is told: no pressure (25) while memory is ample and nothing is to go.
+  {
+    struct { long total, available; int budget, want; } told[] = {
+        {15729400, 3380312, 0, 25}, {15729400, 3380312, 1, 20}, {15729400, 2621439, 0, 16},
+        {15729400, 2621439, 8, 16}, {15729400, 9000000, 0, 57}, {15729400, 900000, 16, 5},
+        {7594836, 1900000, 0, 25},  {7594836, 1700000, 0, 22},  {7594836, 1700000, 2, 20},
+    };
+    for (const auto& c : told) {
+      const int got = proc::guest_memory_level(c.total, c.available, c.budget);
+      if (got != c.want) {
+        printf("guest_memory_level(%ld, %ld, %d): FAILED (got %d, expected %d)\n", c.total, c.available,
+               c.budget, got, c.want);
+        failures++;
+      }
+    }
+    // Widgets go before the posters, one of which is the wallpaper on the screen.
+    struct { const char* path; int tier, want; } order[] = {
+        {"/X/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget", 0, 0},
+        {"/X/PosterApp.app/PlugIns/ShowWidget.appex/ShowWidget", 0, 0},
+        {"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension", 0, 1},
+        {"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider", 0, 2},
+        {"/X/iDroid.app/PlugIns/Share.appex/Share", 0, 2},
+        {"/usr/libexec/duetexpertd", 1, 3},
+    };
+    for (const auto& c : order) {
+      if (const int got = proc::shed_rank(c.path, c.tier); got != c.want) {
+        printf("shed_rank(%s): FAILED (got %d, expected %d)\n", c.path, got, c.want);
+        failures++;
+      }
+    }
+  }
   // Levels by host memory: unchanged where it is ample, floored in bytes on an 8 GB phone.
   {
     const proc::ShedLevels big = proc::shed_levels(15447572);  // a 16 GB phone

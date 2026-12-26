@@ -1842,6 +1842,26 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
   return -1;
 }
 
+int shed_rank(const char* path, int tier) {
+  if (tier != 0) return 3;
+  if (!is_early_shed_appex(path)) return 2;
+  const std::string_view gp(path);
+  const std::string_view bundle = gp.substr(0, gp.find(".appex/"));
+  const std::string_view name = bundle.substr(bundle.rfind('/') + 1);
+  return name.find("Poster") != std::string_view::npos || name.find("Wallpaper") != std::string_view::npos;
+}
+
+bool memory_ample(long total_kb, long avail_kb) {
+  constexpr long kAmpleKb = 2560L * 1024;
+  return total_kb > 0 && avail_kb >= kAmpleKb && avail_kb * 100 / total_kb >= shed_levels(total_kb).ondemand_pct;
+}
+
+int guest_memory_level(long total_kb, long avail_kb, int budget) {
+  const int pct = MemoryPressure{80, false}.sample(total_kb, avail_kb).level;
+  if (budget) return std::min(pct, 20);
+  return memory_ample(total_kb, avail_kb) ? std::max(pct, 25) : pct;
+}
+
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex) {
   if (total_kb <= 0) return 0;
@@ -1850,6 +1870,11 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   if (pct < levels.severe_pct) return 16;
   if (pct < levels.ondemand_pct) return 8;
   if (pct >= 35 || early_appex <= 16) return 0;
+  // Gigabytes still available: the share is low only because the host is large and Android
+  // fills its zram whatever the guest does. Measured on a 16 GB phone with 3.2-3.6 GB (20-22%)
+  // available and 7 GB of other apps' swap: the limit of 16 shed 16 widgets and posters right
+  // after every boot, the wallpaper's among them. Only a runaway number is held back.
+  if (memory_ample(total_kb, avail_kb)) return std::clamp(early_appex - 48, 0, 8);
 
   // Above the low-memory threshold, shed only the excess. With 17 live
   // extensions and high swap use, one brings the count back to 16. A full
@@ -1931,7 +1956,8 @@ void shed_under_pressure() {
   // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
   // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
   // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
+  // strictly gated on severe (pct < 6). A large host with gigabytes still available holds back
+  // only a runaway number (memory_ample). With less host memory shed_levels() sheds the
   // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
   ShedLevels levels = shed_levels(total_kb);
   // A Mac shows its interactive extensions in place: System Settings' panes (the open one's
@@ -1947,13 +1973,13 @@ void shed_under_pressure() {
     }
   }
   const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
+  g->pressure.store({static_cast<int16_t>(guest_memory_level(total_kb, avail_kb, budget)), false});
   if (!budget) return;
 
   struct Victim {
     int32_t pid;
     int32_t host;
-    int tier;
+    int rank;
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
@@ -1966,20 +1992,20 @@ void shed_under_pressure() {
       if (tier < 0) continue;
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
-      victims[n].tier = tier;
+      victims[n].rank = shed_rank(p.path, tier);
       snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
       ++n;
     }
   }
-  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
+  // A batch a tick, lowest rank first. Shed processes come back (chronod respawns a shed
   // widget extension, PosterBoard the poster on screen): ShedHistory says how soon the same
   // path may go again. Recorded only after a successful kill.
   static ShedHistory history;
   const bool severe = pct < levels.severe_pct;
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
+  for (int rank = 0; rank <= 3 && killed < budget; ++rank) {
     for (int i = 0; i < n && killed < budget; ++i) {
-      if (victims[i].tier != tier) continue;
+      if (victims[i].rank != rank) continue;
       if (!history.may_shed(victims[i].path, now, severe)) continue;
       if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
       ++killed;
