@@ -28,16 +28,20 @@ mismatches).
 Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/memory.rs  |  61 ++--
- crates/metal2vulkan-runtime/src/reaper.rs  |  23 +-
- crates/metal2vulkan-runtime/src/texture.rs | 315 ++++++++++++++++++++-
- 3 files changed, 357 insertions(+), 42 deletions(-)
+ crates/metal2vulkan-runtime/src/memory.rs     |  65 ++--
+ crates/metal2vulkan-runtime/src/reaper.rs     |  25 +-
+ .../src/tests/driver_bugs.rs                  |   4 +-
+ .../metal2vulkan-runtime/src/tests/import.rs  |   3 +-
+ .../src/tests/sampled_view.rs                 |   1 +
+ .../src/tests/two_plane_targets.rs            |  26 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 338 ++++++++++++++++--
+ 7 files changed, 397 insertions(+), 65 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 7d759863265a4ba6743ccec091628f70bd4478c6..bc5b386c50b1f0bbc4c30000c5d21b3644a22eac 100644
+index c472fae4a04dfebfb95ff83e0284c44b1206930e..716b189f89411fe107f687d3e334b4de038aced2 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1256,9 +1256,14 @@ pub(crate) enum Loose {
+@@ -1436,9 +1436,14 @@ pub(crate) enum Loose {
          memory: vk::DeviceMemory,
          bytes: u64,
      },
@@ -55,7 +59,7 @@ index 7d759863265a4ba6743ccec091628f70bd4478c6..bc5b386c50b1f0bbc4c30000c5d21b36
      /// An idle preprocess region of `bytes`, its buffer and memory (`crate::indirect::Region`).
      Preprocess {
          buffer: vk::Buffer,
-@@ -4682,11 +4687,15 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
+@@ -5542,11 +5547,15 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
              counters.fall(Gauge::Blocks);
              counters.surface_import_freed(bytes);
          }
@@ -72,21 +76,23 @@ index 7d759863265a4ba6743ccec091628f70bd4478c6..bc5b386c50b1f0bbc4c30000c5d21b36
          }
          Loose::Preprocess {
              buffer,
-@@ -4788,24 +4797,32 @@ pub(crate) fn free_all(core: &mut Core) {
+@@ -5679,26 +5688,34 @@ pub(crate) fn free_all(core: &mut Core) {
          core.counters.fall(Gauge::ReleasesWaiting);
          crate::reaper::free(core, object);
      }
--    let (owned, loose): (Vec<(Memory, Option<Release>)>, Vec<Loose>) = {
+-    let (owned, loose): (Vec<Given>, Vec<Loose>) = {
 -        let state = (core.pool.state.get_mut()).unwrap_or_else(PoisonError::into_inner);
 -        (
 -            state.owned.drain(..).map(|(own, _)| own).collect(),
 -            state.loose.drain(..).collect(),
 -        )
 -    };
--    for (memory, release) in owned {
--        free_own(core, &memory, release);
+-    for given in owned {
+-        core.settle.now(core, given.made, None);
+-        let len = given.memory.len;
+-        free_own(core, given);
 -        core.counters.fall(Gauge::ReleasesWaiting);
--        core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
+-        core.counters.fall_by(Gauge::UnfreedBytes, len);
 -    }
 -    for loose in loose {
 -        let bytes = loose.bytes();
@@ -98,7 +104,7 @@ index 7d759863265a4ba6743ccec091628f70bd4478c6..bc5b386c50b1f0bbc4c30000c5d21b36
 +    // `_hold` reference to the backing host block, which pushes that block into `state.owned` for
 +    // the next pass so `vkFreeMemory` of the re-import strictly precedes the host deallocator.
 +    loop {
-+        let (loose, owned): (Vec<Loose>, Vec<(Memory, Option<Release>)>) = {
++        let (loose, owned): (Vec<Loose>, Vec<Given>) = {
 +            let state = (core.pool.state.get_mut()).unwrap_or_else(PoisonError::into_inner);
 +            (
 +                state.loose.drain(..).collect(),
@@ -115,20 +121,22 @@ index 7d759863265a4ba6743ccec091628f70bd4478c6..bc5b386c50b1f0bbc4c30000c5d21b36
 +            core.counters.fall(Gauge::ReleasesWaiting);
 +            core.counters.fall_by(Gauge::UnfreedBytes, bytes);
 +        }
-+        for (memory, release) in owned {
-+            free_own(core, &memory, release);
++        for given in owned {
++            core.settle.now(core, given.made, None);
++            let len = given.memory.len;
++            free_own(core, given);
 +            core.counters.fall(Gauge::ReleasesWaiting);
-+            core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
++            core.counters.fall_by(Gauge::UnfreedBytes, len);
 +        }
      }
      {
          let state = (core.pool.state.get_mut()).unwrap_or_else(PoisonError::into_inner);
 diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
-index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f2a32fbfc 100644
+index 68fcd12217037bf95378dda88a2b6dc31a9c7c17..05482fdd89669f7912555357b7912697ee25a826 100644
 --- a/crates/metal2vulkan-runtime/src/reaper.rs
 +++ b/crates/metal2vulkan-runtime/src/reaper.rs
-@@ -86,6 +86,9 @@ pub(crate) enum Free {
-         views: [Option<vk::ImageView>; 3],
+@@ -87,6 +87,9 @@ pub(crate) enum Free {
+         views: [Option<vk::ImageView>; 2],
          image: vk::Image,
          backing: Backing,
 +        /// Keeps the backing host-memory block alive until a `Backing::OverImport` re-import has
@@ -137,7 +145,7 @@ index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f
      },
      /// A dropped texture view's image views; the textures gauge falls with them.
      Views([Option<vk::ImageView>; 3]),
-@@ -236,7 +239,11 @@ impl Reaper {
+@@ -249,7 +252,11 @@ impl Reaper {
  /// # Safety
  ///
  /// The image bound to it is destroyed.
@@ -150,19 +158,21 @@ index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f
      match backing {
          Backing::Own(memory, bytes, spilled) => {
              let loose = Loose::Texture {
-@@ -256,7 +263,10 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
+@@ -269,7 +276,12 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
          }
          Backing::OverImport(memory) => {
              // SAFETY: as above.
 -            unsafe { core.pool.give_back_loose(Loose::OverImport { memory }) };
 +            unsafe {
-+                core.pool
-+                    .give_back_loose(Loose::OverImport { memory, _hold: hold })
++                core.pool.give_back_loose(Loose::OverImport {
++                    memory,
++                    _hold: hold,
++                })
 +            };
          }
          Backing::Placed(place) => core.places.release(core, place),
          Backing::InBlock | Backing::Drawable => {}
-@@ -292,6 +302,7 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -305,6 +317,7 @@ pub(crate) fn free(core: &Core, object: Free) {
              views,
              image,
              backing,
@@ -170,7 +180,7 @@ index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f
          } => {
              // SAFETY: no pending work uses them: every command buffer and upload that used the
              // texture held it until it retired, and its elements of set 1 are null.
-@@ -304,7 +315,7 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -317,7 +330,7 @@ pub(crate) fn free(core: &Core, object: Free) {
                      device.destroy_image(image, None);
                  }
                  // SAFETY: the image bound to it is destroyed.
@@ -179,7 +189,7 @@ index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f
              }
              core.counters.fall(Gauge::Textures);
          }
-@@ -340,7 +351,7 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -353,7 +366,7 @@ pub(crate) fn free(core: &Core, object: Free) {
              // goes before the image its texture holds).
              unsafe {
                  device.destroy_image(image, None);
@@ -188,7 +198,7 @@ index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f
              }
              core.counters.fall(Gauge::Shadows);
              core.counters.fall_by(Gauge::ShadowBytes, bytes);
-@@ -382,7 +393,7 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -400,7 +413,7 @@ pub(crate) fn free(core: &Core, object: Free) {
                      device.destroy_image_view(view, None);
                  }
                  device.destroy_image(image, None);
@@ -197,7 +207,7 @@ index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f
              }
              core.counters.fall(Gauge::ResolveImages);
              core.counters.fall_by(Gauge::ResolveImageBytes, bytes);
-@@ -398,7 +409,7 @@ pub(crate) fn free(core: &Core, object: Free) {
+@@ -416,7 +429,7 @@ pub(crate) fn free(core: &Core, object: Free) {
              unsafe {
                  device.destroy_image_view(view, None);
                  device.destroy_image(image, None);
@@ -206,8 +216,100 @@ index 8e3547fa7701f942271d1ca99411120f2ae7e989..5797ded61020f40e16ea858395eba52f
              }
              core.counters.fall(Gauge::PlaneStandIns);
              core.counters.fall_by(Gauge::PlaneStandInBytes, bytes);
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 3f8c1f4608a85c5c76f6bdf84eede03b9bab0139..d909ba1cc31193ec068e7afc6c2510b5ae6c7057 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -465,8 +465,8 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+             driver.driver_id,
+             vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY
+         );
+-        let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
+-            && version == 0x0c40_1000;
++        let mali_r49p1 =
++            driver.driver_id == vk::DriverId::ARM_PROPRIETARY && version == 0x0c40_1000;
+         let mali_r49p1_verified = mali_r49p1 && MALI_R49P1_03BET0_VERIFIED.contains(&info);
+         let mali_r56p0 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
+             && version == 0x0e00_0000
+diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
+index 78db686575e64c7e2a05be6cb4efc1f9dc48053f..f0ee6a051e9ce87ebd387a43394e35e3de20599b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/import.rs
++++ b/crates/metal2vulkan-runtime/src/tests/import.rs
+@@ -403,7 +403,8 @@ fn non_coherent_host_import_widens_across_identical_slc_siblings_only() {
+     let listed = 0x0000_4100u32; // types 8 (coherent) and 14 (cached)
+ 
+     // Gated off: no widening, import refused.
+-    let kept = widen_non_coherent_offered(offered, listed, coherent, host_visible, false, &siblings);
++    let kept =
++        widen_non_coherent_offered(offered, listed, coherent, host_visible, false, &siblings);
+     assert_eq!(kept, offered);
+     assert_eq!(
+         host_type_for(kept, listed, coherent, host_visible, host_cached, false),
+diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+index 9b64d9896bc9340431fc51badedb638d3590708b..179ab50b1129fd772c006ca8ca8d604291d10fec 100644
+--- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
++++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+@@ -143,6 +143,7 @@ fn a_linear_render_target_stays_in_place_without_the_sampled_usage_where_it_woul
+         reach: None,
+         restore_limit: None,
+         explicit: super::Explicit::None,
++        host: None,
+     };
+     for (looped, inputs) in [(false, false), (true, false), (false, true)] {
+         for fits in [true, false] {
+diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+index 8b3dd484c7e51f2c298bf455a59fa80a762e2072..865a52017fc1ca52fb8ab0ec59fc3035d6df4275 100644
+--- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+@@ -1491,7 +1491,10 @@ mod on_device {
+                     println!("SKIPPED: {name}: no coherent shader_tile_image colour reads");
+                     return;
+                 }
+-                assert!(!core.render_pass_inputs, "{name}: tile-only uses dynamic rendering");
++                assert!(
++                    !core.render_pass_inputs,
++                    "{name}: tile-only uses dynamic rendering"
++                );
+                 let _textures = (device.grant_indices(IndexClass::Texture, 1, 6))
+                     .unwrap_or_else(|e| panic!("{name}: {e}"));
+                 let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 2))
+@@ -1503,15 +1506,12 @@ mod on_device {
+                     target.uses().contains(TextureUsage::SHADER_READ),
+                     "{name}: copied render-target-only XR10 surface must stay readable"
+                 );
+-                let view = (target.new_texture_view(
+-                    TWO,
+-                    TextureType::Type2D,
+-                    0..1,
+-                    0..1,
+-                    Some(3),
+-                ))
+-                .unwrap_or_else(|e| panic!("{name}: own-format view: {e}"));
+-                assert!(view.two_plane(), "{name}: own-format view keeps second plane");
++                let view = (target.new_texture_view(TWO, TextureType::Type2D, 0..1, 0..1, Some(3)))
++                    .unwrap_or_else(|e| panic!("{name}: own-format view: {e}"));
++                assert!(
++                    view.two_plane(),
++                    "{name}: own-format view keeps second plane"
++                );
+                 let want: Vec<u8> = (0..SIDE)
+                     .flat_map(|y| (0..SIDE).map(move |x| surface_texel(x, y).1))
+                     .collect();
+@@ -1522,7 +1522,11 @@ mod on_device {
+                 let (_asked, asked, ..) = surface_texture(name, &device, TARGET, (1, true));
+                 let expected = readers.read(name, &device, &asked);
+                 let bits = |read: [[f32; 4]; 4]| read.map(|texel| texel.map(f32::to_bits));
+-                assert_eq!(bits(got), bits(expected), "{name}: {got:?} for {expected:?}");
++                assert_eq!(
++                    bits(got),
++                    bits(expected),
++                    "{name}: {got:?} for {expected:?}"
++                );
+             },
+         );
+     }
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572192c0ad3 100644
+index 022a1cfc68d57162ab75d0625129bd6e00496e32..8b34bb6a90e392b0b0d580d49f68da136217c1f5 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -55,7 +55,7 @@ use crate::error::{
@@ -216,10 +318,10 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
  use crate::host_bytes::HostBytes;
 -use crate::memory::{self, Block, BlockId, MemoryClass, Own};
 +use crate::memory::{self, Block, BlockId, Mapping, MemoryClass, Own};
- use crate::over::Span;
+ use crate::over::{Reached, Span};
  use crate::places::Place;
  use crate::reaper::{Free, Job};
-@@ -1789,6 +1789,12 @@ impl Drop for Image {
+@@ -2004,6 +2004,12 @@ impl Drop for Image {
          let released = (self.released.get_mut())
              .unwrap_or_else(std::sync::PoisonError::into_inner)
              .take();
@@ -232,15 +334,15 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
          let free = match self.shadow {
              true => Free::Shadow {
                  image: self.image,
-@@ -1799,6 +1805,7 @@ impl Drop for Image {
-                 views: [self.sampled, self.storage, self.raw_sampled],
+@@ -2014,6 +2020,7 @@ impl Drop for Image {
+                 views: [self.sampled, self.storage],
                  image: self.image,
                  backing: self.backing,
 +                hold,
              },
          };
          self.core.pool.release_marked(&self.core, free, released);
-@@ -1824,9 +1831,11 @@ pub(crate) enum Backing {
+@@ -2043,9 +2050,11 @@ pub(crate) enum Backing {
      /// (`Device::import_d3d11_surface`, on Windows), of its bytes, counted in the surface imports
      /// gauges.
      Import(vk::DeviceMemory, u64),
@@ -255,7 +357,33 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
      OverImport(vk::DeviceMemory),
  }
  
-@@ -6150,12 +6159,23 @@ unsafe fn in_place_fit(
+@@ -4646,6 +4655,9 @@ struct Ground {
+     memory_types: u32,
+     /// The fd the block holds of its dma-buf ([`dma_buf_fd`]).
+     dma_buf: Option<i32>,
++    /// Where the host has the block's first byte, for a re-import of its pages
++    /// ([`explicit_host_import`]): `None` for a planned buffer.
++    host: Option<std::ptr::NonNull<u8>>,
+ }
+ 
+ impl Ground {
+@@ -4673,6 +4685,7 @@ impl Ground {
+             bytes: memory.bytes(),
+             memory_types: 1 << memory_type,
+             dma_buf: dma_buf_fd(block),
++            host: memory.mapping.map(Mapping::get),
+         }
+     }
+ 
+@@ -4697,6 +4710,7 @@ impl Ground {
+             bytes: len,
+             memory_types,
+             dma_buf: None,
++            host: None,
+         })
+     }
+ }
+@@ -6593,12 +6607,23 @@ unsafe fn in_place_fit(
              unsafe { device.get_image_memory_requirements2(&of, &mut needs) };
              let requirements = needs.memory_requirements;
              let own = dedicated.requires_dedicated_allocation != vk::FALSE;
@@ -283,7 +411,7 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
              };
          }
          Explicit::None => {}
-@@ -6229,6 +6249,170 @@ fn unfit_explicit_in_block(
+@@ -6674,6 +6699,175 @@ fn unfit_explicit_in_block(
      }
  }
  
@@ -332,7 +460,11 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
 +    if import_end > block_len {
 +        return None;
 +    }
-+    Some((import_start, import_end - import_start, offset - import_start))
++    Some((
++        import_start,
++        import_end - import_start,
++        offset - import_start,
++    ))
 +}
 +
 +/// Binding plan for an explicit `DRM_FORMAT_MOD_LINEAR` image over a host-memory import:
@@ -355,7 +487,7 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
 +    }
 +    let Bind::InPlace {
 +        base,
-+        memory_type,
++        memory_types,
 +        block_len,
 +        at,
 +        restore_limit,
@@ -374,7 +506,8 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
 +        return Err(OverCause::ImageMemory);
 +    }
 +    let Some(sibling) = host_image_sibling_type(
-+        memory_type,
++        // A made buffer's, the one bit of its allocation's type.
++        memory_types.trailing_zeros(),
 +        requirements.memory_type_bits,
 +        core.imports.coherent,
 +        core.imports.host_visible,
@@ -454,25 +587,25 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
  /// The one plane of the explicit `DRM_FORMAT_MOD_LINEAR` image of `bind`, where it is one
  /// ([`Bind::InPlace`] with [`Explicit::DmaBuf`] or [`Explicit::InBlock`]): at `base + at` for a
  /// dedicated dma-buf re-import bound at 0, or at `0` for an in-block image bound at `base + at`,
-@@ -6745,6 +6929,9 @@ fn over_bind(
-         Some(Laid::HostMemory { explicit: true, .. }) => (Explicit::InBlock, None),
-         _ => (Explicit::None, None),
+@@ -7175,6 +7369,9 @@ fn over_bind(
+         Laid::HostMemory { explicit: true } => Explicit::InBlock,
+         _ => dma_buf.map_or(Explicit::None, Explicit::DmaBuf),
      };
-+    let host = matches!(laid, Some(Laid::HostMemory { .. }))
-+        .then(|| memory.mapping.map(Mapping::get))
-+        .flatten();
++    let host = ground
++        .host
++        .filter(|_| matches!(laid, Laid::HostMemory { .. }));
      OverBind {
          bind: Bind::InPlace {
-             memory: memory.device_memory(),
-@@ -6758,6 +6945,7 @@ fn over_bind(
+             memory: ground.memory,
+@@ -7188,6 +7385,7 @@ fn over_bind(
                  .then_some(reach),
              restore_limit,
              explicit,
 +            host,
          },
-         acquired,
-         span,
-@@ -6847,6 +7035,7 @@ enum Bind {
+         acquired: (laid.handle()).map(|_| (ground.buffer, ground.base + at)),
+         span: dma_buf.map(|_| reach),
+@@ -7279,6 +7477,7 @@ enum Bind {
          reach: Option<u64>,
          restore_limit: Option<u64>,
          explicit: Explicit,
@@ -480,7 +613,7 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
      },
      /// `offset` in `heap`, whose block of `block_len` bytes and of the memory class `class` lies
      /// at `base` in the allocation `memory`.
-@@ -7110,17 +7299,31 @@ impl Made {
+@@ -7544,17 +7743,31 @@ impl Made {
              memory,
              base,
              at,
@@ -518,7 +651,27 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
          } else if let Bind::InPlace {
              memory, base, at, ..
          } = bind
-@@ -12536,6 +12739,7 @@ mod explicit_in_block_tests {
+@@ -12305,13 +12518,12 @@ impl Buffer {
+             swizzle: TextureSwizzleChannels::DEFAULT,
+             ..*d
+         };
+-        let alpha_unplaced = if device.core().separate_input_stores
+-            && uses.contains(TextureUsage::RENDER_TARGET)
+-        {
+-            Unplaced::Optimal
+-        } else {
+-            Unplaced::Copy
+-        };
++        let alpha_unplaced =
++            if device.core().separate_input_stores && uses.contains(TextureUsage::RENDER_TARGET) {
++                Unplaced::Optimal
++            } else {
++                Unplaced::Copy
++            };
+         let alpha = self.texture_over(&alpha, Reach::Views, planes[1], alpha_unplaced, None)?;
+         let image = alpha.inner.imaged();
+         // Its element of set 2 where shaders are made to read the texture, or where they are not
+@@ -13392,6 +13604,7 @@ mod explicit_in_block_tests {
              reach,
              restore_limit,
              explicit: Explicit::InBlock,
@@ -526,7 +679,7 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
          }
      }
  
-@@ -12556,6 +12760,7 @@ mod explicit_in_block_tests {
+@@ -13412,6 +13625,7 @@ mod explicit_in_block_tests {
              reach: None,
              restore_limit: None,
              explicit: Explicit::DmaBuf(3),
@@ -534,7 +687,7 @@ index d5fabf69181daf9b1290bfe0d28d909e56bf49fd..67395f90e371f9c4e00f7401551ad572
          };
          let [plane] = explicit_planes(dma_buf).expect("dma-buf explicit plane");
          assert_eq!(
-@@ -12653,4 +12858,86 @@ mod explicit_in_block_tests {
+@@ -13509,4 +13723,86 @@ mod explicit_in_block_tests {
              vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
          ));
      }

@@ -6,13 +6,26 @@
 
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 
 #include <new>
 
+static bool g_grant_memstat_entitlement = false;
+
 namespace idroid {
 bool guest_signal_is_caught(int) { return false; }
+}  // namespace idroid
+
+namespace idroid::trap {
+bool entitlement(const char*, const char* key, char*, size_t) {
+  return g_grant_memstat_entitlement && key && !strcmp(key, "com.apple.private.memorystatus");
 }
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}  // namespace idroid::trap
 
 namespace p = idroid::proc;
 static int calls;
@@ -100,6 +113,294 @@ int main() {
     return 1;
   }
   puts("ok reserved and published child signals");
+
+  // proc_info(PROC_INFO_CALL_DIRTYCONTROL): who may say what of whom. The state itself is
+  // locktest's.
+  {
+    using D = p::DirtyState;
+    namespace d = idroid::darwin;
+    const uint32_t kDaemon = D::kTracked | D::kIdleExit | D::kDefer;
+    bool ok = true;
+    auto expect = [&](const char* what, idroid::trap::Sys got, int err, uint64_t value = 0) {
+      if (got.err == err && got.v0 == value) return;
+      fprintf(stderr, "dirty_control %s: error %d value %llu, expected %d and %llu\n", what, got.err,
+              static_cast<unsigned long long>(got.v0), err, static_cast<unsigned long long>(value));
+      ok = false;
+    };
+    const auto cred_before = p::self().cred;
+    const auto child_before = child.cred;
+    p::self().cred = {};
+    p::self().cred.euid = p::self().cred.ruid = p::self().cred.svuid = 501;
+    child.cred = {};  // root's: this process may not signal it
+    child.ppid = 1;
+    auto& other = table.procs[3];
+    other.used = true;
+    other.pid = 3;
+    other.ppid = 2;
+    other.cred = p::self().cred;
+    expect("no such process", p::dirty_control(99999, D::kGet, 0), d::ESRCH_);
+    expect("track a child", p::dirty_control(2, D::kTrack, kDaemon), 0);
+    expect("track another's child", p::dirty_control(3, D::kTrack, kDaemon), d::EPERM_);
+    expect("set root's", p::dirty_control(2, D::kSet, 1), d::EPERM_);
+    expect("clear root's", p::dirty_control(2, D::kClear, D::kDefer), d::EPERM_);
+    expect("get root's", p::dirty_control(2, D::kGet, 0), 0, D::kTracked | D::kIdleExit);
+    expect("set an untracked one", p::dirty_control(3, D::kSet, 1), d::EINVAL_);
+    expect("track itself", p::dirty_control(1, D::kTrack, D::kTracked), 0);
+    expect("set itself", p::dirty_control(1, D::kSet, 1), 0);
+    expect("get itself", p::dirty_control(1, D::kGet, 0), 0, D::kTracked | D::kIsDirty);
+    child.cred = p::self().cred;
+    expect("set its own user's", p::dirty_control(2, D::kSet, 1), 0);
+    expect("get, set by another", p::dirty_control(2, D::kGet, 0), 0, D::kTracked | D::kIdleExit);
+    expect("unknown flavor", p::dirty_control(2, 9, 0), 0);
+    ok &= child.dirty.by_other && !child.dirty.by_self && p::self().dirty.by_self;
+    child.exited = true;
+    expect("get after its exit", p::dirty_control(2, D::kGet, 0), 0, D::kTracked | D::kIdleExit);
+    expect("set after its exit", p::dirty_control(2, D::kSet, 0), d::ESRCH_);
+    child.exited = false;
+    p::self().cred.euid = 0;
+    expect("root tracks any", p::dirty_control(3, D::kTrack, kDaemon), 0);
+    child.cred = child_before;
+    p::self().cred = cred_before;
+    other.used = false;
+    if (!ok || table.lock.s_.load()) {
+      fprintf(stderr, "dirty_control wrong or lock held\n");
+      return 1;
+    }
+    puts("ok dirty tracking permissions and errors");
+  }
+
+  // Jetsam picks its victims in one look at the table and kills them after it. A daemon that
+  // takes a request in between is left alone.
+  {
+    using D = p::DirtyState;
+    constexpr int64_t kNow = 100000000000LL;  // long after the daemon below went clean
+    const p::ShedLevels levels = p::shed_levels(7594836);  // 8 GB: severe 9%, critical 4%
+    const auto dirty_before = child.dirty;
+    const pid_t host = child.host_pid;
+    snprintf(child.path, sizeof child.path, "/usr/libexec/adid");
+    child.dirty = {};
+    child.memstat = {};
+    child.dirty.track(D::kTracked | D::kIdleExit, 0);
+    calls = 0;
+    bool ok = p::shed_tier(child.path, 5, levels, child.dirty.busy(kNow)) == 1;  // picked as idle
+    child.dirty.set(true, true, kNow);
+    ok &= !p::shed_picked(2, host, 1, 5, levels, kNow) && !p::shed_picked(2, host, 1, 3, levels, kNow);
+    ok &= calls == 0 && child.killed_by == 0;
+    ok &= p::shed_picked(2, host, 2, 3, levels, kNow) && calls == 1 && target == host && signo == SIGKILL;
+    child.dirty.set(true, false, 0);
+    child.killed_by = 0;
+    ok &= !p::shed_picked(2, host + 1, 1, 5, levels, kNow) && !p::shed_picked(99999, host, 1, 5, levels, kNow);
+    child.exited = true;
+    ok &= !p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 1;
+    child.exited = false;
+    ok &= p::shed_picked(2, host, 1, 5, levels, kNow) && calls == 2 && child.killed_by == p::kKilledByJetsam;
+    // Above-severe early swap daemon shedding must spare untracked and still-launching daemons
+    // while shedding established clean-idle non-core daemons.
+    child.killed_by = 0;
+    child.dirty = {};  // untracked (freshly spawned / exec'd)
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.track(D::kTracked | D::kIdleExit | D::kLaunching, 1000);
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.clear(D::kLaunching);
+    child.dirty.clean_at_ns = kNow - 1000;  // clean, but inside aging window
+    ok &= !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 2;
+    child.dirty.clean_at_ns = 1000;  // past aging window
+    ok &= p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 3 &&
+          child.killed_by == p::kKilledByJetsam;
+    // Proactive kIdleExit reaping requires kIdleExit, !kLaunching, !dirty, min_idle_ns, and no
+    // RunningBoard assertion / elevated inactive / MED+HIGH relaunch behavior.
+    using M = p::MemoryStatus;
+    child.killed_by = 0;
+    child.memstat = {};
+    child.dirty = {};
+    child.dirty.track(D::kTracked, 1000);  // no kIdleExit
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty = {};
+    child.dirty.track(D::kTracked | D::kIdleExit, 1000);
+    child.dirty.set(true, true, 1000);  // dirty
+    ok &= !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3;
+    child.dirty.set(true, false, 1000);  // clean since 1000 ns (long past 60 s)
+    // memorystatus_control: assertion on unmanaged proc -> EPERM; manage -> set assertion -> spared.
+    struct Mpp {
+      int32_t priority;
+      uint32_t pad;
+      uint64_t user_data;
+    };
+    struct Grp {
+      int32_t version;
+      int32_t pid;
+      int32_t priority;
+      int32_t use_probability;
+      uint64_t user_data;
+      int32_t limit;
+      uint32_t state;
+      char proc_name[17];
+      char pad1[3];
+    };
+    auto chk = [&](const char* what, bool cond) {
+      if (!cond) fprintf(stderr, "jetsam/memstat check failed: %s (calls=%d)\n", what, calls);
+      ok &= cond;
+    };
+    Mpp mpp = {100, 0, 0x1234};
+    chk("managed initially 0", p::memorystatus_control(M::kCmdGetProcessIsManaged, 2, 0, 0, 0).v0 == 0);
+    chk("assertion on unmanaged -> EPERM",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == idroid::darwin::EPERM_);
+    chk("set managed 1", p::memorystatus_control(M::kCmdSetProcessIsManaged, 2, 1, 0, 0).err == 0);
+    chk("managed now 1", p::memorystatus_control(M::kCmdGetProcessIsManaged, 2, 0, 0, 0).v0 == 1);
+    chk("set priority on pid 1 -> EPERM",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 1, 0,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == idroid::darwin::EPERM_);
+    chk("set assertion 100",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == 0);
+    chk("assertion spares idle-exit", !p::reap_picked_idle_exit(2, host, kNow, 60000000000LL) && calls == 3);
+    chk("assertion spares early swap shed", !p::shed_picked(2, host, 1, 19, levels, kNow, true) && calls == 3);
+    // Relinquishing assertion (priority 0) restarts idle aging from release time.
+    mpp.priority = 0;
+    chk("clear assertion",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == 0);
+    const int64_t released_at = child.memstat.idle_since_ns;
+    chk("release stamped idle_since_ns", released_at > 0 && child.memstat.in_idle_band());
+    chk("release restarts idle window",
+        !p::reap_picked_idle_exit(2, host, released_at + 10000000000LL, 60000000000LL) &&
+            calls == 3);
+    // Deferred elevated-inactive (flags=0) leaves an already-idle daemon in IDLE until next transition.
+    chk("deferred elevated inactive enable",
+        p::memorystatus_control(M::kCmdElevatedInactiveEnable, 2, 0, 0, 0).err == 0);
+    chk("deferred enable stays in idle band", child.memstat.in_idle_band());
+    chk("deferred elevated inactive disable",
+        p::memorystatus_control(M::kCmdElevatedInactiveDisable, 2, 0, 0, 0).err == 0);
+    // Immediate elevated-inactive (flags=1) immediately moves to band 40 and spares reaping.
+    chk("immediate elevated inactive enable",
+        p::memorystatus_control(M::kCmdElevatedInactiveEnable, 2, 1, 0, 0).err == 0);
+    chk("elevated inactive spares idle-exit",
+        !child.memstat.in_idle_band() &&
+            !p::reap_picked_idle_exit(2, host, released_at + 70000000000LL, 60000000000LL) &&
+            calls == 3);
+    // Deferred disable (flags=0) keeps band 40 until next transition; immediate (flags=1) drops to IDLE.
+    chk("deferred elevated inactive disable from band 40",
+        p::memorystatus_control(M::kCmdElevatedInactiveDisable, 2, 0, 0, 0).err == 0 &&
+            !child.memstat.in_idle_band());
+    chk("re-enable elevated inactive for immediate disable",
+        p::memorystatus_control(M::kCmdElevatedInactiveEnable, 2, 1, 0, 0).err == 0);
+    chk("immediate elevated inactive disable",
+        p::memorystatus_control(M::kCmdElevatedInactiveDisable, 2, 1, 0, 0).err == 0 &&
+            child.memstat.in_idle_band());
+    // Non-root without entitlement gets EPERM; with com.apple.private.memorystatus succeeds.
+    p::self().cred.euid = 501;
+    chk("non-root without entitlement -> EPERM",
+        p::memorystatus_control(M::kCmdSetProcessIsManaged, 2, 0, 0, 0).err ==
+            idroid::darwin::EPERM_);
+    g_grant_memstat_entitlement = true;
+    chk("non-root with entitlement -> ok",
+        p::memorystatus_control(M::kCmdGetProcessIsManaged, 2, 0, 0, 0).v0 == 1);
+    g_grant_memstat_entitlement = false;
+    p::self().cred.euid = 0;
+    // Non-assertion SET_PRIORITY_PROPERTIES promotes effective priority and prevents reaping.
+    mpp.priority = 80;
+    chk("non-assertion promote to 80",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, 0,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == 0 &&
+            child.memstat.current_effective_priority() == 80 &&
+            !p::reap_picked_idle_exit(2, host, released_at + 70000000000LL, 60000000000LL) &&
+            calls == 3);
+    // Group priority update with combined flag bitmask promotes to 90 and prevents reaping until
+    // a subsequent dirty->clean transition returns the process to IDLE.
+    Grp grp = {1, 2, 90, 0, 0x99, 0, 0, "adid", {}};
+    chk("grp set priority with combined flags",
+        p::memorystatus_control(M::kCmdGrpSetProperties, 0, M::kFlagGrpSetPriority | 0x10u,
+                                reinterpret_cast<uint64_t>(&grp), sizeof grp)
+                .err == 0 &&
+            child.memstat.effective_requested_priority() == 90 &&
+            child.memstat.current_effective_priority() == 90 &&
+            !p::reap_picked_idle_exit(2, host, released_at + 70000000000LL, 60000000000LL) &&
+            calls == 3);
+    // Dirty->clean transition via dirty_control returns it to IDLE and starts fresh aging.
+    chk("dirty->clean returns to IDLE",
+        p::dirty_control(2, D::kSet, 1).err == 0 && p::dirty_control(2, D::kSet, 0).err == 0 &&
+            child.memstat.in_idle_band());
+    const int64_t back_idle_at = std::max(child.dirty.clean_at_ns, child.memstat.idle_since_ns);
+    chk("too soon after returning to IDLE",
+        !p::reap_picked_idle_exit(2, host, back_idle_at + 10000000000LL, 60000000000LL) &&
+            calls == 3);
+    chk("reaped after full idle window",
+        p::reap_picked_idle_exit(2, host, back_idle_at + 70000000000LL, 60000000000LL) &&
+            calls == 4 && child.killed_by == p::kKilledByJetsam);
+    // Managed suspended .appex (untracked by DirtyState) is reaped only when suspended + IDLE,
+    // and spared when resumed, asserted, or when allow_early_appex is false (macOS).
+    child.killed_by = 0;
+    child.dirty = {};
+    child.memstat = {};
+    snprintf(child.path, sizeof child.path,
+             "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster");
+    chk("managed appex setup",
+        p::memorystatus_control(M::kCmdSetProcessIsManaged, 2, 1, 0, 0).err == 0);
+    mpp.priority = 0;
+    chk("managed appex demote to IDLE",
+        p::memorystatus_control(M::kCmdSetPriorityProperties, 2, M::kFlagSetPriorityAssertion,
+                                reinterpret_cast<uint64_t>(&mpp), sizeof mpp)
+                .err == 0);
+    const int64_t appex_idle = child.memstat.idle_since_ns;
+    // Not suspended yet -> spared.
+    chk("unsuspended managed appex spared",
+        !p::reap_picked_idle_exit(2, host, appex_idle + 130000000000LL, 120000000000LL) &&
+            calls == 4);
+    // Suspended -> spared on macOS (allow_early_appex=false), reaped on iOS after idle window.
+    child.hold.held = 1;
+    child.held_since_ns = appex_idle;
+    chk("managed appex spared when allow_early_appex=false",
+        !p::reap_picked_idle_exit(2, host, appex_idle + 130000000000LL, 120000000000LL,
+                                  /*allow_early_appex=*/false) &&
+            calls == 4);
+    chk("managed appex reaped on iOS after idle window",
+        p::reap_picked_idle_exit(2, host, appex_idle + 130000000000LL, 120000000000LL,
+                                 /*allow_early_appex=*/true) &&
+            calls == 5 && child.killed_by == p::kKilledByJetsam);
+    child.hold.held = 0;
+    child.held_since_ns = 0;
+    child.memstat = {};
+    child.dirty = dirty_before;
+    child.killed_by = 0;
+    child.path[0] = 0;
+    calls = 0;
+    if (!ok || table.lock.s_.load()) {
+      fprintf(stderr, "jetsam killed a daemon at work, missed an idle one or left the lock held\n");
+      return 1;
+    }
+    puts("ok jetsam leaves a daemon that went to work after it was picked");
+  }
+
+  // pid_suspend holds a running process once (XNU refuses a second), and pid_resume ends the
+  // hold; a child held by POSIX_SPAWN_START_SUSPENDED is still let go by pid_resume.
+  {
+    using idroid::darwin::EPERM_;
+    using idroid::darwin::ESRCH_;
+    const uint32_t seq0 = child.hold.seq.load();
+    const int first = p::pid_suspend_resume(child.pid, true).err;
+    const int held = child.hold.held;
+    const int second = p::pid_suspend_resume(child.pid, true).err;
+    const int resumed = p::pid_suspend_resume(child.pid, false).err;
+    const bool let_go = !child.hold.held && child.hold.seq.load() != seq0;
+    child.suspend_count = 1;
+    const uint32_t start0 = child.suspend_seq.load();
+    const int started = p::pid_suspend_resume(child.pid, false).err;
+    if (first || held != 1 || second != EPERM_ || resumed || !let_go || started ||
+        child.suspend_count || child.suspend_seq.load() == start0 ||
+        p::pid_suspend_resume(0, true).err != EPERM_ ||
+        p::pid_suspend_resume(99999, true).err != ESRCH_ || table.lock.s_.load()) {
+      fprintf(stderr, "pid_suspend: first=%d held=%d second=%d resumed=%d let_go=%d started=%d\n", first,
+              held, second, resumed, let_go, started);
+      return 1;
+    }
+  }
+  puts("ok pid_suspend holds once and pid_resume lets go");
 
   // A kevent watcher reads its EVFILT_PROC targets in one batch (one lock hold per process
   // event, not one a knote): the batch must agree with event_state for each pid, including
@@ -233,6 +534,160 @@ int main() {
     return 1;
   }
   puts("ok group kill wakes the parent's observer");
+
+  // Signal permission: a uid-501 process (pid 50) and a root-owned one (pid 60).
+  static p::Table perm{};
+  p::g = &perm;
+  auto& sender = perm.procs[0];
+  sender.used = true;
+  sender.pid = sender.pgid = sender.sid = 50;
+  sender.host_pid = 1000050;
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  auto& other = perm.procs[1];
+  other.used = true;
+  other.pid = other.pgid = other.sid = 60;
+  other.host_pid = 1000060;
+  other.suspend_count = 1;
+  other.sig_watched = true;
+  int bad = 0;
+  auto expect = [&](const char* what, int pid, int sig, int posix, int err, int host_calls) {
+    calls = 0;
+    idroid::trap::Ctx c{};
+    uint64_t args[] = {static_cast<uint64_t>(static_cast<int64_t>(pid)), static_cast<uint64_t>(sig),
+                       static_cast<uint64_t>(posix)};
+    const int got = p::kill(c, args).err;
+    if (got != err || calls != host_calls) {
+      fprintf(stderr, "permission: %s: err %d (want %d), %d host calls (want %d)\n", what, got, err,
+              calls, host_calls);
+      bad = 1;
+    }
+  };
+  auto require = [&](const char* what, bool ok) {
+    if (!ok) {
+      fprintf(stderr, "permission: %s\n", what);
+      bad = 1;
+    }
+  };
+  const int eperm = idroid::darwin::EPERM_, esrch = idroid::darwin::ESRCH_;
+
+  expect("probe of a root process", 60, 0, 1, eperm, 0);
+  expect("SIGKILL of a root process", 60, 9, 1, eperm, 0);
+  expect("SIGCONT from another session", 60, kContinue, 1, eperm, 0);
+  require("a refused signal was posted or resumed the target",
+          !other.sig_posted[9] && !other.sig_posted[kContinue] && other.suspend_count == 1 &&
+              !other.suspend_seq.load() && !other.killed);
+  expect("group of refused members, POSIX", -60, 9, 1, eperm, 0);
+  expect("group of refused members", -60, 9, 0, esrch, 0);
+  expect("group SIGCONT from another session", -60, kContinue, 1, eperm, 0);
+  require("a refused group signal touched a member",
+          !other.sig_posted[9] && other.suspend_count == 1 && !other.killed);
+
+  other.sid = sender.sid;
+  expect("SIGTERM within a session", 60, 15, 1, eperm, 0);
+  expect("SIGCONT within a session", 60, kContinue, 1, 0, 1);
+  require("SIGCONT did not resume", !other.suspend_count);
+  other.sid = 60;
+
+  other.cred = {0, 501, 0, 0, 0, 0};
+  expect("only the target's effective uid matches", 60, 9, 1, eperm, 0);
+  other.cred = {0, 0, 501, 0, 0, 0};
+  expect("saved uid matches", 60, 0, 1, 0, 0);
+  other.cred = {501, 0, 0, 0, 0, 0};
+  expect("real uid matches", 60, 15, 1, 0, 1);
+  sender.cred = {501, 502, 502, 501, 501, 501};
+  expect("sender's real uid matches", 60, 15, 1, 0, 1);
+  sender.cred = {502, 501, 502, 501, 501, 501};
+  expect("sender's effective uid matches", 60, 15, 1, 0, 1);
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  other.cred = {0, 0, 0, 0, 0, 0};
+
+  other.exited = true;
+  expect("unreaped exited process", 60, 0, 1, 0, 0);
+  // No signal of any number reaches it, from a sender refused while it ran or from root.
+  const uint32_t term_posts = other.sig_posted[15], kill_posts = other.sig_posted[9];
+  const uint32_t cont_posts = other.sig_posted[kContinue];
+  other.suspend_count = 1;
+  expect("SIGTERM to an exited process", 60, 15, 1, 0, 0);
+  expect("SIGKILL to an exited process", 60, 9, 1, 0, 0);
+  expect("SIGCONT to an exited process", 60, kContinue, 1, 0, 0);
+  sender.cred = {0, 0, 0, 0, 0, 0};
+  expect("root SIGKILL to an exited process", 60, 9, 1, 0, 0);
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  require("an exited process was posted to, resumed or marked",
+          other.sig_posted[15] == term_posts && other.sig_posted[9] == kill_posts &&
+              other.sig_posted[kContinue] == cont_posts && other.suspend_count == 1 && !other.killed);
+  other.suspend_count = 0;
+  other.exited = false;
+
+  // A group with a member the sender may signal: only that one is signalled.
+  auto& peer = perm.procs[2];
+  peer.used = true;
+  peer.pid = 61;
+  peer.pgid = 60;
+  peer.sid = 61;
+  peer.host_pid = 1000061;
+  peer.cred = sender.cred;
+  other.sig_posted[9] = 0;
+  expect("mixed group", -60, 9, 0, 0, 1);
+  require("mixed group signalled the wrong member",
+          target == peer.host_pid && peer.killed && !other.killed && !other.sig_posted[9]);
+  peer.killed = false;
+  expect("mixed group, POSIX", -60, 9, 1, 0, 1);
+  // The sender alone is allowed, and has no handler: still success.
+  sender.pgid = 60;
+  peer.used = false;
+  expect("own group with only itself allowed", 0, 15, 1, 0, 0);
+  sender.pgid = 50;
+
+  // Pid 1 is signalled by itself only, and a group signal leaves it out.
+  auto& init = perm.procs[3];
+  init.used = true;
+  init.pid = init.pgid = init.sid = 1;
+  init.host_pid = 1000001;
+  init.cred = sender.cred;
+  expect("pid 1 from its own uid", 1, 0, 1, eperm, 0);
+  sender.cred = {0, 0, 0, 0, 0, 0};
+  expect("pid 1 from root", 1, 0, 1, eperm, 0);
+  expect("pid 1 from root, SIGKILL", 1, 9, 1, eperm, 0);
+  init.sid = sender.sid;
+  expect("pid 1 SIGCONT within a session", 1, kContinue, 1, eperm, 0);
+  init.pgid = 60;
+  expect("root's group signal with pid 1 in the group", -60, 15, 1, 0, 1);
+  require("group signal reached pid 1", target == other.host_pid);
+  other.used = false;
+  expect("group of pid 1 alone, POSIX", -60, 9, 1, eperm, 0);
+  init.pgid = 1;
+
+  // A group exists while an exited member is unreaped; a reservation is not yet a member.
+  other.used = other.exited = true;
+  expect("group of zombies, POSIX", -60, 9, 1, eperm, 0);
+  expect("group of zombies", -60, 9, 0, esrch, 0);
+  other.used = other.exited = false;  // reaped
+  expect("group whose members were reaped", -60, 9, 1, esrch, 0);
+  other.used = true;
+  other.host_pid = 0;
+  expect("group of one reservation", -60, 9, 1, esrch, 0);
+  other.host_pid = 1000060;
+  expect("missing group", -4000, 0, 1, esrch, 0);
+
+  // An identity the thread assumed counts for one process, not for a group.
+  sender.cred = {501, 501, 501, 501, 501, 501};
+  p::t_assumed_by = sender.pid;
+  p::t_cred = {0, 0, 0, 0, 0, 0};
+  expect("thread assumed root, one process", 60, 9, 1, 0, 1);
+  expect("thread assumed root, group", -60, 9, 1, eperm, 0);
+  require("may_signal and the thread's identity", p::may_signal(60, 9));
+  sender.cred = {0, 0, 0, 0, 0, 0};
+  p::t_cred = {501, 501, 501, 501, 501, 501};
+  expect("thread assumed uid 501, one process", 60, 9, 1, eperm, 0);
+  expect("thread assumed uid 501, group", -60, 9, 1, 0, 1);
+  require("may_signal and the thread's identity", !p::may_signal(60, 9));
+  p::t_assumed_by = 0;
+  p::g_self = 3;
+  expect("pid 1 signals itself", 1, 0, 1, 0, 0);
+  p::g_self = 0;
+  if (bad || perm.lock.s_.load()) return 1;
+  puts("ok signal permission");
 
   // A deferred wake survives another thread beginning the poster's exit. The poster bumps a
   // sleeping watcher's word under the lock (as post_signal does) while a sibling thread

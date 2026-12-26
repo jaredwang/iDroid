@@ -41,18 +41,19 @@ Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs     |   6 +
- crates/metal2vulkan-runtime/src/memory.rs     | 243 +++++++++++++--
+ crates/metal2vulkan-runtime/src/memory.rs     | 176 ++++++++++-
  crates/metal2vulkan-runtime/src/reaper.rs     |  30 +-
  .../src/tests/host_in_place.rs                | 111 +++++++
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- crates/metal2vulkan-runtime/src/texture.rs    | 288 +++++++++++++++---
- 6 files changed, 608 insertions(+), 71 deletions(-)
+ .../src/tests/sampled_view.rs                 |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 295 +++++++++++++++---
+ 7 files changed, 564 insertions(+), 56 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index f48ae1116e865a306dee6ecc5081d9d11a780772..d40fced4c552c82523aced11aae147e67c731968 100644
+index fabaee47815efa90c4348e7e829221c7a7946f8a..14e2bde96284518b944d5ec884f852ba38f111ae 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -2756,6 +2756,12 @@ impl Drop for Shared {
+@@ -3112,6 +3112,12 @@ impl Drop for Shared {
              if let Some(indirect) = &core.indirect {
                  indirect.clear(core);
              }
@@ -66,10 +67,10 @@ index f48ae1116e865a306dee6ecc5081d9d11a780772..d40fced4c552c82523aced11aae147e6
          if matches!(role(&self.core), Role::Complete | Role::Submit) {
              // A handler or listener dropped the last handle: the reaper tears down, once the
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de556d3fdde8 100644
+index a2725d20dafe8547aaef52e9f1bba3664193c592..56482290b5e1b5c0d459a371cfef66e33d36c63f 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -709,6 +709,49 @@ impl Mapping {
+@@ -848,6 +848,47 @@ impl Mapping {
  /// memory is freed.
  pub(crate) type Release = Box<dyn FnOnce() + Send>;
  
@@ -85,9 +86,7 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
 +impl SiblingCache {
 +    /// Whether `memory_type` already has a cached whole-block sibling import.
 +    pub(crate) fn has(&self, memory_type: u32) -> bool {
-+        lock(&self.entries)
-+            .iter()
-+            .any(|&(ty, _)| ty == memory_type)
++        lock(&self.entries).iter().any(|&(ty, _)| ty == memory_type)
 +    }
 +
 +    /// Returns the cached `VkDeviceMemory` for `memory_type`, or runs `allocate` while holding the
@@ -119,41 +118,41 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
  /// A block that has been handed out. The consumer's hold on it, each buffer of it, and each
  /// command buffer and upload that uses it until it retires are one reference each; the last one
  /// dropped gives it back to the pool, or, for an import, to the block-maker thread to free.
-@@ -718,6 +761,9 @@ pub(crate) struct Block {
-     /// An import's release, which runs once its memory is freed: behind a lock, as the block is
-     /// shared between threads and the release is only `Send`.
-     release: Mutex<Option<Release>>,
+@@ -860,6 +901,9 @@ pub(crate) struct Block {
+     /// Of host memory's import, the number of its making, by which its pages wait to go back
+     /// ([`crate::settle::Settle`]); 0 for any other block, which waits for nothing.
+     made: u64,
 +    /// Cached whole-block `HOST_ALLOCATION_EXT` sibling re-imports for explicit
 +    /// `DRM_FORMAT_MOD_LINEAR` images over a host-memory import block; empty for all other blocks.
 +    sibling_imports: SiblingCache,
      /// The block whose allocation this block's buffer is bound in ([`surface_view`]): given back
      /// after this one, so the block-maker thread destroys the buffer before it frees the memory.
      _under: Option<Arc<Block>>,
-@@ -765,6 +811,7 @@ impl Block {
-             memory,
+@@ -906,6 +950,7 @@ impl Block {
              core,
              release: Mutex::new(None),
+             made: 0,
 +            sibling_imports: SiblingCache::default(),
              _under: None,
              _chunks: Vec::new(),
              aliases: None,
-@@ -799,6 +846,7 @@ impl Block {
-             memory,
+@@ -947,6 +992,7 @@ impl Block {
              core,
              release: Mutex::new(release),
+             made,
 +            sibling_imports: SiblingCache::default(),
              _under: None,
              _chunks: Vec::new(),
              addressed: None,
-@@ -826,6 +874,7 @@ impl Block {
-             memory,
+@@ -974,6 +1020,7 @@ impl Block {
              core,
              release: Mutex::new(None),
+             made: 0,
 +            sibling_imports: SiblingCache::default(),
              _under: Some(under),
              _chunks: Vec::new(),
              addressed: None,
-@@ -837,6 +886,22 @@ impl Block {
+@@ -984,6 +1031,22 @@ impl Block {
              announced: AtomicBool::new(false),
          }
      }
@@ -176,7 +175,17 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
  }
  
  /// Notes an imported or exported block's allocation of its own, or an exported surface's buffer,
-@@ -859,12 +924,14 @@ fn note(core: &Core, memory: &Memory) {
+@@ -1007,6 +1070,9 @@ fn note(core: &Core, memory: &Memory) {
+ /// An imported or exported block given back, for the block-maker thread to free.
+ struct Given {
+     memory: Memory,
++    /// Of host memory's import, its cached whole-block sibling `HOST_ALLOCATION_EXT` imports,
++    /// freed strictly before `memory` and `release`.
++    siblings: Vec<vk::DeviceMemory>,
+     /// An import's, which runs once the memory is freed.
+     release: Option<Release>,
+     /// The number of the making it waits to see settled ([`crate::settle::Settle`]), else 0.
+@@ -1015,6 +1081,7 @@ struct Given {
  
  impl Drop for Block {
      fn drop(&mut self) {
@@ -184,70 +193,20 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
          if self.memory.own.is_some() {
              let release = (self.release.get_mut())
                  .unwrap_or_else(PoisonError::into_inner)
-                 .take();
--            self.core.pool.give_back_own(self.memory, release);
-+            self.core.pool.give_back_own(self.memory, siblings, release);
+@@ -1024,10 +1091,12 @@ impl Drop for Block {
+             let held = self.made != 0 && settle.hold(&self.core, self.made, len);
+             self.core.pool.give_back_own(Given {
+                 memory: self.memory,
++                siblings,
+                 release,
+                 made: if held { self.made } else { 0 },
+             });
          } else {
 +            debug_assert!(siblings.is_empty());
              self.core.pool.give_back(self.memory);
          }
      }
-@@ -1308,12 +1375,21 @@ impl Loose {
-     }
- }
- 
-+/// An imported or exported block queued for the block-maker thread to free, along with any cached
-+/// whole-block sibling `HOST_ALLOCATION_EXT` imports that must be freed strictly before
-+/// `memory.memory` and `release`.
-+struct OwnedReturn {
-+    memory: Memory,
-+    siblings: Vec<vk::DeviceMemory>,
-+    release: Option<Release>,
-+}
-+
- struct State {
-     /// Per class, its allocations in the order they were made.
-     allocations: [Vec<Allocation>; 2],
--    /// Imported and exported blocks given back, with the imports' releases, for the block-maker
--    /// thread to free, each with its [`Wait`].
--    owned: VecDeque<((Memory, Option<Release>), Wait)>,
-+    /// Imported and exported blocks given back, with any cached sibling imports and the imports'
-+    /// releases, for the block-maker thread to free, each with its [`Wait`].
-+    owned: VecDeque<(OwnedReturn, Wait)>,
-     /// Memory of its own other threads' objects held, given back for the block-maker thread to
-     /// free.
-     loose: VecDeque<Loose>,
-@@ -2635,19 +2711,59 @@ impl Pool {
-         }
-     }
- 
--    /// Takes back an imported or exported block, for the block-maker thread to free, and then to
--    /// run an import's release. It counts as a release waiting until it is freed.
--    pub(crate) fn give_back_own(&self, memory: Memory, release: Option<Release>) {
-+    /// Takes back an imported or exported block, along with any cached whole-block sibling
-+    /// imports, for the block-maker thread to free, and then to run an import's release. It counts
-+    /// as a release waiting until it is freed.
-+    pub(crate) fn give_back_own(
-+        &self,
-+        memory: Memory,
-+        siblings: Vec<vk::DeviceMemory>,
-+        release: Option<Release>,
-+    ) {
-         // Noted under the lock, as a release's ([`release`](Self::release)).
-         let mut state = self.lock();
-         let wait = self.noted();
-         // Counted under the lock, before the block-maker thread can take it.
-         self.counters.rise(Gauge::ReleasesWaiting);
-         self.counters.given_back(memory.len);
--        state.owned.push_back(((memory, release), wait));
-+        state.owned.push_back((
-+            OwnedReturn {
-+                memory,
-+                siblings,
-+                release,
-+            },
-+            wait,
-+        ));
+@@ -3259,6 +3328,33 @@ impl Pool {
          self.wake(&mut state);
      }
  
@@ -281,78 +240,40 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
      /// Takes back memory of its own that another thread's object held, for the block-maker
      /// thread to free ([`Loose`]). It counts as a release waiting until it is freed.
      ///
-@@ -3206,8 +3322,8 @@ pub(crate) fn run(core: Arc<Core>) {
-                 OWNED,
-                 &mut held,
-                 |_, _| false,
--                |(memory, _)| {
--                    let done = bound(&core, memory);
-+                |own| {
-+                    let done = bound(&core, &own.memory);
-                     binding = !done;
-                     done
-                 },
-@@ -3216,17 +3332,17 @@ pub(crate) fn run(core: Arc<Core>) {
-                 core.counters.count(Metric::SparseBindReads);
-                 bind_since.get_or_insert_with(crate::host_time);
-             }
--            if let Some(((memory, release), free)) = own {
-+            if let Some((own, free)) = own {
-                 drop(state);
-                 if let Some(since) = bind_since.take() {
-                     (core.counters).bind_pending(crate::host_time().saturating_sub(since));
-                 }
--                free_own(&core, &memory, release);
-+                free_own(&core, &own.memory, &own.siblings, own.release);
-                 if let Some(free) = free {
-                     free.ended();
-                 }
-                 core.counters.fall(Gauge::ReleasesWaiting);
--                core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
-+                core.counters.fall_by(Gauge::UnfreedBytes, own.memory.len);
-                 state = pool.lock();
-                 break 'given true;
-             }
-@@ -4301,6 +4417,7 @@ pub(crate) fn sparse_block(
-         memory,
+@@ -5162,6 +5258,7 @@ pub(crate) fn sparse_block(
          core: Arc::clone(core),
          release: Mutex::new(None),
+         made: 0,
 +        sibling_imports: SiblingCache::default(),
          _under: None,
          _chunks: chunks,
          addressed: None,
-@@ -4589,12 +4706,18 @@ pub(crate) unsafe fn surface_view(
+@@ -5449,8 +5546,8 @@ pub(crate) unsafe fn surface_view(
      Ok(Block::over(memory, Arc::clone(core), Arc::clone(under)))
  }
  
 -/// Frees an imported or exported block given back: its buffer, then its memory, then runs an
 -/// import's release, as the bytes are the consumer's alone again; of a surface's buffer on the
--/// opaque handle's allocation, the buffer alone; of an import over several dma-bufs, the sparse
--/// buffer alone, its bind complete ([`bound`]), and of each of its chunks, the memory alone, the
--/// last one's release after it. The submissions made during the `vkFreeMemory` are counted.
--fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
 +/// Frees an imported or exported block given back: its buffer, then any cached whole-block
-+/// sibling host-memory imports, then its memory, then runs an import's release, as the bytes are
-+/// the consumer's alone again; of a surface's buffer on the opaque handle's allocation, the buffer
-+/// alone; of an import over several dma-bufs, the sparse buffer alone, its bind complete
-+/// ([`bound`]), and of each of its chunks, the memory alone, the last one's release after it. The
-+/// submissions made during the `vkFreeMemory` are counted.
-+fn free_own(
-+    core: &Core,
-+    memory: &Memory,
-+    siblings: &[vk::DeviceMemory],
-+    release: Option<Release>,
-+) {
-     (core.spans).freed(memory.buffer, core.pool.in_flight(), None);
-     match memory.own {
-         // An import over several dma-bufs' buffer: its bind, the one use of it no command buffer
-@@ -4617,6 +4740,15 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
-         // uses it holds it until it retires), and no buffer of it is left.
-         _ => unsafe { core.device.destroy_buffer(memory.buffer, None) },
++/// sibling host-memory imports, then its memory, then runs an import's release, as the bytes are the consumer's alone again; of a surface's buffer on the
+ /// opaque handle's allocation, the buffer alone; of an import over several dma-bufs, the sparse
+ /// buffer alone, its bind complete ([`bound`]), as a dma-buf's one import's sparse buffer's is, and
+ /// of each of its chunks, the memory alone, the
+@@ -5458,6 +5555,7 @@ pub(crate) unsafe fn surface_view(
+ fn free_own(core: &Core, given: Given) {
+     let Given {
+         memory,
++        siblings,
+         release,
+         made,
+     } = given;
+@@ -5477,6 +5575,15 @@ fn free_own(core: &Core, given: Given) {
+     if matches!(memory.own, Some(Own::Sparse { .. })) {
+         return;
      }
 +    // Free cached whole-block sibling host-memory imports strictly before freeing `memory.memory`
 +    // and running the host deallocator `release`.
-+    for &sibling in siblings {
++    for sibling in siblings {
 +        // SAFETY: every image bound to a cached sibling import held this block alive until
 +        // `vkDestroyImage` returned, and no GPU work uses this block any longer.
 +        unsafe { free(&core.device, sibling) };
@@ -362,30 +283,7 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
      // A surface's buffer on the opaque handle's allocation frees no memory: the block under it,
      // given back after it, does.
      if matches!(memory.own, Some(Own::Surface { import: false, .. })) {
-@@ -4874,7 +5006,7 @@ pub(crate) fn free_all(core: &mut Core) {
-     // `_hold` reference to the backing host block, which pushes that block into `state.owned` for
-     // the next pass so `vkFreeMemory` of the re-import strictly precedes the host deallocator.
-     loop {
--        let (loose, owned): (Vec<Loose>, Vec<(Memory, Option<Release>)>) = {
-+        let (loose, owned): (Vec<Loose>, Vec<OwnedReturn>) = {
-             let state = (core.pool.state.get_mut()).unwrap_or_else(PoisonError::into_inner);
-             (
-                 state.loose.drain(..).collect(),
-@@ -4891,10 +5023,10 @@ pub(crate) fn free_all(core: &mut Core) {
-             core.counters.fall(Gauge::ReleasesWaiting);
-             core.counters.fall_by(Gauge::UnfreedBytes, bytes);
-         }
--        for (memory, release) in owned {
--            free_own(core, &memory, release);
-+        for own in owned {
-+            free_own(core, &own.memory, &own.siblings, own.release);
-             core.counters.fall(Gauge::ReleasesWaiting);
--            core.counters.fall_by(Gauge::UnfreedBytes, memory.len);
-+            core.counters.fall_by(Gauge::UnfreedBytes, own.memory.len);
-         }
-     }
-     {
-@@ -4940,3 +5072,68 @@ pub(crate) fn free_all(core: &mut Core) {
+@@ -5834,3 +5941,68 @@ pub(crate) fn free_all(core: &mut Core) {
  #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
  #[path = "tests/retirement.rs"]
  mod retirement_tests;
@@ -399,7 +297,7 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
 +    #[test]
 +    fn sibling_cache_deduplicates_allocations_across_threads_and_drains_cleanly() {
 +        let mut cache = SiblingCache::default();
-+        let calls = AtomicUsize::new(0);
++        let calls = std::sync::atomic::AtomicUsize::new(0);
 +        let mem12 = vk::DeviceMemory::from_raw(0x1200);
 +        let mem13 = vk::DeviceMemory::from_raw(0x1300);
 +
@@ -455,11 +353,11 @@ index 6c8a5db94baa1a1c0183ab064ed50b141121ca00..0ff7fb4b1bdc3afc259c69f4f5e6de55
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
-index 5797ded61020f40e16ea858395eba52f2a32fbfc..551a62fcfa0dc223d6f25e8390b9875781ee8554 100644
+index 05482fdd89669f7912555357b7912697ee25a826..dc0e8feeb0c72a759d9a8ce64a467e7df90289ef 100644
 --- a/crates/metal2vulkan-runtime/src/reaper.rs
 +++ b/crates/metal2vulkan-runtime/src/reaper.rs
-@@ -86,8 +86,10 @@ pub(crate) enum Free {
-         views: [Option<vk::ImageView>; 3],
+@@ -87,8 +87,10 @@ pub(crate) enum Free {
+         views: [Option<vk::ImageView>; 2],
          image: vk::Image,
          backing: Backing,
 -        /// Keeps the backing host-memory block alive until a `Backing::OverImport` re-import has
@@ -471,7 +369,7 @@ index 5797ded61020f40e16ea858395eba52f2a32fbfc..551a62fcfa0dc223d6f25e8390b98757
          hold: Option<Arc<crate::memory::Block>>,
      },
      /// A dropped texture view's image views; the textures gauge falls with them.
-@@ -216,6 +218,23 @@ impl Reaper {
+@@ -229,6 +231,23 @@ impl Reaper {
          self.changed.notify_one();
      }
  
@@ -495,7 +393,7 @@ index 5797ded61020f40e16ea858395eba52f2a32fbfc..551a62fcfa0dc223d6f25e8390b98757
      /// At the core's drop, the reaper having ended: frees what is left. No teardown is left: one
      /// holds blocks, and so the core.
      pub(crate) fn drain(&self, core: &Core) {
-@@ -269,7 +288,12 @@ pub(crate) unsafe fn free_backing(
+@@ -284,7 +303,12 @@ pub(crate) unsafe fn free_backing(
              };
          }
          Backing::Placed(place) => core.places.release(core, place),
@@ -510,7 +408,7 @@ index 5797ded61020f40e16ea858395eba52f2a32fbfc..551a62fcfa0dc223d6f25e8390b98757
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/tests/host_in_place.rs b/crates/metal2vulkan-runtime/src/tests/host_in_place.rs
-index 9df38c082a3ce521fd0756ef744cf3c1bf77a55b..2fe1d6011232d05d19afa37c0c30bd90003ac9d5 100644
+index 9df38c082a3ce521fd0756ef744cf3c1bf77a55b..6e5fa75c656a30a350c17d4289e95ce2786da1ad 100644
 --- a/crates/metal2vulkan-runtime/src/tests/host_in_place.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/host_in_place.rs
 @@ -1416,4 +1416,115 @@ mod on_device {
@@ -540,14 +438,14 @@ index 9df38c082a3ce521fd0756ef744cf3c1bf77a55b..2fe1d6011232d05d19afa37c0c30bd90
 +            let counters = device.counters();
 +            let baseline_over_imports = counters.gauges().over_imports;
 +            let released = std::sync::Arc::new(AtomicBool::new(false));
-+            let over_imports_at_release = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
++            let over_imports_at_release =
++                std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
 +            let release: Option<Box<dyn FnOnce() + Send>> = Some(Box::new({
 +                let counters = counters.clone();
 +                let released = std::sync::Arc::clone(&released);
 +                let over_imports_at_release = std::sync::Arc::clone(&over_imports_at_release);
 +                move || {
-+                    over_imports_at_release
-+                        .store(counters.gauges().over_imports, Ordering::SeqCst);
++                    over_imports_at_release.store(counters.gauges().over_imports, Ordering::SeqCst);
 +                    released.store(true, Ordering::SeqCst);
 +                }
 +            }));
@@ -630,22 +528,34 @@ index 9df38c082a3ce521fd0756ef744cf3c1bf77a55b..2fe1d6011232d05d19afa37c0c30bd90
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 490ab4c7a49326b2592729fc5f93bec879a07f6a..de6d3a0744bb4f2b893e7ca0125e94b33b00c9cc 100644
+index b825486d2714666779ab09be3f7b9c804ee290f6..c0e15adc146e4cb0d6a93a2c64653d7f8f506b06 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -574,6 +574,7 @@ labels! {
+@@ -696,6 +696,7 @@ labels! {
      HostLimitSpill = "host_limit_spill",
      HostMake = "host_make",
      HostShortBuffer = "host_short_buffer",
 +    HostSiblingCache = "host_sibling_cache",
      IcbCaches = "icb_caches",
-     IcbEmptiesNoIndices = "icb_empties_no_indices",
-     IcbEmptiesNoInstances = "icb_empties_no_instances",
+     IcbCpuEncoded = "icb_cpu_encoded",
+     IcbCpuEncodedFailedCommit = "icb_cpu_encoded_failed_commit",
+diff --git a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+index 179ab50b1129fd772c006ca8ca8d604291d10fec..ce9eca1f724204e08cd15997daf023da2bb179cd 100644
+--- a/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
++++ b/crates/metal2vulkan-runtime/src/tests/sampled_view.rs
+@@ -144,6 +144,7 @@ fn a_linear_render_target_stays_in_place_without_the_sampled_usage_where_it_woul
+         restore_limit: None,
+         explicit: super::Explicit::None,
+         host: None,
++        host_block: None,
+     };
+     for (looped, inputs) in [(false, false), (true, false), (false, true)] {
+         for fits in [true, false] {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d78014f4a8 100644
+index 66656048a908e766a18601aa04c292828de4a19d..56d4b7de1721706a7875fde4cb03f8a8a559a025 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1793,6 +1793,11 @@ impl Drop for Image {
+@@ -2008,6 +2008,11 @@ impl Drop for Image {
              (Backing::OverImport(_), Some(Under::Buffer { _buffer })) => {
                  Some(Arc::clone(_buffer.held().0))
              }
@@ -657,7 +567,54 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
              _ => None,
          };
          let free = match self.shadow {
-@@ -5899,7 +5904,7 @@ unsafe fn make(
+@@ -4636,7 +4641,7 @@ pub enum PlannedMemory {
+ /// ([`check_over`], [`over_bind`]): a made one's ([`Ground::of`]), or a planned one's
+ /// ([`Ground::planned`]).
+ #[derive(Clone, Copy)]
+-struct Ground {
++struct Ground<'a> {
+     /// The buffer's length.
+     length: u64,
+     /// The memory a texture over the buffer lies in place in, or why that memory takes none.
+@@ -4655,14 +4660,14 @@ struct Ground {
+     memory_types: u32,
+     /// The fd the block holds of its dma-buf ([`dma_buf_fd`]).
+     dma_buf: Option<i32>,
+-    /// Where the host has the block's first byte, for a re-import of its pages
+-    /// ([`explicit_host_import`]): `None` for a planned buffer.
+-    host: Option<std::ptr::NonNull<u8>>,
++    /// The block of the bytes shaders reach, for a re-import of its pages
++    /// ([`explicit_host_import`]): `None` for a device copy's and for a planned buffer.
++    host: Option<&'a Block>,
+ }
+ 
+-impl Ground {
++impl<'a> Ground<'a> {
+     /// Of `buffer`, in the bytes shaders reach: a Managed buffer's device copy where it has one.
+-    fn of(core: &Core, buffer: &Buffer) -> Ground {
++    fn of(core: &Core, buffer: &'a Buffer) -> Ground<'a> {
+         let (block, copy) = buffer.held();
+         let (memory, class, at) = match copy {
+             Some(copy) => (copy.memory(), MemoryClass::Private, copy.offset()),
+@@ -4685,7 +4690,7 @@ impl Ground {
+             bytes: memory.bytes(),
+             memory_types: 1 << memory_type,
+             dma_buf: dma_buf_fd(block),
+-            host: memory.mapping.map(Mapping::get),
++            host: copy.is_none().then_some(block.as_ref()),
+         }
+     }
+ 
+@@ -4694,7 +4699,7 @@ impl Ground {
+     /// its allocation's first byte, and never spills.
+     ///
+     /// Err: the import's of its length, and [`Device::new_buffer`]'s of the range.
+-    fn planned(core: &Core, planned: PlannedBuffer) -> Result<Ground, Error> {
++    fn planned(core: &Core, planned: PlannedBuffer) -> Result<Ground<'a>, Error> {
+         let PlannedMemory::HostMemory { len } = planned.memory;
+         let memory_types = crate::import::host_types(core, len)?;
+         check_length(planned.length)?;
+@@ -6353,7 +6358,7 @@ unsafe fn make(
      d: &TextureDescriptor,
      shape: &Shape,
      plan: &Plan,
@@ -666,7 +623,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
  ) -> Result<Objects, Unmade> {
      let mut made = Made::default();
      // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-@@ -5944,7 +5949,7 @@ fn second_plane(
+@@ -6398,7 +6403,7 @@ fn second_plane(
      d: &TextureDescriptor,
      shape: &Shape,
      plan: &Plan,
@@ -675,7 +632,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      zeroed: bool,
  ) -> Result<Arc<Image>, Error> {
      let format = plan.format;
-@@ -6011,10 +6016,10 @@ fn linear_input_usage(usage: vk::ImageUsageFlags, inputs: bool) -> vk::ImageUsag
+@@ -6455,10 +6460,10 @@ fn second_plane(
  
  /// Retry a linear image without optional attachment usages before copying. A resolve-only
  /// attachment can use a separate image (`Resolving`), leaving the original sampled in place.
@@ -689,7 +646,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
  ) -> Result<T, Unmade> {
      let mut made = attempt(plan, bind);
      if matches!(made, Err(Unmade::Unfit(_))) && (plan.linear_loop || plan.linear_inputs) {
-@@ -6069,7 +6074,7 @@ unsafe fn unfit(
+@@ -6517,7 +6522,7 @@ unsafe fn unfit(
      image: vk::Image,
      requirements: &vk::MemoryRequirements,
      own: bool,
@@ -698,7 +655,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
  ) -> Option<OverCause> {
      let Bind::InPlace {
          base,
-@@ -6122,10 +6127,13 @@ unsafe fn in_place_fit(
+@@ -6570,10 +6575,13 @@ unsafe fn in_place_fit(
      d: &TextureDescriptor,
      shape: &Shape,
      plan: &Plan,
@@ -714,7 +671,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      } = bind
      else {
          return Ok(());
-@@ -6163,8 +6171,16 @@ unsafe fn in_place_fit(
+@@ -6611,8 +6619,15 @@ unsafe fn in_place_fit(
              // SAFETY: nothing else holds the image, which is bound to nothing.
              unsafe { device.destroy_image(image, None) };
              return match plan {
@@ -727,13 +684,12 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
 +                    Ok(())
 +                }
 +                Ok(
-+                    ExplicitInBlockPlan::BlockCached { .. }
-+                    | ExplicitInBlockPlan::SubRange { .. },
++                    ExplicitInBlockPlan::BlockCached { .. } | ExplicitInBlockPlan::SubRange { .. },
 +                ) => {
                      let max = u64::from(over_import_max(core));
                      let counters = &core.counters;
                      if counters.live(Gauge::OverImports) >= over_import_bound(core)
-@@ -6219,7 +6235,7 @@ fn unfit_explicit_in_block(
+@@ -6669,7 +6684,7 @@ fn unfit_explicit_in_block(
      laid: &vk::SubresourceLayout,
      requirements: &vk::MemoryRequirements,
      own: bool,
@@ -742,8 +698,8 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
  ) -> Option<OverCause> {
      let Bind::InPlace {
          base,
-@@ -6297,21 +6313,95 @@ fn host_sub_import_range(
-     Some((import_start, import_end - import_start, offset - import_start))
+@@ -6751,21 +6766,95 @@ fn host_sub_import_range(
+     ))
  }
  
 +/// Maximum length of a host-imported block for which we cache one whole-block `[0, block_len)`
@@ -845,7 +801,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
          Some(OverCause::ImageMemory) => {}
          Some(cause) => return Err(cause),
      }
-@@ -6348,15 +6438,16 @@ fn explicit_in_block_plan(
+@@ -6803,15 +6892,16 @@ fn explicit_in_block_plan(
      let Some(&(_, page_align)) = core.imports.host.as_ref() else {
          return Err(OverCause::ImageMemory);
      };
@@ -871,7 +827,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
  }
  
  /// Re-imports `[import_start, import_start + import_len)` of a non-coherent host-memory block's
-@@ -6418,7 +6509,7 @@ unsafe fn explicit_host_import(
+@@ -6873,7 +6963,7 @@ unsafe fn explicit_host_import(
  /// dedicated dma-buf re-import bound at 0, or at `0` for an in-block image bound at `base + at`,
  /// its rows `bytes_per_row` apart; the driver reads no size
  /// (`VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267`).
@@ -880,7 +836,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      let Bind::InPlace {
          explicit,
          base,
-@@ -6469,7 +6560,7 @@ fn explicit_info<'a>(
+@@ -6924,7 +7014,7 @@ fn explicit_info<'a>(
  /// Whether the explicit `DRM_FORMAT_MOD_LINEAR` image of `bind`, a render target's, has its plane,
  /// as the device laid it (`laid`, [`explicit_image`]), end past its `reach` ([`in_reach`]): a
  /// store, a clear or a resolve may write back any byte of it ([`OverCause::RenderReach`]).
@@ -889,7 +845,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      let Bind::InPlace { reach, .. } = bind else {
          return false;
      };
-@@ -6530,7 +6621,7 @@ fn over_import_bound(core: &Core) -> u64 {
+@@ -6985,7 +7075,7 @@ fn over_import_bound(core: &Core) -> u64 {
  unsafe fn explicit_image(
      core: &Core,
      info: &vk::ImageCreateInfo,
@@ -898,7 +854,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      unit: Option<CopyUnit>,
  ) -> Result<(vk::Image, vk::SubresourceLayout), Unmade> {
      let unfit = |cause| Err(Unmade::Unfit(OverCause::PlaneLayout(cause)));
-@@ -6663,7 +6754,7 @@ unsafe fn explicit_fit(
+@@ -7118,7 +7208,7 @@ unsafe fn explicit_fit(
      d: &TextureDescriptor,
      shape: &Shape,
      plan: &Plan,
@@ -907,7 +863,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      fd: i32,
  ) -> Result<(), Unmade> {
      let Bind::InPlace { block_len, .. } = bind else {
-@@ -6883,8 +6974,8 @@ unsafe fn over_allocate(
+@@ -7338,8 +7428,8 @@ unsafe fn over_allocate(
  }
  
  /// A texture over a buffer in place, as [`over_bind`] lays it.
@@ -918,53 +874,46 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      /// Over an import (a dma-buf's one import, or host memory's), the import's buffer and the
      /// image's offset in it: the range its move home keeps.
      acquired: Option<(vk::Buffer, u64)>,
-@@ -6898,18 +6989,23 @@ struct OverBind {
- /// in place in the memory `laid` names ([`check_over`]): its linear image's [`Bind::InPlace`] in
- /// the bytes shaders reach, a Managed buffer's device copy where it has one, in the memory type
- /// of their memory, or the import's type and for its handle over a dma-buf's import.
+@@ -7352,14 +7442,14 @@ struct OverBind {
+ /// Where a texture of `d` and `usage` over the buffer of `ground` at `offset`, rows
+ /// `bytes_per_row` apart, lies in place in the memory `laid` names ([`check_over`]): its linear
+ /// image's [`Bind::InPlace`] in the bytes shaders reach, for the import's handle over an import.
 -fn over_bind(
 +fn over_bind<'a>(
-     core: &Core,
      d: &TextureDescriptor,
      usage: TextureUsage,
      plan: &Plan,
--    buffer: &Buffer,
-+    buffer: &'a Buffer,
+-    ground: &Ground,
++    ground: &Ground<'a>,
      (offset, bytes_per_row): (u64, u64),
-     laid: Option<Laid>,
+     laid: Laid,
 -) -> OverBind {
--    let (memory, class, at) = match buffer.held() {
--        (_, Some(copy)) => (copy.memory(), MemoryClass::Private, copy.offset()),
--        (block, None) => (&block.memory, block.memory.class, buffer.offset()),
 +) -> OverBind<'a> {
-+    let (block_ref, memory, class, at) = match buffer.held() {
-+        (_, Some(copy)) => (None, copy.memory(), MemoryClass::Private, copy.offset()),
-+        (block, None) => (
-+            Some(block.as_ref()),
-+            &block.memory,
-+            block.memory.class,
-+            buffer.offset(),
-+        ),
+     let at = ground.at + offset;
+     let rows = u64::from(d.height) * bytes_per_row;
+     let reach = render_reach(rows, ground.length - offset);
+@@ -7369,9 +7459,11 @@ fn over_bind(
+         Laid::HostMemory { explicit: true } => Explicit::InBlock,
+         _ => dma_buf.map_or(Explicit::None, Explicit::DmaBuf),
      };
-     let (memory_type, handle, acquired) = match laid {
-         Some(laid @ (Laid::DmaBuf { memory_type, .. } | Laid::HostMemory { memory_type, .. })) => {
-@@ -6932,6 +7028,7 @@ fn over_bind(
-     let host = matches!(laid, Some(Laid::HostMemory { .. }))
-         .then(|| memory.mapping.map(Mapping::get))
-         .flatten();
-+    let host_block = host.and(block_ref);
+-    let host = ground
++    let host_block = ground
+         .host
+         .filter(|_| matches!(laid, Laid::HostMemory { .. }));
++    let host = host_block.and_then(|block| block.memory.mapping.map(Mapping::get));
++    let host_block = host.and(host_block);
      OverBind {
          bind: Bind::InPlace {
-             memory: memory.device_memory(),
-@@ -6946,6 +7043,7 @@ fn over_bind(
+             memory: ground.memory,
+@@ -7386,6 +7478,7 @@ fn over_bind(
              restore_limit,
              explicit,
              host,
 +            host_block,
          },
-         acquired,
-         span,
-@@ -7013,7 +7111,7 @@ enum Explicit {
+         acquired: (laid.handle()).map(|_| (ground.buffer, ground.base + at)),
+         span: dma_buf.map(|_| reach),
+@@ -7455,7 +7548,7 @@ enum Explicit {
  
  /// Where [`make`] binds the image.
  #[derive(Clone, Copy)]
@@ -973,7 +922,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      /// A place in a texture block, or memory of its own.
      Pooled,
      /// Dedicated `LAZILY_ALLOCATED` allocation for a transient `Memoryless` attachment.
-@@ -7036,6 +7134,7 @@ enum Bind {
+@@ -7478,6 +7571,7 @@ enum Bind {
          restore_limit: Option<u64>,
          explicit: Explicit,
          host: Option<std::ptr::NonNull<u8>>,
@@ -981,7 +930,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      },
      /// `offset` in `heap`, whose block of `block_len` bytes and of the memory class `class` lies
      /// at `base` in the allocation `memory`.
-@@ -7190,7 +7289,7 @@ impl Made {
+@@ -7633,7 +7727,7 @@ impl Made {
          d: &TextureDescriptor,
          shape: &Shape,
          plan: &Plan,
@@ -990,7 +939,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
      ) -> Result<Objects, Unmade> {
          let device = &core.device;
          let mut list = plan.format_list();
-@@ -7298,8 +7397,10 @@ impl Made {
+@@ -7742,8 +7836,10 @@ impl Made {
              explicit: Explicit::InBlock,
              memory,
              base,
@@ -1001,7 +950,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
              ..
          } = bind
          {
-@@ -7307,11 +7408,34 @@ impl Made {
+@@ -7751,11 +7847,34 @@ impl Made {
              let plan = match laid.as_ref() {
                  Some(laid) => explicit_in_block_plan(core, laid, &requirements, own, bind)
                      .map_err(Unmade::Unfit)?,
@@ -1039,7 +988,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
                      let Some(host) = host else {
                          return Err(Unmade::Unfit(OverCause::ImageMemory));
                      };
-@@ -12723,7 +12847,7 @@ mod explicit_in_block_tests {
+@@ -13588,7 +13707,7 @@ mod explicit_in_block_tests {
          block_len: u64,
          reach: Option<u64>,
          restore_limit: Option<u64>,
@@ -1048,7 +997,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
          Bind::InPlace {
              memory: vk::DeviceMemory::null(),
              base: 0,
-@@ -12736,6 +12860,7 @@ mod explicit_in_block_tests {
+@@ -13601,6 +13720,7 @@ mod explicit_in_block_tests {
              restore_limit,
              explicit: Explicit::InBlock,
              host: None,
@@ -1056,7 +1005,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
          }
      }
  
-@@ -12757,6 +12882,7 @@ mod explicit_in_block_tests {
+@@ -13622,6 +13742,7 @@ mod explicit_in_block_tests {
              restore_limit: None,
              explicit: Explicit::DmaBuf(3),
              host: None,
@@ -1064,7 +1013,7 @@ index 80a7ba58c3270b80e5d227f111da547e04f7e5f6..cfac1d9eb40f713e083f0c01b468e5d7
          };
          let [plane] = explicit_planes(dma_buf).expect("dma-buf explicit plane");
          assert_eq!(
-@@ -12936,4 +13062,76 @@ mod explicit_in_block_tests {
+@@ -13801,4 +13922,76 @@ mod explicit_in_block_tests {
          // Unaligned block_len where rounding end up to page_align exceeds block_len: rejected.
          assert_eq!(host_sub_import_range(0, 100, 2000, 4096), None);
      }

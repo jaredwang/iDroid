@@ -7,14 +7,14 @@ Subject: [PATCH] rt_swapchain: drain previous presented frame before WSI and
 Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
- .../src/rt_platform/swapchain.rs              | 32 ++++++++++++++++++-
- 1 file changed, 31 insertions(+), 1 deletion(-)
+ .../src/rt_platform/swapchain.rs              | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
-index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..f93f8ab0370fbc88129985d4d716eb71c8eb331e 100644
+index 1bb4c0e7264d97c648c479489982466061c6e484..7f5fac9523e802567ba96fb709825912168cbc5a 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
-@@ -311,6 +311,11 @@ pub struct RtSwapchain {
+@@ -374,6 +374,11 @@ pub struct RtSwapchain {
      /// ([`RtSwapchain::wait_idle`]), made at the first such wait; unsignalled, with nothing
      /// pending on it, between waits.
      drained: Option<vk::Fence>,
@@ -26,7 +26,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..f93f8ab0370fbc88129985d4d716eb71
  }
  
  impl std::fmt::Debug for RtSwapchain {
-@@ -426,6 +431,7 @@ impl RtSwapchain {
+@@ -491,6 +496,7 @@ impl RtSwapchain {
              told: None,
              settling: None,
              drained: None,
@@ -34,12 +34,12 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..f93f8ab0370fbc88129985d4d716eb71
          })
      }
  
-@@ -810,8 +816,26 @@ impl RtSwapchain {
+@@ -960,8 +966,26 @@ impl RtSwapchain {
          }
          if self.device.is_lost() {
              // Lost since the take: nothing is presented (the module doc, "A lost device").
 +            self.last_presented = None;
-             return false;
+             return Present::Nothing;
          }
 +        // Drain the previous presented frame's command buffer before taking WSI and rt's queue
 +        // lock so WSI back-pressure does not block inside `vkQueuePresentKHR` while holding
@@ -55,27 +55,23 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..f93f8ab0370fbc88129985d4d716eb71
 +            let _ = prev.wait_until_completed();
 +            prev_wait.end("window-prev-present");
 +            if self.device.is_lost() {
-+                return false;
++                return Present::Nothing;
 +            }
 +        }
          let waits = [image.ready];
          let chains = [chain.raw];
          let indices = [index];
-@@ -875,7 +899,12 @@ impl RtSwapchain {
-             fences.presented(image.presented, fence, presented);
-         }
+@@ -1023,6 +1047,9 @@ impl RtSwapchain {
          match presented {
--            Ok(suboptimal) => self.stale |= suboptimal,
-+            Ok(suboptimal) => {
-+                self.stale |= suboptimal;
+             Ok(suboptimal) => {
+                 self.stale |= suboptimal;
 +                if !self.device.is_lost() {
 +                    self.last_presented = Some(raw);
 +                }
-+            }
-             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
-             Err(e) => {
-                 self.note("vkQueuePresentKHR", e);
-@@ -927,6 +956,7 @@ impl RtSwapchain {
+                 return Present::Taken;
+             }
+             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {}
+@@ -1076,6 +1103,7 @@ impl RtSwapchain {
      /// home run ([`RtSwapchain::settle_acquired`]), waiting on nothing else; its images' textures
      /// and semaphores stay until [`RtSwapchain::destroy`].
      fn retire(&mut self) -> Option<Chain> {

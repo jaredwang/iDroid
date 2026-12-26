@@ -1155,6 +1155,7 @@ class FrameHint {
     if (ranked.empty()) {
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = nullptr;
+      guest_target_ns_ = 0;
       guest_tids_.clear();
       return;
     }
@@ -1176,6 +1177,7 @@ class FrameHint {
       if (ranked.empty()) {
         if (guest_session_) seams_.close(guest_session_);
         guest_session_ = nullptr;
+        guest_target_ns_ = 0;
         guest_tids_.clear();
         return;
       }

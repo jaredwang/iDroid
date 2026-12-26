@@ -21,10 +21,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  3 files changed, 19 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/core/platform/command.rs b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
-index 605c519afebe323986fb4d8680f783da5cfe9cbb..725e9fe23b4fc86f3c3beb5385bf3d51a75e79b6 100644
+index 6dc8b571cbeb4f9621db056ff480d76a5b4b52c4..76fea70ea4ff3c7d2b6e73c2d377965b30b75368 100644
 --- a/crates/reims-vgpu-vulkan/src/core/platform/command.rs
 +++ b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
-@@ -517,4 +517,9 @@ pub trait CommandBuffer<P: Platform>: Handle {
+@@ -501,4 +501,9 @@ pub trait CommandBuffer<P: Platform>: Handle {
      fn names_work(&self, names: &Arc<WorkNames>) {
          let _ = names;
      }
@@ -35,10 +35,10 @@ index 605c519afebe323986fb4d8680f783da5cfe9cbb..725e9fe23b4fc86f3c3beb5385bf3d51
 +    fn host_buffers_frozen(&self) {}
  }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-index 496c0b2baaf203270bd71e45a3e91d273d89446f..1841bfb8406fa5e48b9411dec0cdb11a1dc268dc 100644
+index 0176e2b112f1760f4adc7086120a150f004e5ea8..074bac2b0b7e82cb1f5e661f76298003960d6a5a 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-@@ -606,6 +606,9 @@ pub struct RtCommandBuffer {
+@@ -658,6 +658,9 @@ pub struct RtCommandBuffer {
      /// Pure read-only [`Kind::Merges`] chunks already synced by earlier committed parts of the
      /// same guest command buffer, shared across [`Self::next_part`] and cleared on event waits.
      part_synced: super::copied::PartSynced,
@@ -48,15 +48,15 @@ index 496c0b2baaf203270bd71e45a3e91d273d89446f..1841bfb8406fa5e48b9411dec0cdb11a
  }
  
  /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
-@@ -942,6 +945,7 @@ impl RtCommandBuffer {
-             parts: Arc::default(),
-             cut: AtomicBool::new(false),
+@@ -1000,6 +1003,7 @@ impl RtCommandBuffer {
+             #[cfg(test)]
+             unrun: AtomicBool::new(false),
              part_synced: super::copied::PartSynced::default(),
 +            host_buffers_frozen: AtomicBool::new(false),
          }
      }
  
-@@ -1047,6 +1051,10 @@ impl RtCommandBuffer {
+@@ -1113,6 +1117,10 @@ impl RtCommandBuffer {
                  if let Some(work) = self.failure.work.get() {
                      let _ = part.failure.work.set(Arc::clone(work));
                  }
@@ -67,7 +67,7 @@ index 496c0b2baaf203270bd71e45a3e91d273d89446f..1841bfb8406fa5e48b9411dec0cdb11a
                  Some(RtObj::new(part))
              }
              Err(error) => {
-@@ -1966,6 +1974,11 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+@@ -2092,6 +2100,11 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
      fn names_work(&self, names: &Arc<WorkNames>) {
          let _ = self.failure.work.set(Arc::clone(names));
      }
@@ -80,14 +80,14 @@ index 496c0b2baaf203270bd71e45a3e91d273d89446f..1841bfb8406fa5e48b9411dec0cdb11a
  
  #[cfg(test)]
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index afaa7fc52f6665e7f67fd802d9b931813c20419a..29d13d404061a09d0c7a65b5c95c75b2669bfb42 100644
+index e173438a12aaa105fb027098bdc2b75de933e14f..bff9281f7282a3bf8e8e00b24fb018483bf38af2 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -2299,6 +2299,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2423,6 +2423,7 @@ impl<P: Platform> GraphicsDecoder<P> {
          // it in flight ([`WorkNames`]).
          let work_names = Arc::new(WorkNames::new(m.cb_obj_id));
          cb.names_work(&work_names);
 +        cb.host_buffers_frozen();
-         super::work::command_buffer(self.context);
-         let in_flight = InFlight::new(&counts.in_flight, &counts.out);
-         // Its queue's commit marks rise to it, where its begin on a queue's service thread did
+         // Those bytes start for the GPU now, where they are many, rather than after its walk.
+         let early_copy = self.copy_uploads_early(
+             queue,

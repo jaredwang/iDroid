@@ -20,10 +20,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  2 files changed, 153 insertions(+), 19 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b683885dd9 100644
+index a70b5a1ddefad5a08777044e241e4f545e393a81..0c0dc5c2d09f3b5d9f67319a2c811d6708f47b08 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -1502,11 +1502,13 @@ impl<P: Platform> SurfaceCache<P> {
+@@ -1603,11 +1603,13 @@ impl<P: Platform> SurfaceCache<P> {
      /// The bytes a copy of the cache out to its pages moves where it goes straight from its dirty
      /// shapes, with none through its buffer (the module doc, "Straight downloads"): the rows of
      /// the dirty shapes, sorted and apart, which the pages take; and the bytes of the surface the
@@ -42,7 +42,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b6
      fn straight_out(&self, piece: u64) -> Option<StraightOut> {
          // The largest texel's bytes: a piece's bytes from a multiple of it keep every shape's
          // rows whole texels from the piece's first byte.
-@@ -1558,24 +1560,55 @@ impl<P: Platform> SurfaceCache<P> {
+@@ -1659,24 +1661,55 @@ impl<P: Platform> SurfaceCache<P> {
              });
          }
          let extent = extent?;
@@ -105,7 +105,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b6
          };
          Some(StraightOut { cpu, gpu })
      }
-@@ -1585,8 +1618,9 @@ impl<P: Platform> SurfaceCache<P> {
+@@ -1686,8 +1719,9 @@ impl<P: Platform> SurfaceCache<P> {
  struct StraightOut {
      /// The dirty shapes' rows, sorted and apart: what the pages take.
      cpu: Vec<Range<u64>>,
@@ -117,7 +117,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b6
  }
  
  /// A copy of a cache into its pages on the transfer queue ([`SurfaceCaches::write_back`]): the
-@@ -14268,6 +14302,29 @@ fn pack(ranges: impl IntoIterator<Item = Range<u64>>, piece: u64) -> Packed {
+@@ -15028,6 +15062,29 @@ fn pack(ranges: impl IntoIterator<Item = Range<u64>>, piece: u64) -> Packed {
      Packed { lens, places }
  }
  
@@ -147,7 +147,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b6
  /// Of `spans`, ascending and apart, the parts that lie in each of `places`, in their order, as
  /// [`pack`] made them: each with the place's piece and the offset there of its first byte, and
  /// the index in `spans` of the span it is of.
-@@ -15457,7 +15514,7 @@ fn copy_on<P: Platform>(
+@@ -16217,7 +16274,7 @@ fn copy_on<P: Platform>(
          // ([`SurfaceCache::past_in_place`]).
          let out = match (&cache.pages, way) {
              (Some(CachePages::Copied(_)), Way::Out) => match straight {
@@ -156,7 +156,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b6
                  None => Some(cache.out_bytes(counts, timed)),
              },
              _ => None,
-@@ -15469,15 +15526,20 @@ fn copy_on<P: Platform>(
+@@ -16229,15 +16286,20 @@ fn copy_on<P: Platform>(
          moved |= nothing;
          // The bytes the copy moves, laid back to back in pieces of at most rt's unit ([`pack`]):
          // a fill's, all of the surface's; a copy out's the record narrows, the record's alone,
@@ -180,7 +180,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b6
              (Some(CachePages::Copied(_)), _, _) if !nothing => {
                  match out.as_ref().and_then(|(_, gpu)| gpu.as_deref()) {
                      Some(spans) => Some(pack(spans.iter().cloned(), spares.piece)),
-@@ -15493,7 +15555,7 @@ fn copy_on<P: Platform>(
+@@ -16253,7 +16315,7 @@ fn copy_on<P: Platform>(
          // A copy out longer than the pieces it circulates takes those alone ([`Rounds`]).
          let mut rounds = match (rounds_on, &packed, &cache.pages, way) {
              (Some(queues), Some(packed), Some(CachePages::Copied(_)), Way::Out)
@@ -190,10 +190,10 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..9fb47aa6ba715d810c790cff93d232b6
                  rounds::<P>(device, queues)?
              }
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-index a3094577a0e02b937ee154c9b7681eaf1fcf6b10..cf8dc0a8e9959f137152014e572131ca06611287 100644
+index 7a9565aff331767c9e440cd4f955e1024b6a7468..b25cf62dcf727cf42646eeee893a45cb04e36f11 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
-@@ -8222,4 +8222,76 @@ mod tests {
+@@ -9562,4 +9562,76 @@ mod tests {
          let counts = r.dec.caches().counts();
          assert_eq!((counts.synchronized, counts.buffer_refills), (1, 1));
      }

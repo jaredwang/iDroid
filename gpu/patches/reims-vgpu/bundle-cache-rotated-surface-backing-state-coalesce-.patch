@@ -29,13 +29,13 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  5 files changed, 519 insertions(+), 41 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8070f557f 100644
+index ef3c999f2265069d17162bb8bbe112b8c3d884c7..2822145adf5df8fdb21f5411a47b6176daac02ee 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -1811,12 +1811,15 @@ - (void)rgfxNoteAttachmentTransferFailure;
- - (void)rgfxNoteUnsupportedViewportTransform;
- - (void)rgfxLetRegionWorkGo;
+@@ -1916,12 +1916,15 @@ - (void)rgfxLetRegionWorkGo;
  - (void)rgfxTakeStopped;
+ // A new encoder's entry in the buffer's error, or nil where its descriptor did not ask for them.
+ - (RgfxEncoderInfo *)rgfxNewEncoderInfo;
 +- (NSMutableArray *)rgfxRotatedPending;
 +- (void)rgfxFlushRotatedStores;
  @end
@@ -48,7 +48,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  // The pass's multisampled colour attachments without a resolve texture, which the private
  // setColorResolveTexture:...atIndex: can still give one.
  - (void)rgfxNoteLateResolves:(MTLRenderPassDescriptor *)pass;
-@@ -2118,6 +2121,9 @@ @implementation RgfxCmdBuffer {
+@@ -2257,6 +2260,9 @@ @implementation RgfxCmdBuffer {
  	NSMutableArray *_completedWaiters;
  	bool _scheduledWaitersDone;
  	bool _completedWaitersDone;
@@ -58,7 +58,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	// When it reached each stage, in mach_absolute_time's units, for profilingResults: its
  	// creation always, the rest where profiling is enabled then (rgfxNoteStage:).
  	std::atomic<uint64_t> _stageTimes[kRgfxStageCount];
-@@ -2232,6 +2238,19 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2364,6 +2370,19 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  	                         @"A command encoder is already encoding to this command buffer");
  }
  
@@ -78,7 +78,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
      (MTLRenderPassDescriptor *)renderPassDescriptor
  {
-@@ -2248,8 +2267,13 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2380,8 +2399,13 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  		return nil;
  	MTLRenderPassDescriptor *asked = renderPassDescriptor;
  	MTLRenderPassDescriptor *stores = nil;
@@ -94,7 +94,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	RgfxSeparateDepthStencil *dsStores = nil;
  	renderPassDescriptor = rgfxSeparateDepthStencilPrepare(self, renderPassDescriptor, &dsStores);
  	if (renderPassDescriptor == nil)
-@@ -2270,8 +2294,10 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2403,8 +2427,10 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  	                                                                           device:self.device];
  	[enc rgfxSetCommandBuffer:self];
  	[enc rgfxSetUploads:_uploads];
@@ -106,7 +106,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	if (dsStores != nil)
  		enc.rgfxSeparateDepthStencil = dsStores;
  	[enc rgfxNoteLateResolves:asked];
-@@ -2283,6 +2309,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2416,6 +2442,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  - (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder
  {
  	[self rgfxEndAtSecondEncoder:"computeCommandEncoder"];
@@ -114,7 +114,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	_encoder->beginComputePass();
  	RgfxComputeCommandEncoder *enc = [[RgfxComputeCommandEncoder alloc] initWithEncoder:_encoder
  	                                                                             device:self.device];
-@@ -2303,6 +2330,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2436,6 +2463,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
      (MTLDispatchType)dispatchType
  {
  	[self rgfxEndAtSecondEncoder:"computeCommandEncoderWithDispatchType:"];
@@ -122,7 +122,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	_encoder->beginComputePass(static_cast<uint32_t>(dispatchType));
  	RgfxComputeCommandEncoder *enc = [[RgfxComputeCommandEncoder alloc] initWithEncoder:_encoder
  	                                                                             device:self.device];
-@@ -2323,6 +2351,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+@@ -2456,6 +2484,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
                          chroma:(id<MTLTexture>)chroma
                      outputRows:(uint32_t)outputRows
  {
@@ -130,7 +130,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	_encoder->beginVideoPass(session);
  	const uint64_t bitstreamId = rgfxReads(_encoder, bitstream);
  	rgfxIOSurfaceNoteWrite(_encoder, luma);
-@@ -2357,6 +2386,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+@@ -2490,6 +2519,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
                          chroma:(id<MTLTexture>)chroma
                          output:(id<MTLBuffer>)output
  {
@@ -138,7 +138,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	_encoder->beginVideoPass(session);
  	body.source_luma_texture_obj_id = rgfxReads(_encoder, luma);
  	body.source_chroma_texture_obj_id = rgfxReads(_encoder, chroma);
-@@ -2371,6 +2401,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+@@ -2504,6 +2534,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
  - (nullable id<MTLBlitCommandEncoder>)blitCommandEncoder
  {
  	[self rgfxEndAtSecondEncoder:"blitCommandEncoder"];
@@ -146,7 +146,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	_encoder->beginBlitPass();
  	RgfxBlitCommandEncoder *enc = [[RgfxBlitCommandEncoder alloc] initWithEncoder:_encoder
  	                                                                       device:self.device];
-@@ -2396,7 +2427,10 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+@@ -2529,7 +2560,10 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	MTLRenderPassDescriptor *stores = nil;
@@ -158,7 +158,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	RgfxSeparateDepthStencil *dsStores = nil;
  	renderPassDescriptor = rgfxSeparateDepthStencilPrepare(self, renderPassDescriptor, &dsStores);
  	if (renderPassDescriptor == nil)
-@@ -2493,6 +2527,7 @@ - (void)commit
+@@ -2650,6 +2684,7 @@ - (void)commit
  			                         @"commit command buffer with uncommitted encoder");
  		_committed = YES;
  	}
@@ -166,15 +166,15 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	// Not enqueued before, it is now, behind every buffer enqueued before it.
  	[_queue rgfxEnqueue:self];
  	_kernelStart.store(rgfxHostTime());
-@@ -3632,6 +3667,7 @@ - (void)rgfxEndAtOpenEncoder:(const char *)call
- - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+@@ -3815,6 +3850,7 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(ui
+ - (void)rgfxEncodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
  {
  	[self rgfxEndAtOpenEncoder:"encodeWaitForEvent:value:"];
 +	[self rgfxFlushRotatedStores];
  	// The work encoded after this waits, on the host's GPU, until the event reaches `value`:
  	// signalled by another command buffer, or, for a shared event, set by the CPU.
  	uint64_t obj = [self rgfxEventOf:event op:"encodeWaitForEvent" value:value];
-@@ -3644,6 +3680,7 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+@@ -3827,6 +3863,7 @@ - (void)rgfxEncodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
  - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
  {
  	[self rgfxEndAtOpenEncoder:"encodeSignalEvent:value:"];
@@ -182,7 +182,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	// The host signals it once the work encoded before this is done; a shared event's value
  	// reaches this process as the host's event reaches it, where the buffer has work after this,
  	// else once the buffer finishes, and always ahead of its completion (RGFX_EVT_EVENT_SIGNALLED,
-@@ -4454,6 +4491,10 @@ @implementation RgfxRenderCommandEncoder {
+@@ -4675,6 +4712,10 @@ @implementation RgfxRenderCommandEncoder {
  	// resolve and store each was given, and which resolves are y-inverted, by index.
  	MTLRenderPassDescriptor *_lateResolves;
  	uint8_t _lateYInvert;
@@ -193,7 +193,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  }
  
  - (void)rgfxNoteDrawWrites
-@@ -4462,6 +4503,24 @@ - (void)rgfxNoteDrawWrites
+@@ -4683,6 +4724,24 @@ - (void)rgfxNoteDrawWrites
  	_fragmentSurfaces.noteWrites(_enc, _air.fragment);
  	_objectSurfaces.noteWrites(_enc, _air.object);
  	_meshSurfaces.noteWrites(_enc, _air.mesh);
@@ -217,8 +217,8 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
 +	}
  }
  
- - (void)rgfxSetUploads:(std::shared_ptr<RgfxUploadArena>)uploads
-@@ -4584,7 +4643,9 @@ - (void)endEncoding
+ - (void)rgfxNoteIndirectWrites
+@@ -4820,7 +4879,9 @@ - (void)endEncoding
  		_uploads->release(_uploadCursor);
  	// Only an encoder of a whole pass has stores, never a parallel sub-encoder.
  	if (_rgfxRotatedStores != nil) {
@@ -229,7 +229,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  		_rgfxRotatedStores = nil;
  	}
  	if (_rgfxSeparateDepthStencil != nil) {
-@@ -4745,16 +4806,48 @@ - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
+@@ -4982,16 +5043,48 @@ - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
  }
  - (void)setScissorRect:(MTLScissorRect)rect
  {
@@ -278,25 +278,25 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  	}
  	_enc->renderSetScissorRects(elems.empty() ? nullptr : elems.data(),
  	                            static_cast<uint32_t>(count));
-@@ -5471,6 +5564,8 @@ - (void)useHeaps:(const id<MTLHeap> __nonnull[__nonnull])heaps
+@@ -5708,6 +5801,8 @@ - (void)useHeaps:(const id<MTLHeap> __nonnull[__nonnull])heaps
  - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                        withRange:(NSRange)executionRange
  {
 +	if (_rgfxRotatedStores != nil)
 +		_rgfxRotatedDirty.full = true;
  	executionRange = RgfxIcbClamp(indirectCommandBuffer, executionRange);
+ 	[self rgfxNoteIndirectWrites];
  	_enc->renderExecuteCommandsInBuffer(rgfxNamed(_enc, indirectCommandBuffer), executionRange.location,
- 	                                    executionRange.length);
-@@ -5479,6 +5574,8 @@ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuf
-                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+@@ -5718,6 +5813,8 @@ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuf
             indirectBufferOffset:(NSUInteger)indirectBufferOffset
  {
+ 	[self rgfxNoteIndirectWrites];
 +	if (_rgfxRotatedStores != nil)
 +		_rgfxRotatedDirty.full = true;
  	_enc->renderExecuteCommandsIndirect(rgfxNamed(_enc, indirectCommandbuffer), rgfxReads(_enc, indirectRangeBuffer),
  	                                    indirectBufferOffset);
  }
-@@ -7667,7 +7764,8 @@ - (void)endEncoding
+@@ -7923,7 +8020,8 @@ - (void)endEncoding
  			_enc->renderUpdateFence(_barrier.fences[_barrier.slot], kRgfxBarrierRenderStages);
  		_enc->endEncoder();
  		if (_rgfxRotatedStores != nil) {
@@ -307,7 +307,7 @@ index 7e8a162144392879377059289ee197e84d69cb21..599c1c67cbb93b6c75c49341fe2d1dd8
  		}
  		if (_rgfxSeparateDepthStencil != nil) {
 diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
-index c2c47f6bb6d70a26fe6a70fde81cd1e5af042450..9fea7bc0694ea095b2312e9143a7ec262c012eea 100644
+index 6740d573b27d939b9e86b787a470e8253d2a6df3..5490b9fb45b5215eeea3b52fa579ee60eed2db67 100644
 --- a/guest/bundle/src/RgfxIOSurface.mm
 +++ b/guest/bundle/src/RgfxIOSurface.mm
 @@ -3,6 +3,7 @@
@@ -318,7 +318,7 @@ index c2c47f6bb6d70a26fe6a70fde81cd1e5af042450..9fea7bc0694ea095b2312e9143a7ec26
  #include "RgfxLog.hpp"
  #include "RgfxLogOnce.hpp"
  
-@@ -2109,6 +2110,7 @@ void rgfxIOSurfaceNoteWrite(RgfxEncoder *enc, __unsafe_unretained id texture)
+@@ -2164,6 +2165,7 @@ void rgfxIOSurfaceNoteWrite(RgfxEncoder *enc, __unsafe_unretained id texture)
  {
  	if (enc == nullptr)
  		return;
@@ -911,7 +911,7 @@ index ff59a494ddae120a481b430c293ff85983d08c9a..350daff7f0f08d11821f5818402f76b6
  }
  
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index 669aad840caf300c7e7930d813fb6c9fe75ff660..56e1ecebbff9d10270e2c219448d13f5799efc78 100644
+index 7c5979803c5968a35037195612e9eb0cdb11b786..9313189f3443c14fcd899372529e482edb8afab4 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
 @@ -3,6 +3,7 @@
@@ -922,7 +922,7 @@ index 669aad840caf300c7e7930d813fb6c9fe75ff660..56e1ecebbff9d10270e2c219448d13f5
  #import "RgfxPvrtc.h"
  
  #import <IOSurface/IOSurfaceRef.h>
-@@ -2697,6 +2698,7 @@ - (void)replaceRegion:(MTLRegion)region
+@@ -2785,6 +2786,7 @@ - (void)replaceRegion:(MTLRegion)region
  		return;
  	}
  	default:

@@ -7,7 +7,7 @@ import java.nio.ByteBuffer;
 /** PanelLink holds its lock through selection and removal of a batch. */
 final class PanelOutbox {
     private static final int SENSOR = 0x4E534449;  // 'IDSN'
-    static final int ORIENTATION = 5, AMBIENT_LIGHT = 6, COMPASS_MOTION = 7, PROXIMITY = 8;
+    static final int ORIENTATION = 5, AMBIENT_LIGHT = 6, COMPASS_MOTION = 7, PROXIMITY = 14;
 
     enum Text {
         NONE, CHORD, KEY;

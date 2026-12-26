@@ -16,10 +16,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
-index 918a94665508f8b46389b2b8f4d6ee5a82c27041..3a2e20a458fc0a4113d0629ec913476ecee60928 100644
+index 414911ab4226004c9182512feae2676e0d334264..56a4b21ee7e8413bc2feb2689b3f739e4fc4fbdd 100644
 --- a/crates/metal2vulkan-runtime/src/kernel_map.rs
 +++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
-@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
+@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
  
  /// The entries the map holds at most.

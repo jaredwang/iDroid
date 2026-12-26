@@ -149,6 +149,14 @@
   - **修复**：**[kernel/proc.cpp](kernel/proc.cpp)** 可用内存不少于 2.5 GB 时视为充足，只在扩展超过 48 个时清理，报给 iOS 的等级不低于 25；真要清理时小组件先于海报/壁纸。低于 2.5 GB 时的阈值不变。
   - **验证**：`locktest` 通过；重启 iDroid 后约 7 分钟清理 0 次（此前开机即 16 次）。
 
+### 17. 2026-12-26：合并上游 main（ae40c0d2）；动态渲染耗尽 gpu-host 的内存映射
+- **合并**：上游 319 个提交。传感器编号沿用上游的 8 = 定位，距离改为 14、气压计改为 15；jetsam 采用上游的 swap/闲置回收策略，内存充足（≥ 2.5 GB）时仍不因 swap 清理小组件和守护进程。
+- **gpu-host 崩溃**：
+  - **起因**：上游允许没有 attachment feedback loop 的设备使用 tile image 读取，本机因此从 render pass 对象改走动态渲染。本机驱动（r56p0）会留住 `vkCmdBeginRendering` 分配的 72 KiB 内存块：开关两次相机后达 1.8 万块；一次运行中 gpu-host 在 100 秒后因映射数用尽（`mmap` ENOMEM）退出，画面全黑。
+  - **修复**：`gpu/patches/metal2vulkan` 新增一行 `DriverBug::TileImageColorRead`，只匹配这个驱动构建，退回 render pass 对象。独立的小程序未能复现，触发条件仍不清楚。
+  - **验证**：同样操作后为 409 块；滑动 96 fps（合并前 94），开关 App 62 fps（合并前 67），各测一次。
+- **注意**：上游另有一行针对同一驱动构建关闭 AFBC 压缩（`OptimalColorAfbc`，为 macOS 窗口的黑条），本机同样生效。
+
 ## 三、现存问题清单（Known / Open Issues）
 
 ### 1. 小米 18 Fold 展开态内屏（`1878×2670`）与动态折叠切换（已实现基础双屏 + 实时铰链，持续调优中）

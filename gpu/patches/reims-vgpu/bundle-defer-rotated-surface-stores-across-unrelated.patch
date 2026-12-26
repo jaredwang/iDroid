@@ -16,18 +16,18 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  6 files changed, 395 insertions(+), 12 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0dfee2f85 100644
+index 2822145adf5df8fdb21f5411a47b6176daac02ee..f9fb4d8d69a9a46df8c65bdfd710d090900209af 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -1813,6 +1813,7 @@ - (void)rgfxLetRegionWorkGo;
- - (void)rgfxTakeStopped;
+@@ -1918,6 +1918,7 @@ - (void)rgfxTakeStopped;
+ - (RgfxEncoderInfo *)rgfxNewEncoderInfo;
  - (NSMutableArray *)rgfxRotatedPending;
  - (void)rgfxFlushRotatedStores;
 +- (BOOL)rgfxHasResidencySets;
  @end
  
  // The encoders' inline bytes go to their command buffer's upload arena, handed over as the
-@@ -1820,6 +1821,7 @@ - (void)rgfxFlushRotatedStores;
+@@ -1925,6 +1926,7 @@ - (void)rgfxFlushRotatedStores;
  @interface RgfxRenderCommandEncoder ()
  @property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
  @property(nonatomic, assign) uint8_t rgfxRotatedFullMask;
@@ -35,7 +35,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  // The pass's multisampled colour attachments without a resolve texture, which the private
  // setColorResolveTexture:...atIndex: can still give one.
  - (void)rgfxNoteLateResolves:(MTLRenderPassDescriptor *)pass;
-@@ -2124,6 +2126,8 @@ @implementation RgfxCmdBuffer {
+@@ -2263,6 +2265,8 @@ @implementation RgfxCmdBuffer {
  	// Deferred rotated-surface stores (RgfxRotatedSurface.h), allocated lazily only when a
  	// process has rotated surfaces.
  	NSMutableArray *_rgfxRotatedPending;
@@ -44,7 +44,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	// When it reached each stage, in mach_absolute_time's units, for profilingResults: its
  	// creation always, the rest where profiling is enabled then (rgfxNoteStage:).
  	std::atomic<uint64_t> _stageTimes[kRgfxStageCount];
-@@ -2251,6 +2255,34 @@ - (void)rgfxFlushRotatedStores
+@@ -2383,6 +2387,34 @@ - (void)rgfxFlushRotatedStores
  		rgfxRotatedFlushAll(self, _rgfxRotatedPending);
  }
  
@@ -79,7 +79,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  - (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
      (MTLRenderPassDescriptor *)renderPassDescriptor
  {
-@@ -2268,9 +2300,20 @@ - (void)rgfxFlushRotatedStores
+@@ -2400,9 +2432,20 @@ - (void)rgfxFlushRotatedStores
  	MTLRenderPassDescriptor *asked = renderPassDescriptor;
  	MTLRenderPassDescriptor *stores = nil;
  	uint8_t startsFullMask = 0;
@@ -102,7 +102,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  		renderPassDescriptor = rgfxRotatedPrepare(self, [self rgfxRotatedPending],
  		                                          renderPassDescriptor, &stores, &startsFullMask);
  	}
-@@ -2298,11 +2341,14 @@ - (void)rgfxFlushRotatedStores
+@@ -2431,11 +2474,14 @@ - (void)rgfxFlushRotatedStores
  		enc.rgfxRotatedStores = stores;
  		enc.rgfxRotatedFullMask = startsFullMask;
  	}
@@ -118,8 +118,8 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	return enc;
  }
  
-@@ -3667,9 +3713,9 @@ - (void)rgfxEndAtOpenEncoder:(const char *)call
- - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+@@ -3850,9 +3896,9 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(ui
+ - (void)rgfxEncodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
  {
  	[self rgfxEndAtOpenEncoder:"encodeWaitForEvent:value:"];
 -	[self rgfxFlushRotatedStores];
@@ -131,7 +131,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	uint64_t obj = [self rgfxEventOf:event op:"encodeWaitForEvent" value:value];
  	if (obj != 0 && _encoder != nullptr) {
  		_encoder->waitEvent(obj, value);
-@@ -4495,6 +4541,43 @@ @implementation RgfxRenderCommandEncoder {
+@@ -4716,6 +4762,43 @@ @implementation RgfxRenderCommandEncoder {
  	bool _rgfxScissorSet;
  	RgfxRotatedDirty _rgfxScissorCurrent;
  	RgfxRotatedDirty _rgfxRotatedDirty;
@@ -175,7 +175,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  }
  
  - (void)rgfxNoteDrawWrites
-@@ -4911,8 +4994,15 @@ - (void)setVertexAmplificationCount:(NSUInteger)count
+@@ -5148,8 +5231,15 @@ - (void)setVertexAmplificationCount:(NSUInteger)count
  
  - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
  {
@@ -193,7 +193,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	if (colorAttachmentIndex < 8 && _lateResolves.colorAttachments[colorAttachmentIndex].texture) {
  		_lateResolves.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
  		if (storeAction == MTLStoreActionMultisampleResolve ||
-@@ -5007,6 +5097,8 @@ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+@@ -5244,6 +5334,8 @@ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
  	bool overSurface = false;
  	RgfxTextureBinding e = {};
  	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
@@ -202,7 +202,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	_vertexSurfaces.bind(index, texture, overSurface);
  	_enc->renderSetVertexTextures(index, &e, 1);
  }
-@@ -5016,6 +5108,8 @@ - (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures
+@@ -5253,6 +5345,8 @@ - (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
@@ -211,7 +211,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  		_vertexSurfaces.bind(range.location + i, textures[i], overSurface);
  	}
  	_enc->renderSetVertexTextures(range.location, t.empty() ? nullptr : t.data(),
-@@ -5089,6 +5183,8 @@ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+@@ -5326,6 +5420,8 @@ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
  {
  	bool overSurface = false;
  	const uint64_t obj = rgfxBinds(_enc, texture, &overSurface);
@@ -220,7 +220,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	_fragmentSurfaces.bind(index, texture, overSurface);
  	_enc->renderSetFragmentTexture(obj, index);
  }
-@@ -5098,6 +5194,8 @@ - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])texture
+@@ -5335,6 +5431,8 @@ - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])texture
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
@@ -229,7 +229,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  		_fragmentSurfaces.bind(range.location + i, textures[i], overSurface);
  	}
  	_enc->renderSetFragmentTextures(range.location, t.empty() ? nullptr : t.data(),
-@@ -5172,15 +5270,21 @@ - (void)setTileBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+@@ -5409,15 +5507,21 @@ - (void)setTileBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
  }
  - (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
  {
@@ -253,7 +253,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	}
  	_enc->renderSetTileTextures(range.location, t.empty() ? nullptr : t.data(),
  	                            static_cast<uint32_t>(range.length));
-@@ -5464,6 +5568,8 @@ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
+@@ -5701,6 +5805,8 @@ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
  }
  - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
  {
@@ -262,7 +262,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	RgfxResourceBinding e = {};
  	e.obj_id = rgfxUses(_enc, resource, usage);
  	e.kind = rgfxResourceKind(resource);
-@@ -5479,6 +5585,8 @@ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
+@@ -5716,6 +5822,8 @@ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
  {
  	std::vector<RgfxResourceBinding> r(count);
  	for (NSUInteger i = 0; i < count; i++) {
@@ -271,7 +271,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
  		r[i].kind = rgfxResourceKind(resources[i]);
  		rgfxNoteResident(_vertexSurfaces, resources[i], usage);
-@@ -5493,6 +5601,8 @@ - (void)useResource:(id<MTLResource>)resource
+@@ -5730,6 +5838,8 @@ - (void)useResource:(id<MTLResource>)resource
                usage:(MTLResourceUsage)usage
               stages:(MTLRenderStages)stages
  {
@@ -280,7 +280,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	RgfxResourceBinding e = {};
  	e.obj_id = rgfxUses(_enc, resource, usage);
  	e.kind = rgfxResourceKind(resource);
-@@ -5514,6 +5624,8 @@ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
+@@ -5751,6 +5861,8 @@ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
  {
  	std::vector<RgfxResourceBinding> r(count);
  	for (NSUInteger i = 0; i < count; i++) {
@@ -289,7 +289,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
  		r[i].kind = rgfxResourceKind(resources[i]);
  		if (stages & MTLRenderStageVertex)
-@@ -5564,6 +5676,8 @@ - (void)useHeaps:(const id<MTLHeap> __nonnull[__nonnull])heaps
+@@ -5801,6 +5913,8 @@ - (void)useHeaps:(const id<MTLHeap> __nonnull[__nonnull])heaps
  - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
                        withRange:(NSRange)executionRange
  {
@@ -298,16 +298,16 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	if (_rgfxRotatedStores != nil)
  		_rgfxRotatedDirty.full = true;
  	executionRange = RgfxIcbClamp(indirectCommandBuffer, executionRange);
-@@ -5574,6 +5688,8 @@ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuf
-                  indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
+@@ -5813,6 +5927,8 @@ - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandbuf
             indirectBufferOffset:(NSUInteger)indirectBufferOffset
  {
+ 	[self rgfxNoteIndirectWrites];
 +	if (__builtin_expect(_rgfxRotatedSpliceActive, 0))
 +		[self rgfxFlushAllPendingRotatedAtSplice];
  	if (_rgfxRotatedStores != nil)
  		_rgfxRotatedDirty.full = true;
  	_enc->renderExecuteCommandsIndirect(rgfxNamed(_enc, indirectCommandbuffer), rgfxReads(_enc, indirectRangeBuffer),
-@@ -5887,6 +6003,8 @@ - (void)setObjectTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)in
+@@ -6126,6 +6242,8 @@ - (void)setObjectTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)in
  	bool overSurface = false;
  	RgfxTextureBinding e = {};
  	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
@@ -316,7 +316,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	_objectSurfaces.bind(index, texture, overSurface);
  	_enc->renderSetObjectTextures(index, &e, 1);
  }
-@@ -5901,6 +6019,8 @@ - (void)setObjectTextures:(const id<MTLTexture> __nullable[__nonnull])textures w
+@@ -6140,6 +6258,8 @@ - (void)setObjectTextures:(const id<MTLTexture> __nullable[__nonnull])textures w
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
@@ -325,7 +325,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  		_objectSurfaces.bind(range.location + i, textures[i], overSurface);
  	}
  	_enc->renderSetObjectTextures(range.location, t.empty() ? nullptr : t.data(),
-@@ -6024,6 +6144,8 @@ - (void)setMeshTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)inde
+@@ -6263,6 +6383,8 @@ - (void)setMeshTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)inde
  	bool overSurface = false;
  	RgfxTextureBinding e = {};
  	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
@@ -334,7 +334,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	_meshSurfaces.bind(index, texture, overSurface);
  	_enc->renderSetMeshTextures(index, &e, 1);
  }
-@@ -6038,6 +6160,8 @@ - (void)setMeshTextures:(const id<MTLTexture> __nullable[__nonnull])textures wit
+@@ -6277,6 +6399,8 @@ - (void)setMeshTextures:(const id<MTLTexture> __nullable[__nonnull])textures wit
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
@@ -343,7 +343,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  		_meshSurfaces.bind(range.location + i, textures[i], overSurface);
  	}
  	_enc->renderSetMeshTextures(range.location, t.empty() ? nullptr : t.data(),
-@@ -6374,8 +6498,11 @@ - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile inRegion:(MTLRegion)regio
+@@ -6614,8 +6738,11 @@ - (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile inRegion:(MTLRegion)regio
  - (void)useResidencySet:(id<MTLResidencySet>)residencySet
  {
  #if RgfxMakesResidencySets
@@ -356,7 +356,7 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  #else
  	if (residencySet != nil)
  		RGFX_UNSUPPORTED("residency sets");
-@@ -6385,10 +6512,15 @@ - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residency
+@@ -6625,10 +6752,15 @@ - (void)useResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])residency
                     count:(NSUInteger)count
  {
  #if RgfxMakesResidencySets
@@ -374,10 +374,10 @@ index 599c1c67cbb93b6c75c49341fe2d1dd8070f557f..85486dbc44e19c0a09c390813109fea0
  	if (count != 0)
  		RGFX_UNSUPPORTED("residency sets");
 diff --git a/guest/bundle/src/RgfxEncoder.cpp b/guest/bundle/src/RgfxEncoder.cpp
-index 329ba0f6844329e7e32bdeb8e1a2bcae7d2e957b..d7d26a3e95c932222c7e85f558382edd0dc296b6 100644
+index 433d23a8b56932b5fd8b53c2d8fd6f28988d6839..9cc7a06bf9ca80f57856fc8d7da143b881acb880 100644
 --- a/guest/bundle/src/RgfxEncoder.cpp
 +++ b/guest/bundle/src/RgfxEncoder.cpp
-@@ -2117,3 +2117,25 @@ void RgfxEncoder::appendSegment(RgfxEncoder &segment, uint32_t reset,
+@@ -2377,3 +2377,25 @@ void RgfxEncoder::appendSegment(RgfxEncoder &segment, uint32_t reset,
  	m_indirectTextureWrites = m_indirectTextureWrites || segment.m_indirectTextureWrites;
  	segment.m_indirectTextureWrites = false;
  }
@@ -404,10 +404,10 @@ index 329ba0f6844329e7e32bdeb8e1a2bcae7d2e957b..d7d26a3e95c932222c7e85f558382edd
 +	segment.m_indirectTextureWrites = false;
 +}
 diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
-index 1547e610af14ac05efd22a7892262015f7152046..6631ee83f10158fcc12b0ab9815d70e32c33dbc8 100644
+index 6943e27f30f41902f08611e6b3ae8b4f7c93ecde..a509105fcb99ba2ad0c6003cf9ff469086ab51b3 100644
 --- a/guest/bundle/src/RgfxEncoder.hpp
 +++ b/guest/bundle/src/RgfxEncoder.hpp
-@@ -739,6 +739,13 @@ public:
+@@ -802,6 +802,13 @@ public:
  	/// to `target`'s whole size, as each sub-encoder of a parallel pass starts from them.
  	void appendSegment(RgfxEncoder &segment, uint32_t reset, const RgfxRenderTargetSize &target);
  
@@ -612,10 +612,10 @@ index 350daff7f0f08d11821f5818402f76b68cdc8ae9..281dc79b72e5dc0741a8bbedba634dfc
  // drawable's renderbuffer (measured: AppleMetalGLRenderer of iOS 27.2.1 sends setYInvert: with
  // each attachment's inversion while it builds a pass). An Apple GPU stores such a pass's rows
 diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
-index 4701387d05b7d66f8bab6bd63b7b031836d76691..98cf8b0ef383b5dd3d26c3ee1a1ccad7927f3820 100644
+index b8cda9e35c86f49f842a0710abae7362560c2518..791cdfa46b2cd846744c036c425e412a4ece84fc 100644
 --- a/guest/bundle/tests/serializer_tests.cpp
 +++ b/guest/bundle/tests/serializer_tests.cpp
-@@ -6079,6 +6079,80 @@ void test_the_stop_ends_the_waiting_writes()
+@@ -6717,6 +6717,80 @@ void test_the_stop_ends_the_waiting_writes()
  	CHECK(taken.size() == 1 && WriteRoute::typeOf(taken[0]) == RGFX_CMD_OBJECT_DESTROY);
  }
  
@@ -696,11 +696,11 @@ index 4701387d05b7d66f8bab6bd63b7b031836d76691..98cf8b0ef383b5dd3d26c3ee1a1ccad7
  int main(int argc, char **argv)
  {
  	if (argc == 3 && std::strcmp(argv[1], "--fair-share") == 0)
-@@ -6133,6 +6207,7 @@ int main(int argc, char **argv)
+@@ -6773,6 +6847,7 @@ int main(int argc, char **argv)
  	test_the_stop_ends_the_waiting_writes();
  	test_ring_room_sleeps_count_for_the_line();
  	test_command_buffer_encoder();
 +	test_insert_segment_at();
  	test_command_buffer_storage();
- 	test_ring_stamps_the_posted_time_before_the_publish();
- 	test_guest_times_go_first();
+ 	test_command_buffer_stores();
+ 	test_command_buffer_pieces();

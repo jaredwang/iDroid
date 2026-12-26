@@ -14,7 +14,7 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  4 files changed, 359 insertions(+), 83 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 85486dbc44e19c0a09c390813109fea0dfee2f85..9199b941dad00758829f0d6c25db3b14463014c6 100644
+index f9fb4d8d69a9a46df8c65bdfd710d090900209af..81f7cc94545df868da59ff994f9d2a8111754601 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -77,6 +77,7 @@
@@ -25,7 +25,7 @@ index 85486dbc44e19c0a09c390813109fea0dfee2f85..9199b941dad00758829f0d6c25db3b14
  #include <cstring>
  #include <deque>
  #include <mach/mach_time.h>
-@@ -4537,9 +4538,14 @@ @implementation RgfxRenderCommandEncoder {
+@@ -4758,9 +4759,14 @@ @implementation RgfxRenderCommandEncoder {
  	// resolve and store each was given, and which resolves are y-inverted, by index.
  	MTLRenderPassDescriptor *_lateResolves;
  	uint8_t _lateYInvert;
@@ -42,7 +42,7 @@ index 85486dbc44e19c0a09c390813109fea0dfee2f85..9199b941dad00758829f0d6c25db3b14
  	RgfxRotatedDirty _rgfxRotatedDirty;
  	// Lazy splice-before-pass state for deferred rotated stores pending when this pass opened.
  	bool _rgfxRotatedSpliceActive;
-@@ -4587,21 +4593,31 @@ - (void)rgfxNoteDrawWrites
+@@ -4808,21 +4814,31 @@ - (void)rgfxNoteDrawWrites
  	_objectSurfaces.noteWrites(_enc, _air.object);
  	_meshSurfaces.noteWrites(_enc, _air.mesh);
  	if (_rgfxRotatedStores != nil && !_rgfxRotatedDirty.full) {
@@ -86,7 +86,7 @@ index 85486dbc44e19c0a09c390813109fea0dfee2f85..9199b941dad00758829f0d6c25db3b14
  		}
  	}
  }
-@@ -4877,20 +4893,73 @@ - (void)setAlphaTestReferenceValue:(float)value
+@@ -5114,20 +5130,73 @@ - (void)setAlphaTestReferenceValue:(float)value
  	_enc->renderSetAlphaTestReferenceValue(value);
  }
  
@@ -161,7 +161,7 @@ index 85486dbc44e19c0a09c390813109fea0dfee2f85..9199b941dad00758829f0d6c25db3b14
  	_rgfxScissorCurrent.x0 = static_cast<uint32_t>(std::min<NSUInteger>(rect.x, UINT32_MAX));
  	_rgfxScissorCurrent.y0 = static_cast<uint32_t>(std::min<NSUInteger>(rect.y, UINT32_MAX));
  	_rgfxScissorCurrent.x1 =
-@@ -4902,6 +4971,7 @@ - (void)setScissorRect:(MTLScissorRect)rect
+@@ -5139,6 +5208,7 @@ - (void)setScissorRect:(MTLScissorRect)rect
  - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count
  {
  	_rgfxScissorSet = true;
@@ -169,7 +169,7 @@ index 85486dbc44e19c0a09c390813109fea0dfee2f85..9199b941dad00758829f0d6c25db3b14
  	_rgfxScissorCurrent = {};
  	std::vector<RgfxScissorRectElem> elems(count);
  	for (NSUInteger i = 0; i < count; i++) {
-@@ -4918,8 +4988,8 @@ - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)c
+@@ -5155,8 +5225,8 @@ - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)c
  			    std::min<uint64_t>(uint64_t(scissorRects[i].x) + scissorRects[i].width, UINT32_MAX));
  			const uint32_t y1 = static_cast<uint32_t>(
  			    std::min<uint64_t>(uint64_t(scissorRects[i].y) + scissorRects[i].height, UINT32_MAX));
@@ -553,7 +553,7 @@ index 281dc79b72e5dc0741a8bbedba634dfc32f6a13d..434329be1ef16d7f6a52c9e805963869
  					turn(buffer, root, false);
  				}
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index 9f8bfed371c901bce3fd26068bb1f25536f57270..acfc2d4e632fb7cce9e1cfbdab324b16388829c4 100644
+index 8cbd5b0fde3005859ba8fce6782e258b65574935..c31259f69ed5441a402aebbd303fee30f5bb121f 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
 @@ -41,6 +41,7 @@
@@ -564,7 +564,7 @@ index 9f8bfed371c901bce3fd26068bb1f25536f57270..acfc2d4e632fb7cce9e1cfbdab324b16
  #import "RgfxArgumentEncoder.h"
  #import "RgfxBinaryArchive.h"
  #import "RgfxBlockCall.h"
-@@ -26970,9 +26971,61 @@ void test_separate_depth_stencil_failures()
+@@ -28514,9 +28515,61 @@ void test_separate_depth_stencil_failures()
  	}
  }
  
@@ -626,7 +626,7 @@ index 9f8bfed371c901bce3fd26068bb1f25536f57270..acfc2d4e632fb7cce9e1cfbdab324b16
  	if (argc == 2 && std::strcmp(argv[1], "--viewport-transform") == 0) {
  		@autoreleasepool { test_viewport_transform_selector(); }
  		std::printf("viewport transform: OK (%d checks)\n", g_checks.load());
-@@ -27249,6 +27302,7 @@ int main(int argc, char **argv)
+@@ -28810,6 +28863,7 @@ int main(int argc, char **argv)
  		test_block_call();
  		test_separate_depth_stencil_transfers();
  		test_separate_depth_stencil_failures();

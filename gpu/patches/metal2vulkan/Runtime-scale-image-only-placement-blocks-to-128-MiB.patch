@@ -11,10 +11,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  1 file changed, 57 insertions(+), 23 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
-index 68815abc58ae1bc2407d6359b7b63c0646f471fe..72f9a972871ca4c482c8c5ed8395f33057ae7ea9 100644
+index d7226ed393c0fa95addd4bdc7b9b33bea389e9fb..4c44dbb8169cc05f937dce7236727d3ed78891ea 100644
 --- a/crates/metal2vulkan-runtime/src/places.rs
 +++ b/crates/metal2vulkan-runtime/src/places.rs
-@@ -30,26 +30,36 @@ use std::sync::Mutex;
+@@ -31,26 +31,36 @@ use std::sync::Mutex;
  const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
  
  /// Standard block length for image-only placement blocks on devices whose optimal images and
@@ -60,7 +60,7 @@ index 68815abc58ae1bc2407d6359b7b63c0646f471fe..72f9a972871ca4c482c8c5ed8395f330
  }
  
  /// Effective idle cache budget for image-only placement blocks: 1/16 of the device's
-@@ -249,7 +259,7 @@ impl Places {
+@@ -303,7 +313,7 @@ impl Places {
          let split_image_type = core.image_private_memory_type();
          let use_image_blocks = split_image_type != core.memory_type(MemoryClass::Private);
          let unit_len = match use_image_blocks {
@@ -68,8 +68,8 @@ index 68815abc58ae1bc2407d6359b7b63c0646f471fe..72f9a972871ca4c482c8c5ed8395f330
 +            true => image_unit_len(core.max_block_len, core.image_private_heap_bytes),
              false => BLOCK_LEN,
          };
-         // A place no longer than the unit length goes in a block of that length; a longer one
-@@ -559,6 +569,20 @@ mod image_idle_tests {
+         {
+@@ -618,6 +628,20 @@ mod image_idle_tests {
          }
      }
  
@@ -90,7 +90,7 @@ index 68815abc58ae1bc2407d6359b7b63c0646f471fe..72f9a972871ca4c482c8c5ed8395f330
      #[test]
      fn image_block_len_buckets_oversized_blocks_to_4_mib() {
          let unit = IMAGE_BLOCK_LEN;
-@@ -567,32 +591,42 @@ mod image_idle_tests {
+@@ -626,32 +650,42 @@ mod image_idle_tests {
          assert_eq!(image_block_len(unit, unit), unit);
          assert_eq!(image_block_len(unit + 1, unit), unit + (4 << 20));
          assert_eq!(image_block_len(81_562_688, unit), 80 << 20);

@@ -11,10 +11,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  1 file changed, 9 insertions(+), 15 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index c020f8368a731d024fdca326c2b93154f526590c..306d2dcd68132a2a75c489e2ac1ba2413d2fe529 100644
+index beff058759ebbb829d3ad3285e028b93a807b502..6987f38d50ca9ab9444c403bd0ee0eb0ccfb3306 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -103,12 +103,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+@@ -104,12 +104,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
  pub(crate) const GROUP: usize = 16;
  
  /// The most expected GPU run, in nanoseconds, of the command buffers one group holds, summed, and
@@ -31,7 +31,7 @@ index c020f8368a731d024fdca326c2b93154f526590c..306d2dcd68132a2a75c489e2ac1ba241
  
  /// The most command buffers that join one group while none of their queue's retires with its GPU
  /// times: they join on an expected run no completion has updated, so a program whose command
-@@ -142,18 +143,11 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
+@@ -143,18 +144,11 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
  }
  
  /// The submissions of a queue not yet seen complete at which its command buffers are held in a

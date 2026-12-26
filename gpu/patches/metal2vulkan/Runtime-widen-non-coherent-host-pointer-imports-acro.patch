@@ -32,10 +32,10 @@ Signed-off-by: hugo <jaredwangcoode@gmail.com>
  2 files changed, 165 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 089abbd6960ef1cd56573f7efdf600f20fad9746..03c5cc3443b0b45cd8c4a14446cc8637ebcf4550 100644
+index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..9aded2e8bb8292898b02e97a09ddbe2d6154e539 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
-@@ -99,6 +99,12 @@ pub(crate) struct Imports {
+@@ -101,6 +101,12 @@ pub(crate) struct Imports {
      /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
      /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
      pub(crate) non_coherent_host_import: bool,
@@ -48,7 +48,7 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..03c5cc3443b0b45cd8c4a14446cc8637
      /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
      #[cfg(unix)]
      pub(crate) dma_buf_types: DmaBufTypes,
-@@ -211,6 +217,7 @@ impl Imports {
+@@ -213,6 +219,7 @@ impl Imports {
                  )
              })
              .fold(0, |bits, (index, _)| bits | 1 << index);
@@ -56,7 +56,7 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..03c5cc3443b0b45cd8c4a14446cc8637
          #[cfg(unix)]
          let dma_buf_types = DmaBufTypes::of(memory.memory_types_as_slice());
          Imports {
-@@ -223,6 +230,7 @@ impl Imports {
+@@ -225,6 +232,7 @@ impl Imports {
              host_visible,
              host_cached,
              non_coherent_host_import,
@@ -64,7 +64,7 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..03c5cc3443b0b45cd8c4a14446cc8637
              #[cfg(unix)]
              dma_buf_types,
          }
-@@ -699,6 +707,53 @@ pub(crate) fn dma_buf_type(
+@@ -770,6 +778,53 @@ pub(crate) fn dma_buf_type(
      (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
  }
  
@@ -118,9 +118,9 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..03c5cc3443b0b45cd8c4a14446cc8637
  /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
  /// requirements `listed` and that is one of the `coherent` types.
  pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32> {
-@@ -1174,11 +1229,19 @@ impl Device {
+@@ -1397,11 +1452,19 @@ impl Device {
          .map_err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT"))?;
-         let needs = memory::import_requirements(core, len, handle.vk());
+         let needs = host_requirements(core, len);
          let offered = properties.memory_type_bits;
 -        let (index, vk_mapped) = host_type_for(
 +        let effective_offered = widen_non_coherent_offered(
@@ -140,7 +140,7 @@ index 089abbd6960ef1cd56573f7efdf600f20fad9746..03c5cc3443b0b45cd8c4a14446cc8637
              core.imports.non_coherent_host_import,
          )
 diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
-index 5f65fb6ca58acce11c4b9c9f88c4d379b108f8e6..573cc614193f16d4374e685fb7871e49a3725d3f 100644
+index 78bd2b56ab7035a8e9327aaafdabafc5398dd705..78db686575e64c7e2a05be6cb4efc1f9dc48053f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/import.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/import.rs
 @@ -13,7 +13,7 @@

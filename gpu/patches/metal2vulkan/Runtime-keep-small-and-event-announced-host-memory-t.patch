@@ -21,40 +21,56 @@ zero ring-0 wait), while large mutable host surfaces remain in place.
 Upstream-Status: Pending
 Signed-off-by: hugo <jaredwangcoode@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/texture.rs | 70 ++++++++++++++++------
- 1 file changed, 52 insertions(+), 18 deletions(-)
+ crates/metal2vulkan-runtime/src/places.rs  |  5 +-
+ crates/metal2vulkan-runtime/src/texture.rs | 69 ++++++++++++++++------
+ 2 files changed, 55 insertions(+), 19 deletions(-)
 
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index 4c44dbb8169cc05f937dce7236727d3ed78891ea..47fe0cc40aa1bd1466cc9afdcd6eebb53a52d013 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -655,7 +655,10 @@ mod image_idle_tests {
+         assert_eq!(image_block_len(81_562_688, large_unit), large_unit);
+         assert_eq!(image_block_len(120 << 20, large_unit), large_unit);
+         assert_eq!(image_block_len(large_unit, large_unit), large_unit);
+-        assert_eq!(image_block_len(large_unit + 1, large_unit), large_unit + (4 << 20));
++        assert_eq!(
++            image_block_len(large_unit + 1, large_unit),
++            large_unit + (4 << 20)
++        );
+ 
+         assert_eq!(idle_image_budget(32 << 30), 1024 << 20);
+         assert_eq!(idle_image_budget(16 << 30), 1024 << 20);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 52c93f99daf27a7ab6d29ef04eca1b96dce9d273..597e00a77eda55c6cbf4cff09398bf08686dfb09 100644
+index a3ddf7c97d1739a59827c9c55218ade1221a2579..5325d1658819fa33053cdfcb96e30df081222858 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3945,7 +3945,9 @@ fn check_over(
-     offset: u64,
-     bytes_per_row: u64,
+@@ -4271,7 +4271,9 @@ fn check_over(
+     ground: &Ground,
+     rows: (u64, u64),
  ) -> Result<Result<Laid, OverCause>, Error> {
--    over_rows(d, plan, buffer, offset, bytes_per_row)?;
-+    let texel = over_rows(d, plan, buffer, offset, bytes_per_row)?;
+-    over_rows(d, plan, ground, rows)?;
++    let texel = over_rows(d, plan, ground, rows)?;
 +    // The bytes its texels span, which `over_rows` found inside the buffer.
-+    let span_bytes = u64::from(d.height - 1) * bytes_per_row + u64::from(d.width) * texel;
-     let (block, copy) = buffer.held();
-     // An image bound in imported memory is made for the import's handle
-     // (VUID-vkBindImageMemory-memory-02989), so in the undefined layout
-@@ -4029,7 +4031,12 @@ fn check_over(
-             Laid::HostMemory {
-                 memory_type,
-                 explicit: false,
--            } => explicit_host_usage_allowed(plan.linear_usage()).then_some(Laid::HostMemory {
-+            } => explicit_host_in_place_allowed(
-+                plan.linear_usage(),
-+                span_bytes,
-+                block.copies_on_events(),
-+            )
-+            .then_some(Laid::HostMemory {
-                 memory_type,
-                 explicit: true,
-             }),
-@@ -4410,13 +4417,28 @@ enum Laid {
-     HostMemory { memory_type: u32, explicit: bool },
++    let span_bytes = u64::from(d.height - 1) * rows.1 + u64::from(d.width) * texel;
+     // Qualcomm's proprietary Adreno driver corrupts linear two-plane XR10 render targets across
+     // GMEM bins (repeating 768x576 bins and 32 px stripes below y = 1024) when rendered in a
+     // two-subpass own-inputs pass alongside memoryless attachments (e.g. App Library and Today
+@@ -4318,7 +4320,11 @@ fn check_over(
+         let explicit = match base {
+             Laid::DmaBuf { explicit: false } => Some(Laid::DmaBuf { explicit: true }),
+             Laid::HostMemory { explicit: false }
+-                if explicit_host_usage_allowed(plan.linear_usage()) =>
++                if explicit_host_in_place_allowed(
++                    plan.linear_usage(),
++                    span_bytes,
++                    ground.host.is_some_and(Block::copies_on_events),
++                ) =>
+             {
+                 Some(Laid::HostMemory { explicit: true })
+             }
+@@ -4836,13 +4842,28 @@ enum Laid {
+     HostMemory { explicit: bool },
  }
  
 -/// Whether a host-memory texture's `linear_usage` is eligible for the explicit
@@ -88,7 +104,7 @@ index 52c93f99daf27a7ab6d29ef04eca1b96dce9d273..597e00a77eda55c6cbf4cff09398bf08
  }
  
  impl Laid {
-@@ -12961,22 +12983,34 @@ mod explicit_in_block_tests {
+@@ -13821,22 +13842,34 @@ mod explicit_in_block_tests {
      }
  
      #[test]

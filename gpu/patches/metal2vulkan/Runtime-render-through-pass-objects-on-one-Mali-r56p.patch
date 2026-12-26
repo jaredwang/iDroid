@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hugo <jaredwangcoode@gmail.com>
+Date: Sat, 26 Dec 2026 17:26:36 +0800
+Subject: [PATCH] Runtime: render through pass objects on one Mali r56p0 build
+
+On a Xiaomi 18 Fold (Mali-G2-Ultra-NX MC16, r56p0) coherent tile-image reads
+no longer need the attachment feedback loop, so its passes moved to dynamic
+rendering. There the driver keeps the 72 KiB allocations vkCmdBeginRendering
+makes: opening Camera leaves thousands, and gpu-host ended after 100 s with no
+memory mapping left. Render pass objects, which the device used before, make
+none.
+
+Add the build to the DriverBug::TileImageColorRead rows and record the
+counts. Advance RUNTIME_VERSION to 2718 for the changed lowering.
+
+Upstream-Status: Pending
+Signed-off-by: hugo <jaredwangcoode@gmail.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 12 +++++++
+ .../src/tests/driver_bugs.rs                  | 18 ++++++++++-
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ docs/MALI-R56P0-DYNAMIC-RENDERING.md          | 31 +++++++++++++++++++
+ 4 files changed, 61 insertions(+), 2 deletions(-)
+ create mode 100644 docs/MALI-R56P0-DYNAMIC-RENDERING.md
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 20fe17a140f65e0a558e73d778a66ca1b221d03f..c98c325159108938ead11adababe56d2b8eb767a 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -368,6 +368,18 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/5014",
+         dies: "mali_r49p1_tile_image_color_read_bug_range",
+     },
++    // ARM Mali proprietary driver r56p0 (Mali-G2-Ultra-NX MC16, Xiaomi 18 Fold): under dynamic
++    // rendering the driver keeps 72 KiB allocations made by vkCmdBeginRendering, thousands of
++    // them in a minute of use, until the process has no memory mapping left. Render pass
++    // objects make none.
++    DriverBug {
++        bug: DriverBug::TileImageColorRead,
++        driver: vk::DriverId::ARM_PROPRIETARY,
++        versions: 0x0e00_0000..0x0e00_0001,
++        driver_info_exact: "v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12",
++        repro: "docs/MALI-R56P0-DYNAMIC-RENDERING.md",
++        dies: "mali_r56p0_tile_image_color_read_bug_range",
++    },
+ };
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index d909ba1cc31193ec068e7afc6c2510b5ae6c7057..eff323b9e747d7f286a83d641dea98387230d81b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -343,6 +343,19 @@ fn mali_r49p1_tile_image_color_read_bug_range() {
+         .contains(&DriverBug::TileImageColorRead));
+ }
+ 
++/// The r56p0 tile-image row applies to the build it was seen on, at that version alone.
++#[test]
++fn mali_r56p0_tile_image_color_read_bug_range() {
++    let affected =
++        |id, version, info| applying_to(id, version, info).contains(&DriverBug::TileImageColorRead);
++    let (mali, build) = (vk::DriverId::ARM_PROPRIETARY, MALI_R56P0_XRING_O3);
++    assert!(!affected(mali, 0x0dff_ffff, build));
++    assert!(affected(mali, 0x0e00_0000, build));
++    assert!(!affected(mali, 0x0e00_0001, build));
++    assert!(!affected(mali, 0x0e00_0000, b""));
++    assert!(!affected(vk::DriverId::MESA_PANVK, 0x0e00_0000, build));
++}
++
+ /// `applying` reads `vulkan12.driver_info` as NUL-terminated bytes without requiring valid UTF-8,
+ /// keeps the Mali r49p1 rows active when `driver_info` is empty, lacks a NUL terminator, or names
+ /// any other build (including other `v1.r49p1-03bet0.*` suffixes and prefix/substring variants),
+@@ -415,7 +428,10 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     build[len + 1] = 0;
+     assert!(r56(build).is_empty());
+     build[len] = 0;
+-    assert_eq!(r56(build), [DriverBug::OptimalColorAfbc]);
++    assert_eq!(
++        r56(build),
++        [DriverBug::OptimalColorAfbc, DriverBug::TileImageColorRead]
++    );
+     build[len - 1] = b'3';
+     assert!(r56(build).is_empty());
+ 
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ea157c169faf6c3ea61ee4613ac9788d04843482..0043d530c4c9cce444d78f2e888492f77833940a 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2717;
++pub const RUNTIME_VERSION: u32 = 2718;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/docs/MALI-R56P0-DYNAMIC-RENDERING.md b/docs/MALI-R56P0-DYNAMIC-RENDERING.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb4c5812246be7e3fe41435be994d57b8870696a
+--- /dev/null
++++ b/docs/MALI-R56P0-DYNAMIC-RENDERING.md
+@@ -0,0 +1,31 @@
++<!-- SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later -->
++# Host memory kept by vkCmdBeginRendering on one Mali r56p0 build
++
++Xiaomi 18 Fold, Android 17, HyperOS OS4.0.100.1.XPNCNXM, Mali-G2-Ultra-NX MC16, system Vulkan
++driver ID 9, version 0x0e000000, driverInfo `v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12`.
++
++## Reproduce
++
++1. Boot an iOS 27 guest with hardware rendering and the tile-image colour reads on, so that
++   passes render through dynamic rendering.
++2. Open and close Camera a few times.
++3. Count the lines of gpu-host's `/proc/PID/maps` named `[anon:scudo:secondary]`. Each is a
++   `malloc` of about 72 KiB.
++
++## Device observations
++
++Counts after a boot, after opening and closing Camera once and twice, then 8 s idle:
++
++| Passes | Boot | Once | Twice | Idle |
++| --- | ---: | ---: | ---: | ---: |
++| Dynamic rendering, no secondary command buffers | 1383 | 6006 | 17966 | 16409 |
++| Render pass objects | 326 | 377 | 438 | 436 |
++
++With secondary command buffers the count grows as well. A heap profile (heapprofd, 14 s with one
++opening of Camera) has 273 MB in 3733 allocations not freed, all made by the driver under
++`vkCmdBeginRendering`. In one run gpu-host ended after 100 s: `mmap` failed with ENOMEM while the
++phone had gigabytes available, which is the limit on a process's mappings.
++
++A program that only begins and ends renderings (1 and 2 colours, resolves, depth and stencil,
++inline and with secondaries), submits them and resets its command pools does not show the growth.
++What else it takes is not known, so the row covers this driver build alone.
