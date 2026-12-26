@@ -2,7 +2,7 @@
 
 // gpu-host: the GPU's host process for ikernel's guests.
 //
-//   gpu-host [-v] [--display RELAY [--mode WxH]] [--surface-ram MiB] SOCKET
+//   gpu-host [-v] [--display RELAY [--mode WxH [--other-mode WxH]]] [--surface-ram MiB] SOCKET
 //                                                   ("@name": the abstract namespace)
 //
 // It holds reims-vgpu's graphics device (libreims_vgpu, on this host's Vulkan) and does for
@@ -349,6 +349,7 @@ struct SurfaceBlock {
   uint64_t size = 0;     // the bytes its holders use
   uint64_t serial = 0;
   uint64_t ram_offset = 0, length = 0;  // its pages in the surface RAM
+  uint64_t row_bytes = 0, rows = 0;     // of its one plane (0: more planes, or not said)
   std::map<uint64_t, int> holds;        // client -> its asks not yet let go; none and not `making`
                                         // or `releasing`: the device refused its release
   bool making = true;                   // its SURFACE_PAGES is not answered yet
@@ -415,6 +416,12 @@ class Host {
   }
   // Sets how long a present waits for its picture before the frame is left to the caller.
   void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
+
+  // The two panels of a phone that has two, in pixels. Said before start().
+  void set_panels(uint32_t width, uint32_t height, uint32_t other_width, uint32_t other_height) {
+    panels_[0] = {width, height};
+    panels_[1] = {other_width, other_height};
+  }
 
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
@@ -925,6 +932,12 @@ class Host {
   // a foldable's other one), which starts with no picture: the one iOS showed last, which draws
   // no other while nothing on its screen moves. ikernel holds that surface (its front buffer).
   void present_again() {
+    uint32_t wanted;
+    {
+      std::lock_guard<std::mutex> hold(present_lock_);
+      wanted = wanted_surface_;
+    }
+    if (wanted) fit_display(wanted);
     std::lock_guard<std::mutex> hold(present_lock_);
     if (!wanted_surface_ || wanted_surface_ == refused_surface_) return;
     // Clear hidden_ before posting the present so an immediate image callback does not drop it.
@@ -3440,6 +3453,11 @@ class Host {
     b.serial = ++surface_serials_;
     b.ram_offset = ram_offset;
     b.length = length;
+    if (with_layout) {
+      RgfxSurfacePagesLayout layout;
+      memcpy(&layout, struct_in, sizeof layout);
+      if (layout.plane_count == 1) b.row_bytes = layout.planes[0].row_bytes, b.rows = layout.planes[0].rows;
+    }
     // The part the holders map and the hold room zeroed (the header's generation and the hold
     // word with them), then the pages' one run.
     memset(const_cast<uint8_t*>(region_) + offset, 0, kSurfaceTaken);
@@ -4019,6 +4037,7 @@ class Host {
       // Do not charge hidden-display pacing to the frame hint's swap-to-picture duration.
       since_ns = 0;
     }
+    fit_display(surface);
     // Follow the physical display's live period when thermal or power caps slow it below the guest rate.
     if (period_ns) {
       const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns),
@@ -4081,6 +4100,22 @@ class Host {
     if (actual_ns && period_ns && g_frame_hint)
       frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0);
     return kIOReturnSuccess;
+  }
+
+  // Has the display's window be the size of `surface`'s picture, where that is one of the guest's
+  // two panels: drawn into the larger one's, the smaller panel's picture is scaled up here and
+  // down again by the screen's compositor. Not with present_lock_ held.
+  void fit_display(uint32_t surface) {
+    if (!panels_[1].width) return;
+    uint64_t row_bytes = 0, rows = 0;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      if (auto it = surfaces_.find(surface); it != surfaces_.end())
+        row_bytes = it->second.row_bytes, rows = it->second.rows;
+    }
+    for (const Panel& p : panels_)  // 4 bytes a pixel, or 8 (RGhA)
+      if (rows == p.height && (row_bytes == p.width * 4ull || row_bytes == p.width * 8ull))
+        return display_out_->fit(p.width, p.height);
   }
 
   // The display shows no surface, where it showed one. `why` for the log, null for none.
@@ -4453,6 +4488,9 @@ class Host {
   std::map<uint64_t, uint32_t> presents_;  // the presents not yet answered: seqno -> surface
   uint32_t refused_surface_ = 0;
   uint32_t shown_surface_ = 0;  // the last asked for, 0 for none
+  struct Panel {
+    uint32_t width, height;
+  } panels_[2] = {};  // a two-panel phone's (set_panels); none otherwise
   uint32_t wanted_surface_ = 0;  // the last swap's, shown or not (the app had no surface), 0 for none
   uint64_t shown_seqno_ = 0;
   uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
@@ -4591,6 +4629,7 @@ int main(int argc, char** argv) {
   const char* driver = nullptr;
   bool adapt = false;
   uint32_t mode_width = 2007, mode_height = 2853;  // the larger of the phone's two panels
+  uint32_t other_width = 0, other_height = 0;      // the other of them
   uint64_t surface_ram_mib = 1024;
   int present_wait_ms = 0;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
@@ -4600,6 +4639,9 @@ int main(int argc, char** argv) {
       relay = argv[++arg];
     } else if (!strcmp(argv[arg], "--mode") && arg + 1 < argc &&
                sscanf(argv[arg + 1], "%ux%u", &mode_width, &mode_height) == 2) {
+      arg++;
+    } else if (!strcmp(argv[arg], "--other-mode") && arg + 1 < argc &&
+               sscanf(argv[arg + 1], "%ux%u", &other_width, &other_height) == 2) {
       arg++;
     } else if (!strcmp(argv[arg], "--surface-ram") && arg + 1 < argc) {
       surface_ram_mib = strtoull(argv[++arg], nullptr, 0);
@@ -4643,7 +4685,7 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH [--other-mode WxH]]] [--surface-ram MiB] [--no-batch]\n"
             "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
             "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
@@ -4667,7 +4709,9 @@ int main(int argc, char** argv) {
             "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
             "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n");
+            "                   command that runs the display link's relay as the app's user\n"
+            "  --other-mode WxH the other panel of a phone with two: the display's pictures are then the\n"
+            "                   size of the panel the guest shows itself on\n");
     return 2;
   }
   if (present_wait_ms <= 0) {
@@ -4720,6 +4764,7 @@ int main(int argc, char** argv) {
     if (started.load()) host.present_again();
   });
   host.set_present_drawn_ms(present_wait_ms);
+  if (other_width && other_height) host.set_panels(mode_width, mode_height, other_width, other_height);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);

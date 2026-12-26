@@ -139,6 +139,16 @@
 - **验证**：iOS 内 HID 客户端订阅后收到环境光 56.3 lux、距离 0、气压 102.66 kPa（≈ 1026.6 hPa），随真机传感器变化。
 - **未打通（见第三章第 5 条）**：iPhone19,4 的 locationd / 自动亮度 / 距离检测不读这些 HID 服务。
 
+### 16. 2026-12-26：显示缓冲跟随当前面板；大内存手机不再过早清理扩展
+- **显示缓冲**：
+  - **起因**：gpu-host 的窗口始终是较大的内屏尺寸 2007×2853。外屏的 1398×2034 先被放大画进去，再由系统合成器缩到 1168×1712，缩放了两次。
+  - **修复**：**[gpu/host/gpu-host.cpp](gpu/host/gpu-host.cpp)** 新增 `--other-mode`，每次呈现前按 surface 的行数与行字节数判断是哪块面板；**[gpu/host/display_out.hpp](gpu/host/display_out.hpp)** `fit()` 在链路不断开的情况下换成同尺寸的图像队列；**[app/jni/display.c](app/jni/display.c)** 收到新尺寸的缓冲时释放旧尺寸的。只对双面板 iPhone 生效（**[PhoneDisplay.java](app/src/dev/idroid/panel/PhoneDisplay.java)** `hostModes()`）。
+  - **验证**（先只向 iOS 注入折叠角度，Android 仍为展开）：反复切换近 20 次无失败，每次 3–34 ms；外屏时 App 持有的画面缓冲由 10×22.4 MB 变为 10×11.2 MB；内屏滑动约 110 fps、0 丢帧。真机合上、展开两轮：4 次切换 4–20 ms、无失败，用户确认外屏画面正常。
+- **jetsam**：
+  - **起因**：`shed_budget()` 按整机 swap 用量收紧扩展上限，而 HyperOS 的其他应用常年占 7 GB 左右，于是可用内存还有 3.2–3.6 GB 时，每次开机都清掉 16 个小组件/海报扩展（含壁纸的 `MercuryPosterExtension`），并让 iOS 一直处于内存警告。
+  - **修复**：**[kernel/proc.cpp](kernel/proc.cpp)** 可用内存不少于 2.5 GB 时视为充足，只在扩展超过 48 个时清理，报给 iOS 的等级不低于 25；真要清理时小组件先于海报/壁纸。低于 2.5 GB 时的阈值不变。
+  - **验证**：`locktest` 通过；重启 iDroid 后约 7 分钟清理 0 次（此前开机即 16 次）。
+
 ## 三、现存问题清单（Known / Open Issues）
 
 ### 1. 小米 18 Fold 展开态内屏（`1878×2670`）与动态折叠切换（已实现基础双屏 + 实时铰链，持续调优中）

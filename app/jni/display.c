@@ -1111,6 +1111,14 @@ static void serve(int fd) {
       AHardwareBuffer* buffer = NULL;
       if (AHardwareBuffer_recvHandleFromUnixSocket(fd, &buffer) != 0 || !buffer) break;
       pthread_mutex_lock(&g_lock);
+      // The host's window is another size now (a foldable's guest shows itself on its other
+      // panel): it sends no frame of the buffers of the size before any more, which are most of
+      // this process's graphics memory. SurfaceFlinger keeps the one on the screen itself.
+      for (int i = 0; i < kBuffers; ++i)
+        if (g_buffers[i].buffer && (g_buffers[i].width != p.c || g_buffers[i].height != p.d)) {
+          AHardwareBuffer_release(g_buffers[i].buffer);
+          g_buffers[i].buffer = NULL;
+        }
       int slot = -1;
       for (int i = 0; i < kBuffers; ++i)
         if (g_buffers[i].buffer && g_buffers[i].id == id) slot = i;

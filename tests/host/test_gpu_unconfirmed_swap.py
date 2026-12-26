@@ -170,6 +170,7 @@ struct Host{
  std::atomic<uint64_t> hide_epoch_{0};
  uint32_t shown_surface_=7,refused_surface_=0,wanted_surface_=0;
  void present_none(const char*,uint64_t,FrameTrace*){shown_surface_=0;}
+ void fit_display(uint32_t surface){assert(surface);}
  uint64_t post_present(uint32_t surface){shown_surface_=surface;++posts;return posts;}
 """
 HOST_TESTS = r"""

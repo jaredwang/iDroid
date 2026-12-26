@@ -56,6 +56,7 @@ class DisplayOut {
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
+    size_.store(static_cast<uint64_t>(width) << 32 | height, std::memory_order_relaxed);
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
     reader_ = make_reader(&window_);
@@ -69,6 +70,30 @@ class DisplayOut {
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
   int64_t display_period_ns() const { return display_period_ns_.load(std::memory_order_relaxed); }
+
+  // Gives the library a window of `width` x `height` where the one it has is another size: a
+  // foldable's guest shows itself on the other of its two panels now. Returns once later
+  // presents are drawn at that size. The frames the app holds of the window before stay whole:
+  // it has their buffers' handles, and nothing draws into them again. Not on the render thread.
+  void fit(uint32_t width, uint32_t height) {
+    const uint64_t size = static_cast<uint64_t>(width) << 32 | height;
+    if (!width || !height || size == size_.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> replacing(replace_lock_);
+    const double began = now();
+    if ((width == width_ && height == height_) || began < fit_again_at_) return;
+    const uint32_t old_width = width_, old_height = height_;
+    width_ = width, height_ = height;
+    if (replace_reader()) {
+      size_.store(size, std::memory_order_relaxed);
+      say_("the display: the window is %ux%u now, where it was %ux%u (%.1f ms)", width, height, old_width,
+          old_height, (now() - began) * 1000);
+      return;
+    }
+    // Its pictures are scaled into the window there is, as before; asked again a second later.
+    width_ = old_width, height_ = old_height;
+    fit_again_at_ = began + 1;
+    if (++failures_to_fit_ <= 5) say_("the display: cannot give the window another size");
+  }
 
   // What is called, on the link's thread, when the app has a surface to show pictures on that
   // it did not have: at its start, as it comes back, and where its screen became another (a
@@ -203,14 +228,16 @@ class DisplayOut {
   }
 
   // The old images are still acquired. Once the window thread has destroyed its
-  // producer, deleting that reader cannot return them to a live swapchain.
-  bool replace_reader() {
+  // producer, deleting that reader cannot return them to a live swapchain. With the link up
+  // the app goes on with both readers' frames, and its releases of the old ones find none.
+  bool replace_reader() {  // replace_lock_ held
     ANativeWindow* next_window = nullptr;
     AImageReader* next = make_reader(&next_window);
     if (!next) return false;
     {
       std::lock_guard<std::mutex> hold(lock_);
       next_reader_ = next;
+      next_drew_ = false;
     }
     const bool replaced = rvg_android_replace_native_window(next_window);
     AImageReader* discard = next;
@@ -221,19 +248,35 @@ class DisplayOut {
       if (replaced) {
         discard = reader_;
         reader_ = next;
-        held_.clear();  // AImageReader_delete also deletes each acquired image.
-        retired_ = false;
+        // AImageReader_delete also deletes each acquired image. The new reader's stay.
+        for (auto it = held_.begin(); it != held_.end();)
+          it = it->second.source == discard ? held_.erase(it) : std::next(it);
+        retired_ = link_ < 0 && !held_.empty();
         sync_gate_locked();
+        image_released_.notify_all();
       }
       // Wait for any unlocked PanVK acquire-fence poll on the discarded reader to finish
       // before deleting that reader and its AImage ownership.
-      image_released_.wait(hold, [&] { return panvk_polling_ == 0; });
+      image_released_.wait(hold, [&] { return !panvk_polling_.count(discard); });
       drop = take_fallback_buffers_locked(discard);
     }
     if (!get_id_) AImageReader_setBufferRemovedListener(discard, nullptr);
     release_buffers(drop);
     AImageReader_delete(discard);
     return replaced;
+  }
+
+  // Whether `source`'s images are taken. The new producer may draw before the replacement call
+  // returns: its frames go to the app, or are drained while there is no link. Never acquire from
+  // the retired reader, nor from one whose successor has drawn.
+  bool current_locked(AImageReader* source) const {
+    return source == next_reader_ || (source == reader_ && !retired_ && !(next_reader_ && next_drew_));
+  }
+
+  size_t held_of_locked(AImageReader* source) const {
+    size_t n = 0;
+    for (const auto& [seq, held] : held_) n += held.source == source;
+    return n;
   }
 
   static double now() {
@@ -307,14 +350,14 @@ class DisplayOut {
   // The reader's thread: a frame the library presented.
   void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
-    if (source == reader_ && held_.size() == kImages) {
+    if (current_locked(source) && held_of_locked(source) >= kImages) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      image_released_.wait(hold, [&] { return held_of_locked(source) < kImages || !current_locked(source); });
     }
-    // The new producer may draw before the replacement call returns. Drain its
-    // frames while there is no link. Never acquire from the retired reader.
-    if (source != next_reader_ && (source != reader_ || retired_)) return;
+    if (!current_locked(source)) return;
+    // The app is sent no frame of the window before after one of the new window's.
+    if (source == next_reader_) next_drew_ = true;
     AImage* image = nullptr;
     int fence = -1;
     media_status_t r = AImageReader_acquireNextImageAsync(source, &image, &fence);
@@ -337,7 +380,7 @@ class DisplayOut {
     // then publish without a fence only once the fence has signalled. Use a 500 ms monotonic
     // deadline so heavy 3D frames on 2-core Mali-G57 do not drop while wedged fences still time out.
     if (panvk_ && fence >= 0) {
-      ++panvk_polling_;
+      panvk_polling_.insert(source);
       hold.unlock();
       constexpr auto kPanvkFenceTimeout = std::chrono::milliseconds(500);
       const auto deadline = std::chrono::steady_clock::now() + kPanvkFenceTimeout;
@@ -356,7 +399,7 @@ class DisplayOut {
         break;
       }
       hold.lock();
-      --panvk_polling_;
+      panvk_polling_.erase(source);
       image_released_.notify_all();
       if (waited <= 0 || !(p.revents & POLLIN)) {
         if (++failures_ <= 5) say_("the display: PanVK acquire fence did not signal (%d)", waited);
@@ -366,7 +409,7 @@ class DisplayOut {
       }
       close(fence);
       fence = -1;
-      if (source != next_reader_ && (source != reader_ || retired_)) {
+      if (!current_locked(source)) {
         AImage_deleteAsync(image, fence);
         ++dropped_;
         return;
@@ -439,7 +482,7 @@ class DisplayOut {
       return;
     }
     if (fence >= 0) close(fence);
-    held_[seq] = image;
+    held_[seq] = {image, source};
     // The swap is told of once the app says its frame is on the glass, in the frames' order:
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
@@ -568,10 +611,10 @@ class DisplayOut {
         if (released) {
           auto it = held_.find(p.a);
           if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
+            AImage_deleteAsync(it->second.image, fence);
             fence = -1;
             held_.erase(it);
-            image_released_.notify_one();
+            image_released_.notify_all();
             ++released_;
           }
         } else if (p.magic == kDisplaySlack) {
@@ -648,9 +691,12 @@ class DisplayOut {
       release_buffers(drop);
       close(socket_fd);
       if (pid > 0 && !wait_relay(pid)) return;
-      if (retired && !replace_reader()) {
-        say_("the display: cannot replace the retired queue; frames go the panel link's way");
-        return;
+      if (retired) {
+        std::lock_guard<std::mutex> replacing(replace_lock_);
+        if (!replace_reader()) {
+          say_("the display: cannot replace the retired queue; frames go the panel link's way");
+          return;
+        }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
@@ -658,7 +704,11 @@ class DisplayOut {
 
   void (*say_)(const char* fmt, ...);
   std::function<void()> on_showing_;
-  uint32_t width_ = 0, height_ = 0;
+  std::mutex replace_lock_;  // one replacement of the reader at a time; taken before lock_
+  uint32_t width_ = 0, height_ = 0;  // of the reader's window: set in start(), then under replace_lock_
+  double fit_again_at_ = 0;
+  uint32_t failures_to_fit_ = 0;
+  std::atomic<uint64_t> size_{0};  // width_ << 32 | height_, for fit() to read with no lock
   std::string relay_;
   bool panvk_ = false;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
@@ -669,6 +719,7 @@ class DisplayOut {
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
+  bool next_drew_ = false;  // an image of next_reader_ was taken
   std::condition_variable image_released_;
   int link_ = -1;
   bool showing_ = false;
@@ -685,7 +736,11 @@ class DisplayOut {
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<std::pair<AImageReader*, AHardwareBuffer*>, uint64_t> fallback_ids_;
   uint64_t next_fallback_id_ = 1;
-  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  struct Held {
+    AImage* image;
+    AImageReader* source;
+  };
+  std::map<uint32_t, Held> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;
   // The presents whose frames have yet to come, the frames the app has yet to tell of, and the
   // swaps shown that no one has been told of.
@@ -696,5 +751,5 @@ class DisplayOut {
   std::condition_variable shown_changed_;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
-  int panvk_polling_ = 0;
+  std::set<AImageReader*> panvk_polling_;  // those whose thread polls a fence without lock_
 };

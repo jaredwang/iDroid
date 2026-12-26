@@ -292,4 +292,14 @@ final class PhoneDisplay {
     String largest() {
         return innerWidth * innerHeight > width * height ? innerWidth + "x" + innerHeight : mode();
     }
+
+    /**
+     * The GPU host's options for the pictures: its window's size (--mode), and the other panel's
+     * of a two-panel iPhone (--other-mode), so that the window follows the panel in use.
+     */
+    String[] hostModes() {
+        if (innerWidth <= 0 || innerHeight <= 0) return new String[]{"--mode", mode()};
+        String other = largest().equals(mode()) ? innerWidth + "x" + innerHeight : mode();
+        return new String[]{"--mode", largest(), "--other-mode", other};
+    }
 }

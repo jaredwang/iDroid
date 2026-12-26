@@ -36,6 +36,7 @@ public final class PhoneDisplayTest {
         PhoneDisplay own = PhoneDisplay.of(none, 460, 3, false);
         if (!own.own || !own.standard() || own.scalable() || !own.mode().equals("1398x2034")
                 || !own.largest().equals("2007x2853")
+                || !String.join(" ", own.hostModes()).equals("--mode 2007x2853 --other-mode 1398x2034")
                 || own.effective(java.util.Collections.emptyList()) != null) throw new AssertionError("own 3");
         PhoneDisplay half = PhoneDisplay.of(none, 390, 2, false);
         if (!half.standard() || !half.spec().equals("1398x2034@3")
@@ -54,7 +55,8 @@ public final class PhoneDisplayTest {
         java.nio.file.Files.write(id, "machine=iPhone14,8\npanel_width=1170\npanel_height=2532\n".getBytes("UTF-8"));
         try {
             PhoneDisplay plus = PhoneDisplay.of(root.resolve("plus").toFile(), 390, 2, false);
-            if (plus.own || !plus.mode().equals("780x1688")) throw new AssertionError("iPhone 14 Plus");
+            if (plus.own || !plus.mode().equals("780x1688")
+                    || !String.join(" ", plus.hostModes()).equals("--mode 780x1688")) throw new AssertionError("iPhone 14 Plus");
         } finally {
             for (java.nio.file.Path p = id; p.startsWith(root) && !p.equals(root); p = p.getParent())
                 java.nio.file.Files.deleteIfExists(p);

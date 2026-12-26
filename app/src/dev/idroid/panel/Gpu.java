@@ -250,7 +250,10 @@ final class Gpu {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
                 } else if (drawn != null) {
-                    Collections.addAll(cmd, "--mode", drawn.largest());
+                    Collections.addAll(cmd, drawn.hostModes());
+                } else if (device == Device.PHONE && PhoneDisplay.twoPanels(home)) {
+                    // The guest's own panels, which it was told nothing of.
+                    Collections.addAll(cmd, PhoneDisplay.of(home, 390, 3, false).hostModes());
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
