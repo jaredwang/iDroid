@@ -473,6 +473,20 @@ var codePatchesX1 = []codePatch{
 	// stops its widget as before, and _addIconViewsForIcons:metrics: skips an icon that has its view.
 	{addr: 0x1C4E6F4BC, sum: "72ce7a92d24b8e8ae3adac62c3b277c48036a8cd9f9a571dcb18c403545c7bd5",
 		words: []uint32{insnNop}},
+	// SpringBoard: an app opens and closes on the inner screen in a layer about the size of that
+	// screen. The layer has a mesh (SBSwitcherGenieEffectView's), so Core Animation draws all of it
+	// off screen, several times a frame, with the border that -[SBSwitcherGenieAttributes
+	// meshContainerOutset] puts around the app: 392x588 points, 4030x3772 pixels in all for a screen
+	// of 2853x2007. That border is meant for the cover display, and the inner screen's is none. But
+	// the test for the cover display asks for the main screen's size, which is worked out once, as
+	// SpringBoard starts on the cover display. It now takes the size of the window that is opening
+	// (d8 and d9, which fill the container here), its short side first as the cover display's is.
+	{addr: 0x224F6E69C, sum: "601c8199bbe15d920d3105f05a7063bd2bc93f084e790ebe300368ebe1693a97",
+		words: []uint32{0x1E697900, 0x1E696901, insnNop}}, // fminnm d0, d8, d9; fmaxnm d1, d8, d9
+	// With no border at all the app's slanted sides are jagged: 8x8 points (fmov v2.2d, #8.0) keep
+	// a clear edge around it to blend with.
+	{addr: 0x224F6E714, sum: "ee1b8ba0a6df5636f53a129fc9230f246fb5f2d573c56d93a0e394ffc6068876",
+		words: []uint32{0x6F01F402}},
 	// PencilKit: +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]'s first instruction
 	// (pacibsppc, a nop by now) becomes cbz x1 to -[PKSelectionView
 	// editingInteractionConfiguration] (mov x0, #0; ret).
@@ -1580,7 +1594,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-11-islands-7\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm; islands-5: the inner screen's left page on the first unfold; islands-6: its right page as the Dock changes sides; islands-7: keep the icon views of a page out of sight
+	phoneCachePatchVersion = "phone-11-islands-8\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; islands: an arm64e_x1 cache's CSSC islands (islands.go); islands-2: its display query retry budget; islands-3: its display and snapshot gamut, ChronoServices PNG icons; islands-4: skip its cameracaptured ISP shader prewarm; islands-5: the inner screen's left page on the first unfold; islands-6: its right page as the Dock changes sides; islands-7: keep the icon views of a page out of sight; islands-8: the inner screen's border around an opening app
 )
 
 func refreshCachePatches(root string) error {
